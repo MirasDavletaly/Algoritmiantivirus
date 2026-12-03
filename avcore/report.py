@@ -1,0 +1,99 @@
+"""Отчёты по сканированию: JSON (для машин) и самодостаточный HTML (для человека)."""
+import json
+from collections import defaultdict
+from html import escape
+from pathlib import Path
+
+from .models import SEVERITY_RU, ScanResult, Severity
+
+SEV_COLOR = {
+    Severity.CRITICAL: "#b3261e", Severity.HIGH: "#d9480f", Severity.MEDIUM: "#e8a317",
+    Severity.LOW: "#5c7cfa", Severity.INFO: "#868e96",
+}
+STAT_RU = {
+    "files": "Найдено файлов", "scanned": "Проверено", "cached": "Из кэша (не менялись)",
+    "filtered": "Пропущено фильтром быстрой проверки", "allowed": "Разрешены пользователем (avscan allow)", "duplicate": "Жёсткие ссылки (уже проверены)",
+    "cloud": "Облачные файлы (не скачивались)", "link": "Символические ссылки", "gone": "Исчезли во время проверки",
+    "skipped": "Не удалось проверить", "findings": "Находок", "bytes": "Прочитано байт",
+}
+SKIPPED_SHOWN = 300
+
+CSS = """
+body{font:14px/1.45 system-ui,Segoe UI,sans-serif;margin:0;background:#f6f7f9;color:#1d2125}
+main{max-width:1100px;margin:0 auto;padding:24px}
+h1{font-size:22px;margin:0 0 4px} h2{font-size:17px;margin:28px 0 10px}
+.meta{color:#5f6b7a} table{border-collapse:collapse;background:#fff}
+td,th{padding:6px 12px;border-bottom:1px solid #e3e6ea;text-align:left;vertical-align:top}
+.card{background:#fff;border:1px solid #e3e6ea;border-left:5px solid;border-radius:6px;padding:12px 16px;margin:10px 0}
+.sev{display:inline-block;color:#fff;border-radius:4px;padding:1px 8px;font-weight:600;margin-right:8px}
+.path,code{font-family:Consolas,monospace;font-size:13px;word-break:break-all}
+ul{margin:6px 0 6px 18px;padding:0} .ok{color:#2b8a3e;font-weight:600}
+details{background:#fff;border:1px solid #e3e6ea;border-radius:6px;padding:6px 12px;margin:6px 0}
+.warn{background:#fff4e6;border:1px solid #ffc078;border-radius:6px;padding:8px 12px}
+"""
+
+
+def render_html(r: ScanResult) -> str:
+    e = escape
+    out = [f"<!DOCTYPE html><html lang='ru'><head><meta charset='utf-8'><title>Отчёт: {e(r.profile)}</title>"
+           f"<style>{CSS}</style></head><body><main>"]
+    duration = (r.finished - r.started).total_seconds() if r.finished else 0
+    out.append(f"<h1>Отчёт о проверке — {e(r.profile)}</h1><div class='meta'>"
+               f"{e(r.started.strftime('%Y-%m-%d %H:%M:%S'))}, длительность {duration:.0f} с</div>")
+    if r.interrupted:
+        out.append("<p class='warn'>Проверка прервана пользователем — результат неполный.</p>")
+    for w in r.info.get("warnings", []):
+        out.append(f"<p class='warn'>{e(w)}</p>")
+
+    out.append("<h2>Находки</h2>")
+    if not r.findings:
+        out.append("<p class='ok'>Угроз не найдено.</p>")
+    for f in sorted(r.findings, key=lambda f: (-f.severity, -f.confidence, f.path)):
+        color = SEV_COLOR[f.severity]
+        out.append(f"<div class='card' style='border-left-color:{color}'>"
+                   f"<span class='sev' style='background:{color}'>{e(SEVERITY_RU[f.severity])}</span>"
+                   f"<b>{e(f.title)}</b> <span class='meta'>уверенность {f.confidence}% · модуль {e(f.module)}</span>"
+                   f"<div class='path'>{e(f.path)}</div><ul>")
+        out += [f"<li>{e(reason)}</li>" for reason in f.reasons]
+        out.append("</ul>")
+        for k, v in f.evidence.items():
+            val = ", ".join(map(str, v)) if isinstance(v, list) else str(v)
+            if val:
+                out.append(f"<div class='meta'>{e(k)}: <code>{e(val)}</code></div>")
+        action = {"quarantine": "рекомендуется карантин (после вашего подтверждения)",
+                  "review": "проверьте вручную"}.get(f.action, f.action)
+        out.append(f"<div class='meta'>Действие: {e(action)}</div></div>")
+
+    out.append("<h2>Статистика</h2><table>")
+    for k, v in r.stats.items():
+        num = f"{v:,}".replace(",", " ")
+        out.append(f"<tr><td>{e(STAT_RU.get(k, k))}</td><td>{num}</td></tr>")
+    out.append("</table><h2>Базы</h2><table>")
+    for k, v in r.info.items():
+        if k != "warnings":
+            out.append(f"<tr><td>{e(k)}</td><td>{e(str(v))}</td></tr>")
+    out.append("</table>")
+
+    out.append(f"<h2>Не удалось проверить ({len(r.skipped)})</h2>")
+    if not r.skipped:
+        out.append("<p class='ok'>Все найденные объекты проверены.</p>")
+    groups = defaultdict(list)
+    for s in r.skipped:
+        groups[s.reason].append(s.path)
+    for reason, paths in sorted(groups.items(), key=lambda kv: -len(kv[1])):
+        out.append(f"<details><summary>{e(reason)} — {len(paths)}</summary><ul>")
+        out += [f"<li class='path'>{e(p)}</li>" for p in paths[:SKIPPED_SHOWN]]
+        if len(paths) > SKIPPED_SHOWN:
+            out.append(f"<li>… и ещё {len(paths) - SKIPPED_SHOWN} (полный список в JSON)</li>")
+        out.append("</ul></details>")
+    out.append("</main></body></html>")
+    return "\n".join(out)
+
+
+def write_reports(r: ScanResult, out_dir: Path) -> tuple[Path, Path]:
+    out_dir.mkdir(parents=True, exist_ok=True)
+    stem = f"scan-{r.started.strftime('%Y%m%d-%H%M%S')}-{r.profile}"
+    html_path, json_path = out_dir / f"{stem}.html", out_dir / f"{stem}.json"
+    html_path.write_text(render_html(r), encoding="utf-8")
+    json_path.write_text(json.dumps(r.to_dict(), ensure_ascii=False, indent=1), encoding="utf-8")
+    return html_path, json_path

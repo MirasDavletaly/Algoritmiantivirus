@@ -1,0 +1,227 @@
+"""avscan — консольный интерфейс антивируса.
+
+Коды выхода (как у ClamAV): 0 — угроз нет, 1 — есть находки, 2 — ошибка.
+"""
+import argparse
+import logging
+import logging.handlers
+import os
+import sys
+from collections import Counter
+from pathlib import Path
+
+from avcore import config, files, report, updater
+from avcore.db import Database
+from avcore.models import SEVERITY_RU
+from avcore.signatures import YaraEngine
+from avcore.winapi import is_admin
+
+log = logging.getLogger("avscan")
+CONSOLE_FINDINGS = 50
+QUICK_MAX_MB = 32     # быстрая проверка не читает большие установщики/архивы — они в «не удалось проверить»
+
+
+def setup_logging(data: Path, verbose: bool) -> None:
+    (data / "logs").mkdir(exist_ok=True)
+    fh = logging.handlers.RotatingFileHandler(data / "logs" / "avscan.log", maxBytes=5 * 2**20,
+                                              backupCount=3, encoding="utf-8")
+    fh.setFormatter(logging.Formatter("%(asctime)s %(levelname)s %(name)s: %(message)s"))
+    sh = logging.StreamHandler(sys.stderr)
+    sh.setLevel(logging.DEBUG if verbose else logging.WARNING)
+    sh.setFormatter(logging.Formatter("%(levelname)s: %(message)s"))
+    logging.basicConfig(level=logging.DEBUG if verbose else logging.INFO, handlers=[fh, sh])
+
+
+def print_progress(stats: Counter, current: str) -> None:
+    line = (f"\rфайлов {stats['files']:>8} | проверено {stats['scanned']:>8} | из кэша {stats['cached']:>7}"
+            f" | находок {stats['findings']:>3} | {current[-60:]}")
+    sys.stderr.write(line[:160].ljust(160))
+    sys.stderr.flush()
+
+
+def cmd_scan(args, data: Path, settings: config.Settings, db: Database) -> int:
+    engine = YaraEngine([config.BUNDLED_RULES, data / "rules"], data / "rules.compiled")
+    warnings = []
+    if not is_admin():
+        warnings.append("Запуск без прав администратора: системные папки и чужие профили будут в «не удалось проверить».")
+    if not db.get_meta("mb_full_at"):
+        warnings.append("База хешей MalwareBazaar не загружена — выполните: avscan update --key КЛЮЧ")
+    if not any(f.startswith("yara-forge") for f in engine.files):
+        warnings.append("Правила YARA Forge не загружены — выполните: avscan update")
+    for ns, err in engine.broken:
+        warnings.append(f"Файл правил {ns} пропущен из-за ошибки: {err}")
+    for w in warnings:
+        print("! " + w, file=sys.stderr)
+
+    if args.cmd == "quick":
+        targets, quick = files.quick_targets(), True
+    elif args.cmd == "full":
+        targets, quick = files.full_targets(), False
+    else:
+        missing = [p for p in args.paths if not os.path.exists(p)]
+        if missing:
+            print(f"Путь не найден: {', '.join(missing)}", file=sys.stderr)
+            return 2
+        targets, quick = [files.Target(p) for p in args.paths], False
+
+    max_mb = args.max_size or (min(QUICK_MAX_MB, settings.max_file_size_mb) if quick else settings.max_file_size_mb)
+    max_size = max_mb * 2**20
+    workers = args.workers or settings.worker_count()
+    log.info("Скан %s: %d целей, потоков %d, кэш %s", args.cmd, len(targets), workers, not args.no_cache)
+    result = files.scan(targets, db=db, yara_engine=engine, profile=args.cmd, quick_filter=quick,
+                        max_size=max_size, workers=workers, use_cache=not args.no_cache,
+                        exclude=[str(data)], progress=print_progress)
+    sys.stderr.write("\n")
+    result.info = {"Хешей в базе": db.hash_count(), "Версия правил YARA": engine.version,
+                   "Файлы правил": ", ".join(engine.files) or "нет",
+                   "Обновление MalwareBazaar (полное)": db.get_meta("mb_full_at", "никогда"),
+                   "Обновление MalwareBazaar (свежее)": db.get_meta("mb_recent_at", "никогда"),
+                   "Обновление YARA Forge": db.get_meta("yara_at", "никогда"),
+                   "warnings": warnings}
+
+    s = result.stats
+    dur = (result.finished - result.started).total_seconds()
+    print(f"Готово за {dur:.0f} с: файлов {s.get('files', 0)}, проверено {s.get('scanned', 0)}, "
+          f"из кэша {s.get('cached', 0)}, не удалось проверить {s.get('skipped', 0)}"
+          + (" — ПРЕРВАНО" if result.interrupted else ""))
+    ordered = sorted(result.findings, key=lambda f: (-f.severity, -f.confidence, f.path))
+    for f in ordered[:CONSOLE_FINDINGS]:
+        print(f"\n[{SEVERITY_RU[f.severity]} {f.confidence}%] {f.title}\n  {f.path}")
+        for r in f.reasons:
+            print(f"  - {r}")
+    if len(ordered) > CONSOLE_FINDINGS:
+        print(f"\n… и ещё {len(ordered) - CONSOLE_FINDINGS} находок — см. отчёт")
+    if not ordered:
+        print("Угроз не найдено.")
+    html_path, json_path = report.write_reports(result, data / "reports")
+    print(f"\nОтчёт: {html_path}\nJSON:  {json_path}")
+    return 1 if result.findings else 0
+
+
+def cmd_update(args, data: Path, settings: config.Settings, db: Database) -> int:
+    from datetime import datetime, timezone
+    if args.key:
+        settings.abusech_key = args.key.strip()
+        config.save_settings(data, settings)
+        print(f"Ключ abuse.ch сохранён в {data / 'settings.json'}")
+    if args.yara_package:
+        settings.yara_package = args.yara_package
+        config.save_settings(data, settings)
+    key = settings.abusech_key or os.environ.get("ABUSECH_AUTH_KEY", "")
+    failed = False
+    if args.only in (None, "yara"):
+        try:
+            path = updater.update_yara(data / "rules", settings.yara_package)
+            db.set_meta("yara_at", datetime.now(timezone.utc).isoformat(timespec="seconds"))
+            print(f"YARA Forge ({settings.yara_package}): {path}")
+        except updater.UpdateError as e:
+            print(f"YARA Forge: {e}", file=sys.stderr)
+            failed = True
+    if args.only in (None, "hashes"):
+        try:
+            r = updater.update_hashes(db, key, data, force_full=args.full)
+            print(f"MalwareBazaar {r['file']}: записей {r['records']}, новых хешей {r['added']}, всего {r['total']}")
+        except updater.UpdateError as e:
+            print(f"MalwareBazaar: {e}", file=sys.stderr)
+            failed = True
+    return 2 if failed else 0
+
+
+def cmd_allow(args, data: Path, settings: config.Settings, db: Database) -> int:
+    """Список разрешённых файлов (ложные срабатывания) — по SHA-256 содержимого, не по пути."""
+    if args.action == "list":
+        rows = db.allow_list()
+        for sha256, note, added in rows:
+            print(f"{sha256.hex()}  {added}  {note}")
+        if not rows:
+            print("Список разрешённых пуст.")
+        return 0
+    if not args.target:
+        print("Укажите файл или SHA-256.", file=sys.stderr)
+        return 2
+    if os.path.isfile(args.target):
+        sha256, md5 = files.hash_file(args.target)
+    else:
+        try:
+            sha256, md5 = bytes.fromhex(args.target), b""
+        except ValueError:
+            sha256 = b""
+        if len(sha256) != 32:
+            print("Это не файл и не SHA-256.", file=sys.stderr)
+            return 2
+    if args.action == "remove":
+        print("Удалено из разрешённых." if db.allow_remove(sha256) else "Такого хеша в списке нет.")
+        return 0
+    known = db.lookup_hash(sha256, md5)
+    if known and not args.force:
+        print(f"Отказ: файл совпадает с известным ВПО ({known[1]}: {known[0] or 'без имени'}). "
+              f"Если уверены — повторите с --force.", file=sys.stderr)
+        return 2
+    db.allow_add(sha256, args.note or os.path.basename(args.target))
+    print(f"Разрешён: {sha256.hex()} (при изменении файла он будет проверен заново)")
+    return 0
+
+
+def cmd_info(args, data: Path, settings: config.Settings, db: Database) -> int:
+    engine = YaraEngine([config.BUNDLED_RULES, data / "rules"], data / "rules.compiled")
+    print(f"Папка данных:        {data}")
+    print(f"Права администратора: {'да' if is_admin() else 'нет'}")
+    print(f"Хешей в базе:        {db.hash_count()}")
+    print(f"MalwareBazaar:       полное {db.get_meta('mb_full_at', 'никогда')}, свежее {db.get_meta('mb_recent_at', 'никогда')}")
+    print(f"YARA:                версия {engine.version}, файлы: {', '.join(engine.files) or 'нет'}")
+    for ns, err in engine.broken:
+        print(f"  пропущен {ns}: {err}")
+    print(f"Ключ abuse.ch:       {'задан' if settings.abusech_key or os.environ.get('ABUSECH_AUTH_KEY') else 'не задан'}")
+    return 0
+
+
+def main(argv: list[str] | None = None) -> int:
+    for stream in (sys.stdout, sys.stderr):
+        stream.reconfigure(errors="replace")
+    ap = argparse.ArgumentParser(prog="avscan", description="Антивирусный сканер (этап 1: хеши + YARA)")
+    ap.add_argument("--data-dir", help="папка данных (по умолчанию %%ProgramData%%\\Antivirus)")
+    ap.add_argument("-v", "--verbose", action="store_true")
+    sub = ap.add_subparsers(dest="cmd", required=True)
+
+    def scan_opts(p):
+        p.add_argument("--workers", type=int, help="число потоков (по умолчанию 2×CPU, максимум 32)")
+        p.add_argument("--max-size", type=int, help="лимит размера файла, МБ")
+        p.add_argument("--no-cache", action="store_true", help="перепроверить всё, игнорируя кэш")
+
+    scan_opts(sub.add_parser("quick", help="быстрая проверка типичных мест заражения"))
+    scan_opts(sub.add_parser("full", help="полная проверка всех локальных дисков"))
+    p = sub.add_parser("scan", help="проверить указанные файлы/папки (все типы файлов)")
+    p.add_argument("paths", nargs="+")
+    scan_opts(p)
+    u = sub.add_parser("update", help="обновить базы")
+    u.add_argument("--key", help="Auth-Key abuse.ch (сохраняется в настройках)")
+    u.add_argument("--full", action="store_true", help="принудительно скачать полный дамп MalwareBazaar")
+    u.add_argument("--yara-package", choices=updater.YARA_PACKAGES, help="пакет YARA Forge")
+    u.add_argument("--only", choices=("hashes", "yara"))
+    a = sub.add_parser("allow", help="разрешённые файлы (ложные срабатывания)")
+    a.add_argument("action", choices=("add", "remove", "list"))
+    a.add_argument("target", nargs="?", help="путь к файлу или SHA-256")
+    a.add_argument("--note", help="комментарий")
+    a.add_argument("--force", action="store_true", help="разрешить даже известное ВПО")
+    sub.add_parser("info", help="состояние баз и настроек")
+    args = ap.parse_args(argv)
+
+    if args.data_dir:
+        os.environ["AV_DATA_DIR"] = args.data_dir
+    data = config.data_dir()
+    setup_logging(data, args.verbose)
+    settings = config.load_settings(data)
+    db = Database(data / "av.db")
+    handler = {"quick": cmd_scan, "full": cmd_scan, "scan": cmd_scan,
+               "update": cmd_update, "allow": cmd_allow, "info": cmd_info}[args.cmd]
+    try:
+        return handler(args, data, settings, db)
+    except Exception:
+        log.exception("Необработанная ошибка")
+        return 2
+    finally:
+        db.close()
+
+
+if __name__ == "__main__":
+    sys.exit(main())

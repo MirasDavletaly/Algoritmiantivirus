@@ -1,0 +1,166 @@
+"""Обновление баз: хеши MalwareBazaar (abuse.ch) и правила YARA Forge."""
+import csv
+import io
+import json
+import logging
+import os
+import shutil
+import tempfile
+import urllib.error
+import urllib.parse
+import urllib.request
+import zipfile
+from collections.abc import Iterable, Iterator
+from datetime import datetime, timedelta, timezone
+from pathlib import Path
+
+import yara
+
+from .db import Database
+
+log = logging.getLogger(__name__)
+
+# Ключ передаётся в пути URL (так требует API v2) — поэтому URL никогда не логируется.
+MB_EXPORT = "https://mb-api.abuse.ch/v2/files/exports/{key}/{name}"
+YARA_FORGE = "https://github.com/YARAHQ/yara-forge/releases/latest/download/yara-forge-rules-{pkg}.zip"
+YARA_PACKAGES = ("core", "extended", "full")
+USER_AGENT = "avcore-updater/0.1"
+# Полный дамп abuse.ch отдаёт не больше 4 раз в сутки на аккаунт: качаем его раз в сутки, между — recent.csv (48 ч).
+FULL_INTERVAL = timedelta(hours=24)
+MB_COLUMNS = ["first_seen_utc", "sha256_hash", "md5_hash", "sha1_hash", "reporter", "file_name",
+              "file_type_guess", "mime_type", "signature", "clamav", "vtpercent", "imphash", "ssdeep", "tlsh"]
+
+
+class UpdateError(Exception):
+    pass
+
+
+def download(url: str, dest: Path, label: str) -> Path:
+    tmp = dest.with_name(dest.name + ".part")
+    req = urllib.request.Request(url, headers={"User-Agent": USER_AGENT})
+    try:
+        with urllib.request.urlopen(req, timeout=60) as resp, open(tmp, "wb") as out:
+            shutil.copyfileobj(resp, out, 1 << 20)
+    except urllib.error.HTTPError as e:
+        if e.code == 429:
+            raise UpdateError(f"{label}: суточный лимит загрузок исчерпан, повторите через "
+                              f"{e.headers.get('Retry-After', '?')} с") from None
+        if e.code in (401, 403):
+            raise UpdateError(f"{label}: ключ abuse.ch не принят (HTTP {e.code})") from None
+        raise UpdateError(f"{label}: сервер ответил HTTP {e.code}") from None
+    except (urllib.error.URLError, TimeoutError) as e:
+        raise UpdateError(f"{label}: сеть недоступна ({getattr(e, 'reason', e)})") from None
+    os.replace(tmp, dest)
+    return dest
+
+
+def _lines(path: Path) -> Iterator[str]:
+    if path.suffix.lower() != ".zip":
+        with open(path, encoding="utf-8", errors="replace", newline="") as fh:
+            yield from fh
+        return
+    with zipfile.ZipFile(path) as zf:
+        member = next((n for n in zf.namelist() if n.lower().endswith((".csv", ".txt"))), None)
+        if member is None:
+            raise UpdateError(f"в архиве {path.name} нет CSV")
+        try:
+            raw = zf.open(member)
+        except RuntimeError:                       # архивы abuse.ch бывают с паролем "infected"
+            raw = zf.open(member, pwd=b"infected")
+        with io.TextIOWrapper(raw, encoding="utf-8", errors="replace", newline="") as fh:
+            yield from fh
+
+
+def _hex(rec: list[str], i: int | None, length: int) -> bytes | None:
+    if i is None or i >= len(rec):
+        return None
+    v = rec[i].strip().lower()
+    if len(v) != length:
+        return None
+    try:
+        return bytes.fromhex(v)
+    except ValueError:
+        return None
+
+
+def parse_mb_csv(lines: Iterable[str]) -> Iterator[tuple[bytes | None, bytes | None, str]]:
+    """CSV MalwareBazaar → (sha256, md5, семейство). Заголовок берётся из строки-комментария с 'sha256_hash'."""
+    columns = MB_COLUMNS
+
+    def data_lines():
+        nonlocal columns
+        for line in lines:
+            if line.startswith("#"):
+                if "sha256_hash" in line:
+                    columns = [c.strip() for c in next(csv.reader([line.lstrip("# \t")], skipinitialspace=True))]
+            elif line.strip():
+                yield line
+
+    idx = None
+    for rec in csv.reader(data_lines(), skipinitialspace=True):
+        if idx is None:
+            idx = {c: (columns.index(c) if c in columns else None) for c in ("sha256_hash", "md5_hash", "signature")}
+        sha256 = _hex(rec, idx["sha256_hash"], 64)
+        md5 = _hex(rec, idx["md5_hash"], 32)
+        i = idx["signature"]
+        sig = rec[i].strip() if i is not None and i < len(rec) else ""
+        if sig.lower() in ("n/a", "null", "none", ""):
+            sig = ""
+        if sha256 or md5:
+            yield sha256, md5, sig
+
+
+def update_hashes(db: Database, key: str, work_dir: Path, force_full: bool = False) -> dict:
+    if not key:
+        raise UpdateError("Нужен бесплатный Auth-Key abuse.ch: зарегистрируйтесь на https://auth.abuse.ch/ "
+                          "и выполните: avscan update --key ВАШ_КЛЮЧ")
+    now = datetime.now(timezone.utc)
+    last_full = db.get_meta("mb_full_at")
+    full = force_full or not last_full or now - datetime.fromisoformat(last_full) > FULL_INTERVAL
+    name = "full.csv.zip" if full else "recent.csv"
+    url = MB_EXPORT.format(key=urllib.parse.quote(key, safe=""), name=name)
+
+    with tempfile.TemporaryDirectory(dir=work_dir) as tmp:
+        path = download(url, Path(tmp) / name, f"MalwareBazaar {name}")
+        parsed = 0
+
+        def rows():
+            nonlocal parsed
+            for sha256, md5, sig in parse_mb_csv(_lines(path)):
+                parsed += 1
+                for h in (sha256, md5):
+                    if h:
+                        yield h, sig, "MalwareBazaar"
+
+        added = db.add_hashes(rows())
+        if parsed == 0:
+            head = path.read_bytes()[:300].decode("utf-8", "replace").replace(key, "***")
+            raise UpdateError(f"MalwareBazaar вернул не CSV: {head!r}")
+
+    db.set_meta("mb_full_at" if full else "mb_recent_at", now.isoformat())
+    return {"file": name, "records": parsed, "added": added, "total": db.hash_count()}
+
+
+def update_yara(rules_dir: Path, package: str) -> Path:
+    if package not in YARA_PACKAGES:
+        raise UpdateError(f"неизвестный пакет YARA Forge: {package} (есть {', '.join(YARA_PACKAGES)})")
+    rules_dir.mkdir(parents=True, exist_ok=True)
+    with tempfile.TemporaryDirectory(dir=rules_dir.parent) as tmp:
+        z = download(YARA_FORGE.format(pkg=package), Path(tmp) / "yara-forge.zip", "YARA Forge")
+        with zipfile.ZipFile(z) as zf:
+            member = next((n for n in zf.namelist() if n.lower().endswith(".yar")), None)
+            if member is None:
+                raise UpdateError("в архиве YARA Forge нет .yar")
+            data = zf.read(member)
+    try:   # не подменяем рабочие правила сломанными
+        yara.compile(source=data.decode("utf-8", "replace"), includes=False)
+    except yara.Error as e:
+        raise UpdateError(f"правила YARA Forge не компилируются: {e}") from None
+    dest = rules_dir / f"yara-forge-{package}.yar"
+    tmp_dest = dest.with_suffix(".tmp")
+    tmp_dest.write_bytes(data)
+    os.replace(tmp_dest, dest)
+    for old in rules_dir.glob("yara-forge-*.yar"):   # один пакет за раз, иначе правила дублируются
+        if old != dest:
+            old.unlink()
+    return dest

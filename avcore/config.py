@@ -1,0 +1,44 @@
+"""Папка данных программы и пользовательские настройки (settings.json)."""
+import json
+import os
+from dataclasses import asdict, dataclass, fields
+from pathlib import Path
+
+# Встроенные правила лежат рядом с пакетом (в .exe путь поменяется — этап 14).
+BUNDLED_RULES = Path(__file__).resolve().parent.parent / "rules"
+
+
+def data_dir() -> Path:
+    """%ProgramData%\\Antivirus или AV_DATA_DIR (для тестов и офлайн-режима)."""
+    override = os.environ.get("AV_DATA_DIR")
+    base = Path(override) if override else Path(os.environ.get("ProgramData", r"C:\ProgramData")) / "Antivirus"
+    base.mkdir(parents=True, exist_ok=True)
+    return base
+
+
+@dataclass
+class Settings:
+    abusech_key: str = ""          # Auth-Key с auth.abuse.ch (нужен для MalwareBazaar)
+    yara_package: str = "core"     # core | extended | full (YARA Forge)
+    max_file_size_mb: int = 128    # файлы больше — в «не проверено»
+    workers: int = 0               # 0 = авто
+
+    def worker_count(self) -> int:
+        # libyara допускает не больше 32 одновременных сканов одним набором правил
+        return min(32, self.workers or (os.cpu_count() or 4) * 2)
+
+
+def load_settings(directory: Path) -> Settings:
+    path = directory / "settings.json"
+    if not path.exists():
+        return Settings()
+    raw = json.loads(path.read_text(encoding="utf-8"))
+    known = {f.name for f in fields(Settings)}
+    return Settings(**{k: v for k, v in raw.items() if k in known})
+
+
+def save_settings(directory: Path, settings: Settings) -> None:
+    path = directory / "settings.json"
+    tmp = path.with_suffix(".tmp")
+    tmp.write_text(json.dumps(asdict(settings), ensure_ascii=False, indent=2), encoding="utf-8")
+    os.replace(tmp, path)

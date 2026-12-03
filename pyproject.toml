@@ -1,0 +1,27 @@
+[build-system]
+requires = ["setuptools>=69"]
+build-backend = "setuptools.build_meta"
+
+[project]
+name = "avcore"
+version = "0.1.0"
+description = "Антивирусный сканер для Windows 10/11"
+requires-python = ">=3.12"
+# Зависимости добавляются по мере этапов — здесь только реально используемые.
+dependencies = [
+    "yara-python>=4.5,<5",
+]
+
+[project.optional-dependencies]
+dev = ["pytest>=8"]
+
+[project.scripts]
+avscan = "cli:main"
+
+[tool.setuptools]
+py-modules = ["cli"]
+packages = ["avcore"]
+
+[tool.pytest.ini_options]
+testpaths = ["tests"]
+pythonpath = ["."]

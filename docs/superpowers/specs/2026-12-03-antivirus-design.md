@@ -7,7 +7,7 @@
 
 | Вопрос | Решение | Почему |
 |---|---|---|
-| Расположение | `C:\dev\antivirus`, git | вне OneDrive (не заливать EICAR/карантин в облако) и без кириллицы в пути |
+| Расположение | `C:\Users\davle\OneDrive\Desktop\Антивирус`, git (выбор пользователя) | данные программы — `%ProgramData%\Antivirus`, venv — `%USERPROFILE%\.venvs\antivirus`: вне OneDrive, чтобы не синхронизировать базы/карантин/пакеты; пути к правилам читаются Python-ом, поэтому кириллица в пути проекта не мешает libyara |
 | Python | 3.12 | на него есть wheel всех зависимостей |
 | GUI | PySide6 | LGPL, API как у PyQt6 |
 | Офлайн | WinPE основной, Linux live — инструкция | WinPE штатно разблокирует BitLocker; офлайн-бэкенды чистый Python и работают и там, и там |
