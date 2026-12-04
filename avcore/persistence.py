@@ -10,10 +10,8 @@ collect() собирает записи Entry: где (ключ/файл/зад�
 Модуль только читает: реестр, файлы, WMI, планировщик. Ничего не изменяет и не удаляет.
 """
 import logging
-import msvcrt
 import os
 import re
-import stat
 import subprocess
 import xml.etree.ElementTree as ET
 from concurrent.futures import ThreadPoolExecutor
@@ -28,7 +26,7 @@ from .verdict import file_verdict
 log = logging.getLogger(__name__)
 
 WINDIR, SYS32 = cmdline.WINDIR, cmdline.SYSTEM32
-USERS_DIR = os.path.dirname(os.environ.get("PUBLIC", r"C:\Users\Public"))
+USERS_DIR = cmdline.USERS_DIR
 CV = r"SOFTWARE\Microsoft\Windows\CurrentVersion"
 CV32 = r"SOFTWARE\WOW6432Node\Microsoft\Windows\CurrentVersion"
 NT = r"SOFTWARE\Microsoft\Windows NT\CurrentVersion"
@@ -676,38 +674,6 @@ def collect(reg=None, admin: bool | None = None) -> tuple[list[Entry], list[Skip
     return c.entries, c.skipped
 
 
-def _inspect(scanner: files.FileScanner, path: str):
-    """(Outcome, подпись скрипта | None) или (None, None), если файла нет."""
-    long = files.to_long(path)
-    try:
-        st = os.lstat(long)
-    except FileNotFoundError:
-        return None, None
-    except OSError as e:
-        return files.Outcome("skipped", skipped=Skipped(path, files.skip_reason(e))), None
-    if stat.S_ISDIR(st.st_mode):
-        return None, None
-    out = scanner(long, st)[0]          # потоки ADS здесь не нужны — их проверяет сканер файлов
-    script_trust = None
-    if out.analysis is not None and not out.analysis.get("pe") and \
-            os.path.splitext(path)[1].lower() in cmdline.SCRIPT_EXT:
-        try:   # скрипты тоже подписывают (и Microsoft — каталогами): нужно, чтобы не помечать системные
-            with winapi.open_shared(long) as f:
-                script_trust = trust.verify(long, msvcrt.get_osfhandle(f.fileno()))
-        except OSError:
-            pass
-    return out, script_trust
-
-
-def signature_text(t: dict | None) -> str:
-    if not t:
-        return ""
-    if t["status"] == "valid":
-        return (t.get("signer") or "?") + (" (каталог)" if t.get("catalog") else "")
-    return {"unsigned": "нет подписи", "unchecked": "не проверена (MFT)", "unsupported": "—"}.get(t["status"],
-                                                                                              "недействительна: " + t["status"])
-
-
 OUTCOME_NOTE = {"cloud": "облачный файл OneDrive — не скачивался", "link": "псевдоним приложения (App Execution Alias)",
                 "skipped": "не проверен"}
 
@@ -719,12 +685,11 @@ def evaluate(entries: list[Entry], scanner: files.FileScanner, workers: int):
         if e.target and os.path.isabs(e.target):
             uniq.setdefault(os.path.normcase(e.target), e.target)
     with ThreadPoolExecutor(max_workers=workers, thread_name_prefix="autoruns") as pool:
-        inspected = dict(zip(uniq, pool.map(lambda p: _inspect(scanner, p), uniq.values())))
+        inspected = dict(zip(uniq, pool.map(lambda p: files.inspect_file(scanner, p), uniq.values())))
     findings, skipped, inventory = [], [], []
     cache = [out.cache for out, _ in inspected.values() if out and out.cache]
     skipped += [out.skipped for out, _ in inspected.values() if out and out.skipped]
     users_prefix = os.path.normcase(USERS_DIR + "\\")
-    windir_prefix = os.path.normcase(WINDIR + "\\")
 
     for e in entries:
         out, script_trust = inspected.get(os.path.normcase(e.target), (None, None)) if e.target else (None, None)
@@ -745,11 +710,9 @@ def evaluate(entries: list[Entry], scanner: files.FileScanner, workers: int):
                 extra.append((10, "файл в папке пользователя — туда может записать любая программа без прав администратора"))
             if e.must_be_ms:
                 forced.append((60, "системный файл должен быть подписан Microsoft, а подписи Microsoft нет — файл подменён"))
-        base = os.path.basename(e.target)
-        if base and os.path.isabs(e.target) and not ms and not os.path.normcase(e.target).startswith(windir_prefix) \
-                and any(os.path.isfile(os.path.join(d, base)) for d in (SYS32, os.path.join(WINDIR, "SysWOW64"))):
-            forced.append((35, f"имя системного файла Windows «{base}» вне папки Windows — маскировка под системный "
-                               "компонент"))
+        if not ms and cmdline.system_twin(e.target):
+            forced.append((35, f"имя системного файла Windows «{os.path.basename(e.target)}» вне папки Windows — "
+                               "маскировка под системный компонент"))
         if e.category in (CAT_SERVICE, CAT_DRIVER) and e.target and out is None:
             forced.append((10, "файла службы нет — она не запускается (остаток удалённой программы или вычищенного ВПО; "
                                "если файл появится снова, служба запустится с правами системы)"))
@@ -786,7 +749,7 @@ def evaluate(entries: list[Entry], scanner: files.FileScanner, workers: int):
         inventory.append({
             "category": e.category, "location": e.location, "user": e.user, "name": e.name, "command": e.command,
             "target": e.target, "exists": exists, "enabled": e.enabled, "status": status,
-            "sha256": out.sha256.hex() if out and out.sha256 else "", "signature": signature_text(t), "ms": ms,
+            "sha256": out.sha256.hex() if out and out.sha256 else "", "signature": trust.signature_text(t), "ms": ms,
             "verdict": SEVERITY_RU[finding.severity] if finding else ("разрешён" if allowed else ""), "note": e.note,
         })
     return findings, skipped, inventory, cache

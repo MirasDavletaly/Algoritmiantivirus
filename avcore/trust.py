@@ -249,3 +249,13 @@ def verify(path: str, handle: int) -> dict:
     result.update({k: v for k, v in signer.items() if k in result})
     result["ms"] = (status == "valid" and result["root_sha1"] in MS_ROOTS and result["signer"] in MS_SIGNERS)
     return result
+
+
+def signature_text(t: dict | None) -> str:
+    """Короткая строка о подписи для таблиц отчёта."""
+    if not t:
+        return ""
+    if t["status"] == "valid":
+        return (t.get("signer") or "?") + (" (каталог)" if t.get("catalog") else "")
+    return {"unsigned": "нет подписи", "unchecked": "не проверена (MFT)", "unsupported": "—"}.get(
+        t["status"], "недействительна: " + t["status"])

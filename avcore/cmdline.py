@@ -1,4 +1,4 @@
-"""Разбор командных строк (автозапуск; на этапе 5 — процессы).
+"""Разбор командных строк (автозапуск и процессы).
 
 parse() возвращает исполняемый файл, «настоящую нагрузку» и признаки. Для системных посредников
 (rundll32, regsvr32, mshta, wscript/cscript, powershell, cmd) подписанный бинарник Microsoft ничего не говорит —
@@ -14,6 +14,9 @@ from dataclasses import dataclass, field
 WINDIR = os.environ.get("SystemRoot", r"C:\Windows")
 SYSTEM32 = os.path.join(WINDIR, "System32")
 SEARCH_DIRS = [SYSTEM32, WINDIR, os.path.join(SYSTEM32, "Wbem"), os.path.join(SYSTEM32, r"WindowsPowerShell\v1.0")]
+USERS_DIR = os.path.dirname(os.environ.get("PUBLIC", r"C:\Users\Public"))
+PROGRAM_DIRS = tuple(os.path.normcase(os.environ.get(v, d) + "\\") for v, d in (
+    ("ProgramFiles", r"C:\Program Files"), ("ProgramFiles(x86)", r"C:\Program Files (x86)")))
 LOLBINS_NET = frozenset({"mshta.exe", "regsvr32.exe", "rundll32.exe", "msiexec.exe", "wscript.exe", "cscript.exe"})
 CMD_BUILTINS = frozenset("""assoc break cd chdir cls color copy date del dir echo endlocal erase exit for ftype goto
 if md mkdir mklink move path pause popd prompt pushd rd rem ren rename rmdir set setlocal shift time title type ver
@@ -90,6 +93,17 @@ def find_file(name: str, extra_dirs: tuple = ()) -> str:
             if d and os.path.isfile(full):
                 return full
     return name
+
+
+def system_twin(path: str) -> bool:
+    """Файл назван как файл из System32/SysWOW64, но лежит вне папки Windows и вне Program Files
+    (маскировка, подмена DLL). В Program Files без прав администратора не записать, а программы там законно
+    носят свои find.exe/sort.exe/version.dll (Git, MSYS2, игры) — их не считаем."""
+    base = os.path.basename(path)
+    low = os.path.normcase(path)
+    return bool(base) and os.path.isabs(path) and \
+        not low.startswith((os.path.normcase(WINDIR + "\\"),) + PROGRAM_DIRS) and \
+        any(os.path.isfile(os.path.join(d, base)) for d in (SYSTEM32, os.path.join(WINDIR, "SysWOW64")))
 
 
 def split(cmd: str) -> tuple[str, str]:

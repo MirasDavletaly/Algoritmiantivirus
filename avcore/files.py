@@ -9,6 +9,7 @@ import logging
 import mmap
 import msvcrt
 import os
+import stat
 import threading
 import time
 from collections import Counter
@@ -20,7 +21,7 @@ from pathlib import Path
 
 import yara
 
-from . import pe_heuristics, trust, vss, winapi
+from . import cmdline, pe_heuristics, trust, vss, winapi
 from .db import CacheEntry, Database
 from .models import Finding, ScanResult, Severity, Skipped
 from .signatures import YaraEngine
@@ -447,6 +448,30 @@ class FileScanner:
         cert = self.db.lookup_cert(t["leaf_sha1"], t["leaf_sha256"]) if t and t["leaf_sha1"] else None
         finding = file_verdict(shown, sha256, md5, self.db.lookup_hash(sha256, md5), analysis, cert, extra, forced)
         return Outcome(finding=finding, sha256=sha256, md5=md5, analysis=analysis)
+
+
+def inspect_file(scanner: FileScanner, path: str) -> tuple[Outcome | None, dict | None]:
+    """Проверка одного файла по пути (автозапуск, процессы): (Outcome, подпись скрипта | None);
+    (None, None) — файла нет или это папка."""
+    long = to_long(path)
+    try:
+        st = os.lstat(long)
+    except FileNotFoundError:
+        return None, None
+    except OSError as e:
+        return Outcome("skipped", skipped=Skipped(path, skip_reason(e))), None
+    if stat.S_ISDIR(st.st_mode):
+        return None, None
+    out = scanner(long, st)[0]          # потоки ADS здесь не нужны — их проверяет сканер файлов
+    script_trust = None
+    if out.analysis is not None and not out.analysis.get("pe") and \
+            os.path.splitext(path)[1].lower() in cmdline.SCRIPT_EXT:
+        try:   # скрипты тоже подписывают (и Microsoft — каталогами): нужно, чтобы не помечать системные
+            with open_shared(long) as f:
+                script_trust = trust.verify(long, msvcrt.get_osfhandle(f.fileno()))
+        except OSError:
+            pass
+    return out, script_trust
 
 
 def hash_file(path: str) -> tuple[bytes, bytes]:

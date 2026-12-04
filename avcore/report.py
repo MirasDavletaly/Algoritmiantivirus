@@ -18,6 +18,9 @@ STAT_RU = {
     "dirs": "Папок", "streams": "Альтернативных потоков NTFS (ADS)",
     "locked": "Занятых файлов прочитано (теневая копия / MFT)",
     "autoruns": "Записей автозапуска", "autoruns_files": "Файлов автозапуска проверено",
+    "processes": "Процессов", "processes_memory": "Процессов, чья память прочитана",
+    "modules": "Загруженных модулей (DLL)", "modules_files": "Файлов модулей проверено",
+    "memory_bytes": "Байт памяти проверено YARA",
 }
 SEV_RANK = {v: k for k, v in SEVERITY_RU.items()}
 SKIPPED_SHOWN = 300
@@ -52,6 +55,22 @@ def autoruns_table(rows: list[dict]) -> str:
         out.append(f"<tr><td>{e(i['category'])}</td><td class='path'>{e(i['location'])}<br><b>{e(i['name'])}</b>{user}</td>"
                    f"<td class='path'>{e(i['command'])}{note}</td><td>{e(i['signature'] or '—')}{state}{sha}</td>"
                    f"<td>{verdict}</td></tr>")
+    out.append("</table>")
+    return "\n".join(out)
+
+
+def processes_table(rows: list[dict]) -> str:
+    e = escape
+    out = ["<table class='inv'><tr><th>PID</th><th>Процесс</th><th>Файл и командная строка</th>"
+           "<th>Подпись</th><th>Память</th><th>Вердикт</th></tr>"]
+    for i in rows:
+        parent = f"<br><span class='meta'>родитель: {e(i['parent'] or '?')} ({i['ppid']})</span>"
+        user = f"<br><span class='meta'>{e(i['user'])}</span>" if i["user"] else ""
+        cmd = f"<br><span class='meta'>{e(i['command'][:400])}</span>" if i["command"] else ""
+        verdict = f"<b>{e(i['verdict'])}</b>" if i["verdict"] else "ок"
+        out.append(f"<tr><td>{i['pid']}</td><td><b>{e(i['name'])}</b>{parent}{user}</td>"
+                   f"<td class='path'>{e(i['exe'] or '—')}{cmd}</td><td>{e(i['signature'] or '—')}</td>"
+                   f"<td>{e(i['memory'])}</td><td>{verdict}</td></tr>")
     out.append("</table>")
     return "\n".join(out)
 
@@ -96,6 +115,18 @@ def render_html(r: ScanResult) -> str:
                    f"Microsoft ({len(other)}). Записи с кодом Microsoft ({len(ms)}) свёрнуты в конце раздела.</p>")
         out.append(autoruns_table(other))
         out.append(f"<details><summary>Код Microsoft — {len(ms)}</summary>{autoruns_table(ms)}</details>")
+
+    inv = r.inventory.get("processes")
+    if inv is not None:
+        other = sorted((i for i in inv if not i["ms"]),
+                       key=lambda i: (-SEV_RANK.get(i["verdict"], -1), i["name"].lower(), i["pid"]))
+        ms = sorted((i for i in inv if i["ms"]), key=lambda i: (i["name"].lower(), i["pid"]))
+        out.append(f"<h2>Процессы ({len(inv)})</h2><p class='meta'>Ниже — процессы, чей файл не подписан Microsoft "
+                   f"или с находками ({len(other)}). Процессы Windows без находок ({len(ms)}) свёрнуты в конце "
+                   f"раздела. «Без файла» — исполняемая память, не связанная с файлом на диске (у браузеров и .NET "
+                   f"с JIT это норма).</p>")
+        out.append(processes_table(other))
+        out.append(f"<details><summary>Процессы Windows — {len(ms)}</summary>{processes_table(ms)}</details>")
 
     out.append("<h2>Статистика</h2><table>")
     for k, v in r.stats.items():

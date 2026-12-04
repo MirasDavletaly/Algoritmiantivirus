@@ -13,6 +13,7 @@ dependencies = [
     "pefile>=2024.8.26",
     "dissect.ntfs>=3.16,<4",   # сырое чтение NTFS (MFT). Лицензия AGPL-3.0 — см. README
     "pywin32>=306",            # WMI: теневые копии (VSS)
+    "psutil>=5.9",             # процессы: путь к файлу и пользователь
 ]
 
 [project.optional-dependencies]

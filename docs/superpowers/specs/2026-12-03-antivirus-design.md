@@ -37,7 +37,7 @@ Cross-view = одна проверка, два бэкенда данных:
 
 ```
 avcore/  models, winapi (+привилегии, ADS), db, hashing, signatures, updater, trust, pe_heuristics, vss,
-         rawdisk, registry, cmdline (разбор команд), files, persistence (автозапуск), processes, memory, drivers, boot, network,
+         rawdisk, registry, cmdline (разбор команд), files, persistence (автозапуск), processes (процессы, модули), memory (чтение памяти), drivers, boot, network,
          etw, realtime, quarantine, offline, report, config
 cli.py   gui/   rules/   testkit/   tests/   winpe/   driver/ (необязательно)
 ```
@@ -45,7 +45,7 @@ cli.py   gui/   rules/   testkit/   tests/   winpe/   driver/ (необязат�
 
 ## Зависимости
 
-pefile, yara-python 4.5 (сканирование памяти по PID), psutil, pywin32 (COM: планировщик, WMI, BITS,
+pefile, yara-python 4.5 (по регионам памяти, прочитанным ReadProcessMemory: исполняемая память без файла, --deep — данные), psutil (путь и пользователь процесса; родитель, время и потоки — NtQuerySystemInformation), pywin32 (COM: планировщик, WMI, BITS,
 VSS; ReadDirectoryChangesW), dissect.ntfs (AGPL-3.0: при распространении — открыть код или заменить своим разбором MFT), regipy, dissect.cim и dissect.esedb (офлайн WMI/BITS),
 signify, cryptography (AES-GCM), PySide6; сборка — pyinstaller; тесты — pytest.
 Stdlib: sqlite3, hashlib, ctypes, concurrent.futures, struct/zlib, urllib, html, logging, argparse.
@@ -55,6 +55,8 @@ Stdlib: sqlite3, hashlib, ctypes, concurrent.futures, struct/zlib, urllib, html,
 - Никогда не удалять/не менять файлы автоматически. Только карантин после подтверждения.
 - Файл с валидной цепочкой до корня Microsoft (включая каталожные подписи) не предлагается к карантину.
 - Для rundll32/regsvr32/mshta/powershell в автозапуске оценивается аргумент, а не подписанный бинарник.
+- Признаки настройки и памяти (внедрённый код, подмена образа, родитель, команда) не снижаются подписью:
+  внедрение в подписанный Microsoft процесс остаётся находкой. Карантин — только если опасен сам файл.
 - Баллы эвристики: <30 чисто, 30–59 подозрительно (низкая), 60–79 подозрительно (высокая),
   ≥80 вероятно вредоносно. Хеш/YARA — отдельная шкала высокой уверенности.
 - Кэш: (серийник тома, FileID, размер, mtime) → хеши + результат YARA + версия правил.

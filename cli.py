@@ -10,7 +10,7 @@ import sys
 from collections import Counter
 from pathlib import Path
 
-from avcore import config, files, persistence, rawdisk, report, updater, vss
+from avcore import config, files, persistence, processes, rawdisk, report, updater, vss
 from avcore.db import Database
 from avcore.models import SEVERITY_RU
 from avcore.signatures import YaraEngine
@@ -74,6 +74,13 @@ def run_autoruns(db: Database, engine: YaraEngine, args, settings: config.Settin
                             workers=args.workers or settings.worker_count(), use_cache=not args.no_cache, locked=locked)
 
 
+def run_processes(db: Database, engine: YaraEngine, args, settings: config.Settings):
+    sys.stderr.write("Проверка процессов и памяти…\n")
+    return processes.scan(db, engine, max_size=(args.max_size or settings.max_file_size_mb) * 2**20,
+                          workers=args.workers or settings.worker_count(), use_cache=not args.no_cache,
+                          deep=getattr(args, "deep", False), pids=getattr(args, "pid", None))
+
+
 def output(result, data: Path) -> int:
     """Итоги в консоль + отчёты HTML/JSON. Код выхода: 1 — есть находки."""
     ordered = sorted(result.findings, key=lambda f: (-f.severity, -f.confidence, f.path))
@@ -91,11 +98,11 @@ def output(result, data: Path) -> int:
 
 
 def merge(result, extra) -> None:
-    """Добавить результат проверки автозапуска к результату сканера файлов."""
+    """Добавить результат проверки автозапуска/процессов к результату сканера файлов."""
     result.findings += extra.findings
     result.skipped += extra.skipped
     result.inventory.update(extra.inventory)
-    result.stats.update({k: v for k, v in extra.stats.items() if k.startswith("autoruns")})
+    result.stats.update({k: v for k, v in extra.stats.items() if k not in ("findings", "skipped")})
     result.stats["findings"], result.stats["skipped"] = len(result.findings), len(result.skipped)
     result.finished = extra.finished
 
@@ -105,6 +112,28 @@ def autoruns_summary(result) -> str:
     other = sum(1 for i in inv if not i["ms"])
     return (f"Автозапуск: записей {len(inv)} (не Microsoft: {other}), файлов проверено "
             f"{result.stats.get('autoruns_files', 0)}")
+
+
+def processes_summary(result) -> str:
+    inv = result.inventory.get("processes", [])
+    s = result.stats
+    return (f"Процессы: {len(inv)} (не Microsoft: {sum(1 for i in inv if not i['ms'])}), память прочитана у "
+            f"{s.get('processes_memory', 0)}, модулей {s.get('modules', 0)} (файлов проверено "
+            f"{s.get('modules_files', 0)}), памяти через YARA {s.get('memory_bytes', 0) // 2**20} МБ")
+
+
+def cmd_memory(args, data: Path, settings: config.Settings, db: Database) -> int:
+    engine, warnings, admin = prepare(data, db)
+    if not admin:
+        warnings.append("Без прав администратора память процессов служб, других пользователей и программ, "
+                        "запущенных от администратора, не читается.")
+        print("! " + warnings[-1], file=sys.stderr)
+    result = run_processes(db, engine, args, settings)
+    result.info = {"Доступ": "администратор, SeDebugPrivilege" if admin else "обычный пользователь",
+                   **db_info(db, engine), "warnings": warnings}
+    dur = (result.finished - result.started).total_seconds()
+    print(f"Готово за {dur:.0f} с. {processes_summary(result)}, не удалось проверить {len(result.skipped)}")
+    return output(result, data)
 
 
 def cmd_autoruns(args, data: Path, settings: config.Settings, db: Database) -> int:
@@ -149,8 +178,9 @@ def cmd_scan(args, data: Path, settings: config.Settings, db: Database) -> int:
                             max_size=max_size, workers=workers, use_cache=not args.no_cache,
                             exclude=[str(data)], progress=print_progress, locked=locked)
         sys.stderr.write("\n")
-        if args.cmd != "scan" and not result.interrupted:   # быстрая и полная проверки включают автозапуск
+        if args.cmd != "scan" and not result.interrupted:   # быстрая и полная проверки: + автозапуск и процессы
             merge(result, run_autoruns(db, engine, args, settings, locked))
+            merge(result, run_processes(db, engine, args, settings))
     finally:
         if snapshots:
             snapshots.close()
@@ -168,6 +198,8 @@ def cmd_scan(args, data: Path, settings: config.Settings, db: Database) -> int:
           + (" — ПРЕРВАНО" if result.interrupted else ""))
     if "autoruns" in result.inventory:
         print(autoruns_summary(result))
+    if "processes" in result.inventory:
+        print(processes_summary(result))
     return output(result, data)
 
 
@@ -253,7 +285,8 @@ def cmd_info(args, data: Path, settings: config.Settings, db: Database) -> int:
 def main(argv: list[str] | None = None) -> int:
     for stream in (sys.stdout, sys.stderr):
         stream.reconfigure(errors="replace")
-    ap = argparse.ArgumentParser(prog="avscan", description="Антивирусный сканер: хеши, YARA, подписи, PE-эвристика")
+    ap = argparse.ArgumentParser(prog="avscan", description="Антивирусный сканер: хеши, YARA, подписи, PE-эвристика, "
+                                                         "автозапуск, процессы и память")
     ap.add_argument("--data-dir", help="папка данных (по умолчанию %%ProgramData%%\\Antivirus)")
     ap.add_argument("-v", "--verbose", action="store_true")
     sub = ap.add_subparsers(dest="cmd", required=True)
@@ -271,6 +304,13 @@ def main(argv: list[str] | None = None) -> int:
     p.add_argument("paths", nargs="+")
     scan_opts(p)
     p = sub.add_parser("autoruns", help="проверить автозапуск: Run, службы, драйверы, задачи, WMI, IFEO, LSA…")
+    p.add_argument("--workers", type=int, help="число потоков")
+    p.add_argument("--max-size", type=int, help="лимит размера файла, МБ")
+    p.add_argument("--no-cache", action="store_true", help="перепроверить файлы, игнорируя кэш")
+    p = sub.add_parser("memory", help="проверить процессы и их память: внедрённый код, подмена образа, модули")
+    p.add_argument("--deep", action="store_true",
+                   help="ещё и YARA по данным процессов (не только по исполняемой памяти) — дольше")
+    p.add_argument("--pid", type=int, nargs="+", help="проверить только эти процессы")
     p.add_argument("--workers", type=int, help="число потоков")
     p.add_argument("--max-size", type=int, help="лимит размера файла, МБ")
     p.add_argument("--no-cache", action="store_true", help="перепроверить файлы, игнорируя кэш")
@@ -293,7 +333,7 @@ def main(argv: list[str] | None = None) -> int:
     setup_logging(data, args.verbose)
     settings = config.load_settings(data)
     db = Database(data / "av.db")
-    handler = {"quick": cmd_scan, "full": cmd_scan, "scan": cmd_scan, "autoruns": cmd_autoruns,
+    handler = {"quick": cmd_scan, "full": cmd_scan, "scan": cmd_scan, "autoruns": cmd_autoruns, "memory": cmd_memory,
                "update": cmd_update, "allow": cmd_allow, "info": cmd_info}[args.cmd]
     try:
         return handler(args, data, settings, db)
