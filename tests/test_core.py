@@ -97,15 +97,16 @@ def test_yara_marker_detection_explains_itself(env):
 
 
 def test_generic_rules_are_low_and_corroboration_raises_level():
-    from avcore.signatures import file_finding
+    from avcore.verdict import file_verdict
     generic = {"rule": "ELCEEF_HTML_Smuggling_A", "ns": "yf", "score": 75,
                "description": "Generic detection for HTML smuggling", "author": "", "strings": []}
     family = {"rule": "MAL_Emotet_Loader", "ns": "yf", "score": 75, "description": "Detects Emotet",
               "author": "", "strings": []}
-    f = file_finding("x.js", b"\0" * 32, b"\0" * 16, None, [generic])
+    verdict = lambda hits: file_verdict(r"C:\p\x.js", b"\0" * 32, b"\0" * 16, None, {"yara": hits, "pe": None})
+    f = verdict([generic])
     assert f.severity == Severity.LOW and f.confidence == 60 and f.action == "review"
-    assert file_finding("x", b"\0" * 32, b"\0" * 16, None, [family]).severity == Severity.MEDIUM
-    both = file_finding("x", b"\0" * 32, b"\0" * 16, None, [generic, family])
+    assert verdict([family]).severity == Severity.MEDIUM
+    both = verdict([generic, family])
     assert both.severity == Severity.HIGH and any("2 разных правил" in r for r in both.reasons)
 
 

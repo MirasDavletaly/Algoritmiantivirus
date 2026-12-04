@@ -1,4 +1,4 @@
-"""Сигнатурный анализ: YARA-правила и вердикт по совпадениям хеша/YARA."""
+"""Сигнатурный анализ: YARA-правила и их классификация (вердикт по файлу — в verdict.py)."""
 import hashlib
 import logging
 import os
@@ -7,7 +7,7 @@ from pathlib import Path
 
 import yara
 
-from .models import Finding, Severity
+from .models import Severity
 
 log = logging.getLogger(__name__)
 
@@ -128,51 +128,3 @@ def severity_for_hit(hit: dict) -> Severity:
     if is_generic(hit):
         return Severity.MEDIUM if hit["score"] >= 80 else Severity.LOW
     return Severity.HIGH if hit["score"] >= 80 else Severity.MEDIUM
-
-
-def file_finding(path: str, sha256: bytes, md5: bytes,
-                 hash_hit: tuple[str, str] | None, hits: list[dict]) -> Finding | None:
-    """Одна находка на файл: объединяет совпадение хеша и все YARA-правила."""
-    if not hash_hit and not hits:
-        return None
-    reasons: list[str] = []
-    severity, confidence = Severity.INFO, 0
-
-    if hash_hit:
-        name, source = hash_hit
-        reasons.append(f"SHA-256/MD5 файла совпадает с известным образцом из базы «{source}»"
-                       + (f": {name}" if name else ""))
-        severity, confidence = Severity.CRITICAL, 99
-
-    for h in sorted(hits, key=lambda h: (severity_for_hit(h), h["score"]), reverse=True):
-        generic = is_generic(h)
-        line = (f"Сработало YARA-правило {h['ns']}:{h['rule']} (оценка {h['score']}/100, "
-                f"{'общее эвристическое — возможны ложные срабатывания' if generic else 'конкретное семейство/инструмент'})")
-        if h["description"]:
-            line += f" — {h['description']}"
-        if h["strings"]:
-            line += f"; совпадения: {', '.join(h['strings'])}"
-        reasons.append(line)
-        severity = max(severity, severity_for_hit(h))
-        confidence = max(confidence, min(60 if generic else 95, h["score"]))
-
-    if not hash_hit and len({h["rule"] for h in hits}) >= 2 and severity < Severity.HIGH:
-        severity = Severity(severity + 1)
-        reasons.append(f"Независимо сработали {len({h['rule'] for h in hits})} разных правил — уровень повышен")
-
-    if hash_hit:
-        title = f"Известное ВПО: {hash_hit[0] or 'образец из ' + hash_hit[1]}"
-    else:
-        top = max(hits, key=lambda h: h["score"])
-        title = f"YARA: {top['rule']}"
-    return Finding(
-        module="files",
-        title=title,
-        path=path,
-        severity=severity,
-        confidence=confidence,
-        reasons=reasons,
-        evidence={"sha256": sha256.hex(), "md5": md5.hex(),
-                  "yara": [f"{h['ns']}:{h['rule']}" for h in hits]},
-        action="quarantine" if severity >= Severity.HIGH else "review",
-    )

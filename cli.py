@@ -72,7 +72,8 @@ def cmd_scan(args, data: Path, settings: config.Settings, db: Database) -> int:
                         max_size=max_size, workers=workers, use_cache=not args.no_cache,
                         exclude=[str(data)], progress=print_progress)
     sys.stderr.write("\n")
-    result.info = {"Хешей в базе": db.hash_count(), "Версия правил YARA": engine.version,
+    result.info = {"Хешей в базе": db.hash_count(), "Сертификатов в блок-листе": db.cert_count(),
+                   "Версия правил YARA": engine.version,
                    "Файлы правил": ", ".join(engine.files) or "нет",
                    "Обновление MalwareBazaar (полное)": db.get_meta("mb_full_at", "никогда"),
                    "Обновление MalwareBazaar (свежее)": db.get_meta("mb_recent_at", "никогда"),
@@ -121,6 +122,7 @@ def cmd_update(args, data: Path, settings: config.Settings, db: Database) -> int
         try:
             r = updater.update_hashes(db, key, data, force_full=args.full)
             print(f"MalwareBazaar {r['file']}: записей {r['records']}, новых хешей {r['added']}, всего {r['total']}")
+            print(f"Блок-лист сертификатов abuse.ch: {updater.update_certs(db, key, data)} отпечатков")
         except updater.UpdateError as e:
             print(f"MalwareBazaar: {e}", file=sys.stderr)
             failed = True
@@ -167,6 +169,7 @@ def cmd_info(args, data: Path, settings: config.Settings, db: Database) -> int:
     print(f"Папка данных:        {data}")
     print(f"Права администратора: {'да' if is_admin() else 'нет'}")
     print(f"Хешей в базе:        {db.hash_count()}")
+    print(f"Блок-лист сертиф.:   {db.cert_count()} (обновлён {db.get_meta('cscb_at', 'никогда')})")
     print(f"MalwareBazaar:       полное {db.get_meta('mb_full_at', 'никогда')}, свежее {db.get_meta('mb_recent_at', 'никогда')}")
     print(f"YARA:                версия {engine.version}, файлы: {', '.join(engine.files) or 'нет'}")
     for ns, err in engine.broken:
@@ -178,7 +181,7 @@ def cmd_info(args, data: Path, settings: config.Settings, db: Database) -> int:
 def main(argv: list[str] | None = None) -> int:
     for stream in (sys.stdout, sys.stderr):
         stream.reconfigure(errors="replace")
-    ap = argparse.ArgumentParser(prog="avscan", description="Антивирусный сканер (этап 1: хеши + YARA)")
+    ap = argparse.ArgumentParser(prog="avscan", description="Антивирусный сканер: хеши, YARA, подписи, PE-эвристика")
     ap.add_argument("--data-dir", help="папка данных (по умолчанию %%ProgramData%%\\Antivirus)")
     ap.add_argument("-v", "--verbose", action="store_true")
     sub = ap.add_subparsers(dest="cmd", required=True)

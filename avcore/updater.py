@@ -141,6 +141,53 @@ def update_hashes(db: Database, key: str, work_dir: Path, force_full: bool = Fal
     return {"file": name, "records": parsed, "added": added, "total": db.hash_count()}
 
 
+def parse_cscb(lines: Iterable[str]) -> Iterator[tuple[bytes, str, str]]:
+    """Code Signing Certificate Blocklist → (отпечаток, имя подписанта, причина). Колонки ищутся по заголовку."""
+    columns: list[str] | None = None
+    idx: dict[str, int | None] = {}
+    for line in lines:
+        body = line.lstrip("# \t") if line.startswith("#") else line
+        if not body.strip():
+            continue
+        rec = next(csv.reader([body], skipinitialspace=True))
+        lowered = [c.strip().lower() for c in rec]
+        if any("thumbprint" in c for c in lowered) and not any(len(c) in (40, 64) and _is_hex(c) for c in lowered):
+            columns = lowered
+            pick = lambda pred: next((i for i, c in enumerate(columns) if pred(c)), None)
+            idx = {"thumb": pick(lambda c: "thumbprint" in c and "algorithm" not in c),
+                   "name": pick(lambda c: "subject" in c), "reason": pick(lambda c: "reason" in c)}
+            continue
+        if line.startswith("#") or columns is None or idx["thumb"] is None or idx["thumb"] >= len(rec):
+            continue
+        thumb = rec[idx["thumb"]].strip().lower().replace(":", "")
+        if len(thumb) not in (40, 64) or not _is_hex(thumb):
+            continue
+        get = lambda k: rec[idx[k]].strip() if idx[k] is not None and idx[k] < len(rec) else ""
+        yield bytes.fromhex(thumb), get("name"), get("reason") or "в блок-листе abuse.ch"
+
+
+def _is_hex(s: str) -> bool:
+    try:
+        bytes.fromhex(s)
+        return True
+    except ValueError:
+        return False
+
+
+def update_certs(db: Database, key: str, work_dir: Path) -> int:
+    if not key:
+        raise UpdateError("нужен Auth-Key abuse.ch (см. avscan update --key)")
+    url = MB_EXPORT.format(key=urllib.parse.quote(key, safe=""), name="cscb.csv")
+    with tempfile.TemporaryDirectory(dir=work_dir) as tmp:
+        path = download(url, Path(tmp) / "cscb.csv", "MalwareBazaar cscb.csv")
+        rows = list(parse_cscb(_lines(path)))
+    if not rows:
+        raise UpdateError("cscb.csv: не найдено ни одного отпечатка (формат изменился?)")
+    db.replace_certs(rows)
+    db.set_meta("cscb_at", datetime.now(timezone.utc).isoformat(timespec="seconds"))
+    return len(rows)
+
+
 def update_yara(rules_dir: Path, package: str) -> Path:
     if package not in YARA_PACKAGES:
         raise UpdateError(f"неизвестный пакет YARA Forge: {package} (есть {', '.join(YARA_PACKAGES)})")

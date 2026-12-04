@@ -24,8 +24,13 @@ CREATE TABLE IF NOT EXISTS cache(
     mtime INTEGER NOT NULL,           -- LastWriteTime, нс
     sha256 BLOB NOT NULL,
     md5 BLOB NOT NULL,
-    yara_ver TEXT NOT NULL,
-    yara_hits TEXT NOT NULL           -- JSON
+    ver TEXT NOT NULL,                -- версия правил YARA + версия анализатора
+    analysis TEXT NOT NULL            -- JSON: {"yara": [...], "pe": {...} | null}
+) WITHOUT ROWID;
+CREATE TABLE IF NOT EXISTS badcert(  -- abuse.ch Code Signing Certificate Blocklist
+    thumb BLOB PRIMARY KEY,           -- SHA-1 или SHA-256 отпечаток сертификата подписанта
+    name TEXT NOT NULL,
+    reason TEXT NOT NULL
 ) WITHOUT ROWID;
 CREATE TABLE IF NOT EXISTS allowhash(  -- разрешённые пользователем файлы (ложные срабатывания)
     sha256 BLOB PRIMARY KEY,
@@ -35,6 +40,9 @@ CREATE TABLE IF NOT EXISTS allowhash(  -- разрешённые пользов�
 """
 
 
+SCHEMA_VERSION = 2   # при изменении таблицы cache она пересоздаётся (это только кэш)
+
+
 @dataclass
 class CacheEntry:
     fkey: bytes
@@ -42,8 +50,8 @@ class CacheEntry:
     mtime: int
     sha256: bytes
     md5: bytes
-    yara_ver: str
-    yara_hits: str
+    ver: str
+    analysis: str
 
 
 class Database:
@@ -55,7 +63,10 @@ class Database:
         c = self._conn()
         c.execute("PRAGMA journal_mode=WAL")
         with c:
+            if c.execute("PRAGMA user_version").fetchone()[0] < SCHEMA_VERSION:
+                c.execute("DROP TABLE IF EXISTS cache")
             c.executescript(SCHEMA)
+            c.execute(f"PRAGMA user_version={SCHEMA_VERSION}")
             c.executemany("INSERT OR IGNORE INTO badhash(hash, name, source) VALUES(?, ?, 'builtin')",
                           [(EICAR_SHA256, EICAR_NAME), (EICAR_MD5, EICAR_NAME)])
 
@@ -112,6 +123,25 @@ class Database:
     def hash_count(self) -> int:
         return self._conn().execute("SELECT COUNT(*) FROM badhash").fetchone()[0]
 
+    # --- блок-лист сертификатов
+    def replace_certs(self, rows: list[tuple[bytes, str, str]]) -> int:
+        with self._conn() as c:
+            c.execute("DELETE FROM badcert")
+            c.executemany("INSERT OR REPLACE INTO badcert VALUES(?, ?, ?)", rows)
+        return len(rows)
+
+    def lookup_cert(self, *thumbs: str) -> str | None:
+        """Отпечатки в hex. Возвращает «имя — причина» или None."""
+        keys = [bytes.fromhex(t) for t in thumbs if t]
+        if not keys:
+            return None
+        row = self._conn().execute(
+            f"SELECT name, reason FROM badcert WHERE thumb IN ({','.join('?' * len(keys))})", keys).fetchone()
+        return f"{row[0]} — {row[1]}" if row else None
+
+    def cert_count(self) -> int:
+        return self._conn().execute("SELECT COUNT(*) FROM badcert").fetchone()[0]
+
     # --- разрешённые файлы: по точному содержимому, изменённый файл проверяется заново
     def allow_add(self, sha256: bytes, note: str) -> None:
         with self._conn() as c:
@@ -128,7 +158,7 @@ class Database:
     # --- кэш файлов
     def cache_get(self, fkey: bytes) -> CacheEntry | None:
         row = self._conn().execute(
-            "SELECT fkey, size, mtime, sha256, md5, yara_ver, yara_hits FROM cache WHERE fkey=?", (fkey,)).fetchone()
+            "SELECT fkey, size, mtime, sha256, md5, ver, analysis FROM cache WHERE fkey=?", (fkey,)).fetchone()
         return CacheEntry(*row) if row else None
 
     def cache_put_many(self, entries: list[CacheEntry]) -> None:
@@ -136,4 +166,4 @@ class Database:
             return
         with self._conn() as c:
             c.executemany("INSERT OR REPLACE INTO cache VALUES(?, ?, ?, ?, ?, ?, ?)",
-                          [(e.fkey, e.size, e.mtime, e.sha256, e.md5, e.yara_ver, e.yara_hits) for e in entries])
+                          [(e.fkey, e.size, e.mtime, e.sha256, e.md5, e.ver, e.analysis) for e in entries])

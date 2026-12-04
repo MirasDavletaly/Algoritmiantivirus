@@ -10,6 +10,7 @@ requires-python = ">=3.12"
 # Зависимости добавляются по мере этапов — здесь только реально используемые.
 dependencies = [
     "yara-python>=4.5,<5",
+    "pefile>=2024.8.26",
 ]
 
 [project.optional-dependencies]

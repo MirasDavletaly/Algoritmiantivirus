@@ -3,6 +3,7 @@ import hashlib
 import json
 import logging
 import mmap
+import msvcrt
 import os
 import threading
 import time
@@ -15,12 +16,17 @@ from pathlib import Path
 
 import yara
 
+from . import pe_heuristics, trust
 from .db import CacheEntry, Database
 from .models import Finding, ScanResult, Severity, Skipped
-from .signatures import YaraEngine, file_finding
+from .signatures import YaraEngine
+from .verdict import file_verdict
 from .winapi import fixed_drives, open_shared
 
 log = logging.getLogger(__name__)
+
+# Меняется при изменении PE-анализа/проверки подписи — старые записи кэша тогда пересчитываются.
+ANALYZER_VERSION = "2"
 
 # Быстрая проверка смотрит только на исполняемое/скрипты/контейнеры (+ любой файл с заголовком MZ).
 QUICK_EXT = frozenset("""
@@ -187,6 +193,7 @@ class FileScanner:
                  max_size: int, use_cache: bool):
         self.db, self.yara = db, yara_engine
         self.quick_filter, self.max_size, self.use_cache = quick_filter, max_size, use_cache
+        self.ver = f"{yara_engine.version}-{ANALYZER_VERSION}"
         self.allowed = {row[0] for row in db.allow_list()}
         self._links_seen: set[bytes] = set()
         self._lock = threading.Lock()
@@ -232,13 +239,13 @@ class FileScanner:
 
                 if self.use_cache and fkey:
                     c = self.db.cache_get(fkey)
-                    if c and c.size == fst.st_size and c.mtime == fst.st_mtime_ns and c.yara_ver == self.yara.version:
-                        out = self._verdict(shown, c.sha256, c.md5, json.loads(c.yara_hits))
+                    if c and c.size == fst.st_size and c.mtime == fst.st_mtime_ns and c.ver == self.ver:
+                        out = self._verdict(shown, c.sha256, c.md5, json.loads(c.analysis))
                         if out.kind == "scanned":
                             out.kind = "cached"
                         return out
 
-                sha256, md5, hits, partial = self._read_and_match(f, fst.st_size)
+                sha256, md5, analysis, partial = self._analyze(f, path, fst.st_size)
         except FileNotFoundError:
             return Outcome("gone")
         except OSError as e:
@@ -253,31 +260,40 @@ class FileScanner:
         except ValueError:   # файл обнулили между fstat и mmap
             return Outcome("skipped", skipped=Skipped(shown, "файл изменился во время проверки"))
 
-        out = self._verdict(shown, sha256, md5, hits)
+        out = self._verdict(shown, sha256, md5, analysis)
         out.size = fst.st_size
         if partial:
             out.skipped = Skipped(shown, partial)
         elif fkey:   # частичный результат в кэш не кладём
-            out.cache = CacheEntry(fkey, fst.st_size, fst.st_mtime_ns, sha256, md5, self.yara.version, json.dumps(hits))
+            out.cache = CacheEntry(fkey, fst.st_size, fst.st_mtime_ns, sha256, md5, self.ver, json.dumps(analysis))
         return out
 
-    def _read_and_match(self, f, size: int) -> tuple[bytes, bytes, list[dict], str]:
+    def _analyze(self, f, path: str, size: int) -> tuple[bytes, bytes, dict, str]:
+        """Хеши + YARA; для PE ещё подпись и эвристика. Возвращает (sha256, md5, analysis, причина_неполноты)."""
         if size == 0:
-            return hashlib.sha256().digest(), hashlib.md5().digest(), [], ""
+            return hashlib.sha256().digest(), hashlib.md5().digest(), {"yara": [], "pe": None}, ""
+        partial = ""
         with mmap.mmap(f.fileno(), 0, access=mmap.ACCESS_READ) as mm:
             sha256 = hashlib.sha256(mm).digest()
             md5 = hashlib.md5(mm).digest()
             try:
-                return sha256, md5, self.yara.match(mm), ""
+                hits = self.yara.match(mm)
             except yara.TimeoutError:
-                return sha256, md5, [], "YARA не уложилась в таймаут — проверен только хеш"
+                hits, partial = [], "YARA не уложилась в таймаут — проверены хеш, подпись и эвристика"
             except yara.Error as e:
-                return sha256, md5, [], f"ошибка YARA: {e} — проверен только хеш"
+                hits, partial = [], f"ошибка YARA: {e} — проверены хеш, подпись и эвристика"
+            pe = None
+            if mm[:2] == b"MZ":
+                pe = pe_heuristics.analyze(mm, size)
+                pe["trust"] = trust.verify(path, msvcrt.get_osfhandle(f.fileno()))
+        return sha256, md5, {"yara": hits, "pe": pe}, partial
 
-    def _verdict(self, shown: str, sha256: bytes, md5: bytes, hits: list[dict]) -> Outcome:
+    def _verdict(self, shown: str, sha256: bytes, md5: bytes, analysis: dict) -> Outcome:
         if sha256 in self.allowed:
             return Outcome("allowed")
-        return Outcome(finding=file_finding(shown, sha256, md5, self.db.lookup_hash(sha256, md5), hits))
+        t = (analysis.get("pe") or {}).get("trust")
+        cert = self.db.lookup_cert(t["leaf_sha1"], t["leaf_sha256"]) if t and t["leaf_sha1"] else None
+        return Outcome(finding=file_verdict(shown, sha256, md5, self.db.lookup_hash(sha256, md5), analysis, cert))
 
 
 def hash_file(path: str) -> tuple[bytes, bytes]:
