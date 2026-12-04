@@ -109,7 +109,7 @@ tdh.TdhGetEventInformation.argtypes = [ctypes.POINTER(EVENT_RECORD), wintypes.UL
                                        ctypes.c_void_p, ctypes.POINTER(wintypes.ULONG)]
 
 # Типы полей TDH (TDH_INTYPE_*), которые разбираются; на остальных разбор события останавливается
-IN_UNICODE, IN_ANSI, IN_BINARY, IN_GUID, IN_POINTER = 1, 2, 14, 15, 16
+IN_UNICODE, IN_ANSI, IN_BINARY, IN_GUID, IN_POINTER, IN_SID = 1, 2, 14, 15, 16, 19
 FIXED = {3: "b", 4: "B", 5: "h", 6: "H", 7: "i", 8: "I", 9: "q", 10: "Q", 11: "f", 12: "d", 13: "i", 17: "q",
          20: "I", 21: "Q"}
 P_STRUCT, P_PARAM_LENGTH, P_PARAM_COUNT, P_FIXED_LENGTH = 0x1, 0x2, 0x4, 0x10
@@ -166,6 +166,11 @@ def decode(layout: list[tuple[str, int, int]], data: bytes, ptr_size: int = 8) -
                 v, off = struct.unpack_from("<Q" if ptr_size == 8 else "<I", data, off)[0], off + ptr_size
             elif intype == IN_GUID:
                 v, off = str(uuid.UUID(bytes_le=data[off:off + 16])), off + 16
+            elif intype == IN_SID:              # переменной длины: 8 байт + 4 на каждую подчинённую часть
+                n = data[off + 1]
+                auth = int.from_bytes(data[off + 2:off + 8], "big")
+                subs = struct.unpack_from(f"<{n}I", data, off + 8)
+                v, off = "-".join(["S", str(data[off]), str(auth), *map(str, subs)]), off + 8 + 4 * n
             elif intype in FIXED:
                 fmt = "<" + FIXED[intype]
                 v, off = struct.unpack_from(fmt, data, off)[0], off + struct.calcsize(fmt)
@@ -176,7 +181,7 @@ def decode(layout: list[tuple[str, int, int]], data: bytes, ptr_size: int = 8) -
             if off > len(data):
                 break
             out[name] = v
-    except (struct.error, ValueError):
+    except (struct.error, ValueError, IndexError):
         pass
     return out
 

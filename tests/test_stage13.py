@@ -81,8 +81,8 @@ def mon(tmp_path):
 def test_etw_structs_and_decode():
     assert (ctypes.sizeof(etw.EVENT_TRACE_PROPERTIES), ctypes.sizeof(etw.EVENT_RECORD),
             ctypes.sizeof(etw.EVENT_TRACE_LOGFILEW)) == (120, 112, 448)
-    specs = [("FileObject", 0, etw.IN_POINTER), ("IssuingThreadId", 0, 8), ("FilePath", 0, etw.IN_UNICODE),
-             ("Extra", etw.P_STRUCT, 0)]
+    specs = [("FileObject", 0, etw.IN_POINTER), ("IssuingThreadId", 0, 8), ("MandatoryLabel", 0, etw.IN_SID),
+             ("FilePath", 0, etw.IN_UNICODE), ("Extra", etw.P_STRUCT, 0)]
     head = bytearray(112)
     struct.pack_into("<I", head, 104, len(specs))
     props, names = b"", b""
@@ -90,12 +90,15 @@ def test_etw_structs_and_decode():
         props += struct.pack("<IIHHIHH", flags, 112 + 24 * len(specs) + len(names), intype, 0, 0, 1, 0) + bytes(4)
         names += name.encode("utf-16-le") + b"\0\0"
     layout = etw.parse_layout(bytes(head) + props + names)
-    assert layout == [("FileObject", etw.IN_POINTER, 0), ("IssuingThreadId", 8, 0), ("FilePath", etw.IN_UNICODE, 0),
-                      ("Extra", etw.UNPARSED, 0)]
+    assert layout == [("FileObject", etw.IN_POINTER, 0), ("IssuingThreadId", 8, 0), ("MandatoryLabel", etw.IN_SID, 0),
+                      ("FilePath", etw.IN_UNICODE, 0), ("Extra", etw.UNPARSED, 0)]
     path = r"\Device\HarddiskVolume3\Users\bob\Documents\отчёт.docx"
-    data = struct.pack("<QI", 0xFFFF8000DEAD, 1234) + path.encode("utf-16-le") + b"\0\0"
-    assert etw.decode(layout, data) == {"FileObject": 0xFFFF8000DEAD, "IssuingThreadId": 1234, "FilePath": path}
+    high = bytes([1, 1, 0, 0, 0, 0, 0, 16]) + struct.pack("<I", 0x3000)          # S-1-16-12288: высокий уровень
+    data = struct.pack("<QI", 0xFFFF8000DEAD, 1234) + high + path.encode("utf-16-le") + b"\0\0"
+    assert etw.decode(layout, data) == {"FileObject": 0xFFFF8000DEAD, "IssuingThreadId": 1234,
+                                        "MandatoryLabel": "S-1-16-12288", "FilePath": path}
     assert etw.decode(layout, data[:10]) == {"FileObject": 0xFFFF8000DEAD}         # обрезанное событие — до обрыва
+    assert etw.decode(layout, data[:13]) == {"FileObject": 0xFFFF8000DEAD, "IssuingThreadId": 1234}
 
 
 @pytest.mark.skipif(ADMIN, reason="проверка отказа без прав")
@@ -115,7 +118,9 @@ def test_etw_process_start_event():
         p = subprocess.Popen(["cmd.exe", "/c", "exit"], creationflags=0x08000000)
         p.wait(10)
         ev = wait_for(lambda: next((e for e in seen if e.props.get("ProcessID") == p.pid), None), 10)
-        assert ev and ev.props["ParentProcessID"] == os.getpid() and ev.props["ImageName"].lower().endswith("cmd.exe")
+        assert ev, "событие запуска не пришло"
+        assert ev.props["ParentProcessID"] == os.getpid(), ev.props
+        assert ev.props.get("ImageName", "").lower().endswith("cmd.exe"), ev.props
     finally:
         s.stop()
 
