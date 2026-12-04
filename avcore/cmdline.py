@@ -11,12 +11,57 @@ import os
 import re
 from dataclasses import dataclass, field
 
-WINDIR = os.environ.get("SystemRoot", r"C:\Windows")
-SYSTEM32 = os.path.join(WINDIR, "System32")
-SEARCH_DIRS = [SYSTEM32, WINDIR, os.path.join(SYSTEM32, "Wbem"), os.path.join(SYSTEM32, r"WindowsPowerShell\v1.0")]
-USERS_DIR = os.path.dirname(os.environ.get("PUBLIC", r"C:\Users\Public"))
-PROGRAM_DIRS = tuple(os.path.normcase(os.environ.get(v, d) + "\\") for v, d in (
-    ("ProgramFiles", r"C:\Program Files"), ("ProgramFiles(x86)", r"C:\Program Files (x86)")))
+# Пути системы, которую проверяем. Обычно это работающая Windows; в офлайн-режиме (use_target) — другая
+# установка Windows, чей системный диск подключён папкой ROOT (флешка WinPE, диск другого компьютера).
+# ponytail: состояние модуля — одна цель на процесс (avscan offline); тесты возвращают use_live()
+ROOT = WINDIR = SYSTEM32 = USERS_DIR = ""
+SEARCH_DIRS: list[str] = []
+PROGRAM_DIRS: tuple = ()
+TARGET = None        # офлайн: (регулярка «C:\» целевой системы, на что её менять, переменные окружения цели)
+
+
+def _set(windir: str, users: str, programs: tuple, root: str) -> None:
+    global ROOT, WINDIR, SYSTEM32, USERS_DIR, SEARCH_DIRS, PROGRAM_DIRS
+    ROOT, WINDIR, USERS_DIR = root, windir, users
+    SYSTEM32 = os.path.join(windir, "System32")
+    SEARCH_DIRS = [SYSTEM32, windir, os.path.join(SYSTEM32, "Wbem"), os.path.join(SYSTEM32, r"WindowsPowerShell\v1.0")]
+    PROGRAM_DIRS = tuple(os.path.normcase(p + "\\") for p in programs if p)
+
+
+def use_live() -> None:
+    global TARGET
+    TARGET = None
+    e = os.environ.get
+    _set(e("SystemRoot", r"C:\Windows"), os.path.dirname(e("PUBLIC", r"C:\Users\Public")),
+         (e("ProgramFiles", r"C:\Program Files"), e("ProgramFiles(x86)", r"C:\Program Files (x86)")),
+         e("SystemDrive", "C:") + "\\")
+
+
+def use_target(drive: str, root: str, env: dict[str, str]) -> None:
+    """Офлайн: пути целевой системы с диска drive ('C:') лежат в папке root ('E:\\' или любая папка).
+    env — её переменные окружения (как записаны в её реестре, пути от drive)."""
+    global TARGET
+    drive, root = drive.rstrip("\\").upper() + "\\", root.rstrip("\\") + "\\"
+    if root.lower() == drive.lower():
+        rx = None                                  # цель на той же букве — пути совпадают
+    else:                                          # повторная замена не должна портить уже заменённое
+        tail = root[3:] if root[:3].lower() == drive.lower() else ""
+        rx = re.compile(r"(?<![\w\\])" + re.escape(drive) + (f"(?!{re.escape(tail)})" if tail else ""), re.I)
+    TARGET = (rx, root, {})
+    env = {k.upper(): host(v) for k, v in env.items()}
+    TARGET = (rx, root, env)
+    _set(env["SYSTEMROOT"], env.get("PROFILESDIRECTORY", root + "Users"),
+         (env.get("PROGRAMFILES", ""), env.get("PROGRAMFILES(X86)", "")), root)
+
+
+def host(text: str) -> str:
+    """Пути целевой системы в тексте → пути на этом компьютере (офлайн); иначе без изменений.
+    Меняется только системный диск цели: пути на других её дисках не сопоставить."""
+    if TARGET is None or TARGET[0] is None:
+        return text
+    return TARGET[0].sub(lambda _: TARGET[1], text)
+
+
 LOLBINS_NET = frozenset({"mshta.exe", "regsvr32.exe", "rundll32.exe", "msiexec.exe", "wscript.exe", "cscript.exe"})
 CMD_BUILTINS = frozenset("""assoc break cd chdir cls color copy date del dir echo endlocal erase exit for ftype goto
 if md mkdir mklink move path pause popd prompt pushd rd rem ren rename rmdir set setlocal shift time title type ver
@@ -47,6 +92,7 @@ RULES = [(re.compile(r, re.I), p, t) for r, p, t in RULES]
 
 kernel32 = ctypes.WinDLL("kernel32", use_last_error=True)
 kernel32.ExpandEnvironmentStringsW.argtypes = [ctypes.c_wchar_p, ctypes.c_wchar_p, ctypes.c_uint]
+use_live()
 
 
 @dataclass
@@ -64,6 +110,8 @@ def expand(s: str, profile: str = "") -> str:
         for var, sub in (("USERPROFILE", ""), ("APPDATA", r"\AppData\Roaming"), ("LOCALAPPDATA", r"\AppData\Local"),
                          ("TEMP", r"\AppData\Local\Temp"), ("TMP", r"\AppData\Local\Temp")):
             s = re.sub(f"%{var}%", lambda _: profile + sub, s, flags=re.I)
+    if TARGET is not None:      # офлайн: переменные целевой системы, а не этого компьютера
+        return host(re.sub(r"%([^%\s]+)%", lambda m: TARGET[2].get(m[1].upper(), m[0]), s))
     buf = ctypes.create_unicode_buffer(32768)
     return buf.value if kernel32.ExpandEnvironmentStringsW(s, buf, len(buf)) else s
 
@@ -78,7 +126,7 @@ def normalize(path: str) -> str:
         p = p[4:]
     elif low.startswith(("system32\\", "syswow64\\")):
         p = os.path.join(WINDIR, p)
-    return p
+    return host(p)
 
 
 def find_file(name: str, extra_dirs: tuple = ()) -> str:
@@ -87,7 +135,8 @@ def find_file(name: str, extra_dirs: tuple = ()) -> str:
     cands = [name] if os.path.splitext(name)[1] else [name + ".exe", name]
     if os.path.isabs(name):
         return next((c for c in cands if os.path.isfile(c)), name)
-    for d in (*extra_dirs, *SEARCH_DIRS, *os.environ.get("PATH", "").split(os.pathsep)):
+    path = TARGET[2].get("PATH", "") if TARGET is not None else os.environ.get("PATH", "")
+    for d in (*extra_dirs, *SEARCH_DIRS, *path.split(os.pathsep)):
         for c in cands:
             full = os.path.join(d, c)
             if d and os.path.isfile(full):

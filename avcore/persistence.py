@@ -12,6 +12,7 @@ collect() собирает записи Entry: где (ключ/файл/зад�
 import logging
 import os
 import re
+import struct
 import subprocess
 import xml.etree.ElementTree as ET
 from concurrent.futures import ThreadPoolExecutor
@@ -24,8 +25,6 @@ from .registry import LiveRegistry
 
 log = logging.getLogger(__name__)
 
-WINDIR, SYS32 = cmdline.WINDIR, cmdline.SYSTEM32
-USERS_DIR = cmdline.USERS_DIR
 CV = r"SOFTWARE\Microsoft\Windows\CurrentVersion"
 CV32 = r"SOFTWARE\WOW6432Node\Microsoft\Windows\CurrentVersion"
 NT = r"SOFTWARE\Microsoft\Windows NT\CurrentVersion"
@@ -36,8 +35,6 @@ TASK_NS = {"t": "http://schemas.microsoft.com/windows/2004/02/mit/task"}
 GUID = re.compile(r"\{[0-9a-f]{8}(-[0-9a-f]{4}){3}-[0-9a-f]{12}\}", re.I)
 
 ACCESSIBILITY = ("sethc.exe", "utilman.exe", "osk.exe", "magnify.exe", "narrator.exe", "displayswitch.exe", "atbroker.exe")
-SHELL_LIKE = (rf"{SYS32}\cmd.exe", rf"{SYS32}\WindowsPowerShell\v1.0\powershell.exe", rf"{WINDIR}\explorer.exe",
-              rf"{SYS32}\taskmgr.exe")
 EXE_CLASSES = ("exefile", "comfile", "batfile", "cmdfile", "piffile")
 SHELLEX_TYPES = ("*", "Directory", r"Directory\Background", "Folder", "Drive", "AllFilesystemObjects")
 SHELLEX_HANDLERS = ("ContextMenuHandlers", "CopyHookHandlers", "DragDropHandlers", "PropertySheetHandlers")
@@ -79,11 +76,14 @@ def _norm(path: str) -> str:
     return os.path.normcase(cmdline.expand(str(path).strip().strip('"')))
 
 
-def task_entries(path: str, xml: str, enabled: bool, clsid_server=lambda clsid: ("", "")) -> list[Entry]:
-    """Записи из XML задачи планировщика: действия Exec (команда) и ComHandler (COM-объект)."""
-    # XML отдаёт служба планировщика (она пересобирает документ, DTD не сохраняются); expat в Python 3.12
-    # не загружает внешние сущности и ограничивает «billion laughs» — defusedxml не нужен.
+def task_entries(path: str, xml: str, enabled: bool | None, clsid_server=lambda clsid: ("", "")) -> list[Entry]:
+    """Записи из XML задачи планировщика: действия Exec (команда) и ComHandler (COM-объект).
+    enabled = None — включена ли, берётся из самого XML (офлайн: файл задачи без службы планировщика)."""
+    # expat в Python 3.12 не загружает внешние сущности и ограничивает «billion laughs» — defusedxml не нужен
+    # (офлайн XML читается из файлов System32\Tasks целевой системы).
     root = ET.fromstring(re.sub(r"^\s*<\?xml[^>]*\?>", "", xml))   # строка с encoding="UTF-16" не парсится как есть
+    if enabled is None:
+        enabled = root.findtext("t:Settings/t:Enabled", "true", TASK_NS).strip().lower() != "false"
     hidden = root.findtext("t:Settings/t:Hidden", "", TASK_NS).strip().lower() == "true"
     user = root.findtext("t:Principals/t:Principal/t:UserId", "", TASK_NS).strip()
     extra = [(10, "задача скрыта (Hidden): не видна в Планировщике заданий без особой настройки")] if hidden else []
@@ -143,14 +143,87 @@ def bits_entries(text: str) -> list[Entry]:
     return out
 
 
+def _utf16z(data: bytes, off: int) -> str:
+    end = off
+    while end + 1 < len(data) and data[end:end + 2] != b"\0\0":
+        end += 2
+    return data[off:end].decode("utf-16-le", "replace")
+
+
+def _idlist_path(data: bytes, pos: int, end: int) -> str:
+    """Путь из списка элементов оболочки (Компьютер → том → папки → файл). Элемент другого рода (пространство
+    имён приложения, сеть) — пути нет, ""."""
+    parts = []
+    while pos + 2 <= end:
+        size = struct.unpack_from("<H", data, pos)[0]
+        if size < 3:
+            break
+        item, typ = data[pos + 2:pos + size], data[pos + 2]
+        if typ == 0x1F:                                # корневая папка («Компьютер»)
+            pass
+        elif typ & 0x70 == 0x20:                       # том: «C:\»
+            parts = [item[1:].split(b"\0")[0].decode("latin-1").rstrip("\\")]
+        elif typ & 0x70 == 0x30 and parts:             # папка или файл: короткое имя, длинное — в блоке 0xBEEF0004
+            name = _utf16z(item, 12) if typ & 0x04 else item[12:].split(b"\0")[0].decode("mbcs", "replace")
+            ext = item.find(b"\x04\x00\xef\xbe")
+            if ext >= 4:
+                off = {3: 0x14, 7: 0x26, 8: 0x2A, 9: 0x2E}.get(struct.unpack_from("<H", item, ext - 2)[0])
+                name = (_utf16z(item, ext - 4 + off) if off else "") or name
+            parts.append(name)
+        else:
+            return ""
+        pos += size
+    return "\\".join(parts) if parts and re.fullmatch(r"[a-z]:", parts[0], re.I) and len(parts) > 1 else ""
+
+
+def parse_lnk(data: bytes) -> tuple[str, str]:
+    """(путь цели как записан, аргументы) ярлыка .lnk (формат MS-SHLLINK) — без COM, поэтому работает и в WinPE,
+    и на файлах другой системы. Путь: блок переменных окружения («%windir%\\…»), иначе LinkInfo. У «объявленных»
+    ярлыков MSI и ярлыков на объекты оболочки пути нет — "". Бросает ValueError/struct.error на битом файле."""
+    if len(data) < 0x4C or data[:4] != b"\x4c\0\0\0":
+        raise ValueError("это не ярлык .lnk")
+    flags = struct.unpack_from("<I", data, 0x14)[0]
+    unicode, pos, path, ids = flags & 0x80, 0x4C, "", ""
+    if flags & 0x1:                                    # LinkTargetIDList
+        size = struct.unpack_from("<H", data, pos)[0]
+        ids = _idlist_path(data, pos + 2, pos + 2 + size)
+        pos += 2 + size
+    if flags & 0x2:                                    # LinkInfo
+        size, hdr, li_flags, _, base, _, suffix = struct.unpack_from("<7I", data, pos)
+        if li_flags & 1:                               # VolumeIDAndLocalBasePath
+            def cstr(off, wide):
+                if wide:
+                    end = data.index(b"\0\0", off)
+                    end += (end - off) % 2              # граница символа UTF-16
+                    return data[off:end].decode("utf-16-le", "replace")
+                return data[off:data.index(b"\0", off)].decode("mbcs", "replace")
+            if hdr >= 0x24:
+                base_w, suffix_w = struct.unpack_from("<II", data, pos + 28)
+                path = cstr(pos + base_w, True) + cstr(pos + suffix_w, True)
+            else:
+                path = cstr(pos + base, False) + cstr(pos + suffix, False)
+        pos += size
+    strings = {}
+    for bit, name in ((0x4, "name"), (0x8, "relative"), (0x10, "workdir"), (0x20, "args"), (0x40, "icon")):
+        if flags & bit:
+            n = struct.unpack_from("<H", data, pos)[0] * (2 if unicode else 1)
+            raw = data[pos + 2:pos + 2 + n]
+            strings[name] = raw.decode("utf-16-le", "replace") if unicode else raw.decode("mbcs", "replace")
+            pos += 2 + n
+    while pos + 8 <= len(data):                        # ExtraData: блок переменных окружения 0xA0000001
+        size, sig = struct.unpack_from("<II", data, pos)
+        if size < 8:
+            break
+        if sig == 0xA0000001 and size >= 788:
+            env = data[pos + 268:pos + 788].decode("utf-16-le", "replace").split("\0")[0]
+            path = env or path
+        pos += size
+    return path or ids, strings.get("args", "")
+
+
 def read_lnk(path: str) -> tuple[str, str]:
-    """(путь цели как записан, аргументы) ярлыка .lnk; у «объявленных» ярлыков MSI путь пустой."""
-    import pythoncom
-    from win32com.shell import shell
-    pythoncom.CoInitialize()     # COM в этом потоке мог быть не инициализирован (pythoncom импортирован в другом)
-    link = pythoncom.CoCreateInstance(shell.CLSID_ShellLink, None, pythoncom.CLSCTX_INPROC_SERVER, shell.IID_IShellLink)
-    link.QueryInterface(pythoncom.IID_IPersistFile).Load(path, 0)
-    return link.GetPath(shell.SLGP_RAWPATH)[0], link.GetArguments()
+    with open(path, "rb") as f:
+        return parse_lnk(f.read(1 << 20))
 
 
 class Collector:
@@ -235,7 +308,7 @@ class Collector:
     def logon(self):
         """Winlogon, BootExecute, AutoRun cmd.exe и другие значения входа в систему"""
         wl = f"HKLM\\{NT}\\Winlogon"
-        for value, default in (("Shell", rf"{WINDIR}\explorer.exe"), ("Userinit", rf"{SYS32}\userinit.exe")):
+        for value, default in (("Shell", rf"{cmdline.WINDIR}\explorer.exe"), ("Userinit", rf"{cmdline.SYSTEM32}\userinit.exe")):
             for part in str(self.reg.value(wl, value) or "").split(","):
                 e = self.add(CAT_LOGON, wl, value, part)
                 if e and os.path.normcase(e.target) != os.path.normcase(default):
@@ -252,7 +325,7 @@ class Collector:
             extra = [] if prog.lower() == "autochk" else [(30, "программа запускается при загрузке до входа в систему "
                                                                "(BootExecute) — так работают chkdsk, но и буткиты")]
             self.entries.append(Entry(CAT_LOGON, sm, "BootExecute", item,
-                                      cmdline.find_file(os.path.join(SYS32, prog)), extra=extra))
+                                      cmdline.find_file(os.path.join(cmdline.SYSTEM32, prog)), extra=extra))
         self.add(CAT_LOGON, r"HKLM\SYSTEM\Setup", "CmdLine", self.reg.value(r"HKLM\SYSTEM\Setup", "CmdLine"),
                  extra=[(40, "команда запуска программы установки Windows (Setup\\CmdLine) — вне установки должна быть пустой")])
         for root, user, prof in self.roots():
@@ -288,8 +361,7 @@ class Collector:
 
     def startup(self):
         """Папки автозагрузки"""
-        common = os.path.join(os.environ.get("ProgramData", r"C:\ProgramData"),
-                              r"Microsoft\Windows\Start Menu\Programs\StartUp")
+        common = cmdline.expand(r"%ProgramData%\Microsoft\Windows\Start Menu\Programs\StartUp")
         self.folder(common, "HKLM", "")
         loaded = {sid: name for sid, name, _ in self.users}
         for sid, prof in self.reg.profiles():
@@ -325,7 +397,7 @@ class Collector:
             if n.lower().endswith(".lnk"):
                 try:
                     target, args = read_lnk(path)
-                except Exception as e:   # pywintypes.com_error: битый ярлык
+                except (OSError, ValueError, struct.error) as e:   # битый ярлык
                     self.skipped.append(Skipped(path, f"ярлык не прочитан: {e}"))
                     continue
                 if target:
@@ -360,7 +432,7 @@ class Collector:
                 note += f"; отображаемое имя: {v['displayname']}"
             if driver:
                 path = cmdline.normalize(cmdline.expand(image))
-                extra = [] if _norm(path).startswith(os.path.normcase(WINDIR + "\\")) else \
+                extra = [] if _norm(path).startswith(os.path.normcase(cmdline.WINDIR + "\\")) else \
                     [(25, "драйвер загружается не из папки Windows")]
                 e = Entry(CAT_DRIVER, key, svc, image, cmdline.find_file(path), extra=extra, note=note)
             else:
@@ -373,7 +445,7 @@ class Collector:
                         m[1].lower() in groups and os.path.basename(e.target).lower() != "svchost.exe":
                     e.forced.append((30, "аргументы svchost.exe («-k группа») у программы, которая не svchost.exe, — "
                                          "маскировка под системную службу"))
-            if _norm(e.target).startswith(os.path.normcase(USERS_DIR + "\\")):
+            if _norm(e.target).startswith(os.path.normcase(cmdline.USERS_DIR + "\\")):
                 e.forced.append((40, "служба/драйвер запускается из папки пользователя: работает с правами системы, "
                                      "а файл может подменить любая программа без прав администратора"))
             self.entries.append(e)
@@ -459,13 +531,15 @@ class Collector:
     def accessibility(self):
         """Специальные возможности на экране входа"""
         shells = {}
-        for p in SHELL_LIKE:
+        s32 = cmdline.SYSTEM32
+        for p in (rf"{s32}\cmd.exe", rf"{s32}\WindowsPowerShell\v1.0\powershell.exe", rf"{cmdline.WINDIR}\explorer.exe",
+                  rf"{s32}\taskmgr.exe"):
             try:
                 shells[files.hash_file(p)[0]] = os.path.basename(p)
             except OSError:
                 pass
         for exe in ACCESSIBILITY:
-            path = os.path.join(SYS32, exe)
+            path = os.path.join(cmdline.SYSTEM32, exe)
             if not os.path.isfile(path):
                 continue
             try:
@@ -513,7 +587,7 @@ class Collector:
         pp = f"{CCS}\\Control\\Print\\Environments\\Windows x64\\Print Processors"
         for name in self.reg.subkeys(pp):
             self.add_file(CAT_PROVIDERS, f"{pp}\\{name}", name, self.reg.value(f"{pp}\\{name}", "Driver"),
-                          dirs=(os.path.join(SYS32, r"spool\prtprocs\x64"),), extra=extra20("обработчик печати"))
+                          dirs=(os.path.join(cmdline.SYSTEM32, r"spool\prtprocs\x64"),), extra=extra20("обработчик печати"))
         order = str(self.reg.value(f"{CCS}\\Control\\NetworkProvider\\Order", "ProviderOrder") or "")
         for name in filter(None, (s.strip() for s in order.split(","))):
             k = f"{CCS}\\Services\\{name}\\NetworkProvider"
@@ -625,8 +699,8 @@ class Collector:
     def ps_profiles(self):
         """Профили PowerShell"""
         names = ("profile.ps1", "Microsoft.PowerShell_profile.ps1")
-        dirs = [(os.path.join(SYS32, r"WindowsPowerShell\v1.0"), ""),
-                (os.path.join(os.environ.get("ProgramFiles", r"C:\Program Files"), r"PowerShell\7"), "")]
+        dirs = [(os.path.join(cmdline.SYSTEM32, r"WindowsPowerShell\v1.0"), ""),
+                (cmdline.expand(r"%ProgramFiles%\PowerShell\7"), "")]
         for sid, user, prof in self.users:
             docs = self.reg.value(f"HKU\\{sid}\\{CV}\\Explorer\\User Shell Folders", "Personal") or r"%USERPROFILE%\Documents"
             docs = cmdline.expand(docs, prof)
@@ -667,8 +741,9 @@ class Collector:
         self.skipped += [Skipped(p, why) for p in dict.fromkeys(self.reg.denied)]
 
 
-def collect(reg=None, admin: bool | None = None) -> tuple[list[Entry], list[Skipped]]:
-    c = Collector(reg or LiveRegistry(), winapi.is_admin() if admin is None else admin)
+def collect(reg=None, admin: bool | None = None, cls=None) -> tuple[list[Entry], list[Skipped]]:
+    """cls — класс сборщика (офлайн-режим подставляет свой: задачи и WMI из файлов, без служб Windows)."""
+    c = (cls or Collector)(reg or LiveRegistry(), winapi.is_admin() if admin is None else admin)
     c.run()
     return c.entries, c.skipped
 
@@ -688,7 +763,7 @@ def evaluate(entries: list[Entry], scanner: files.FileScanner, workers: int):
     findings, skipped, inventory = [], [], []
     cache = [out.cache for out, _ in inspected.values() if out and out.cache]
     skipped += [out.skipped for out, _ in inspected.values() if out and out.skipped]
-    users_prefix = os.path.normcase(USERS_DIR + "\\")
+    users_prefix = os.path.normcase(cmdline.USERS_DIR + "\\")
 
     for e in entries:
         out, script_trust = inspected.get(os.path.normcase(e.target), (None, None)) if e.target else (None, None)
@@ -745,10 +820,10 @@ def evaluate(entries: list[Entry], scanner: files.FileScanner, workers: int):
 
 
 def scan(db, yara_engine, *, max_size: int, workers: int, use_cache: bool = True, locked=None,
-         reg=None) -> ScanResult:
+         reg=None, cls=None) -> ScanResult:
     """Полная проверка автозапуска (результат можно объединить с результатом сканера файлов)."""
     result = ScanResult(profile="autoruns", started=datetime.now())
-    entries, skipped = collect(reg)
+    entries, skipped = collect(reg, None if cls is None else True, cls)
     scanner = files.FileScanner(db, yara_engine, quick_filter=False, max_size=max_size, use_cache=use_cache,
                                 locked=locked, dedup_links=False)
     result.findings, more, inventory, cache = evaluate(entries, scanner, workers)

@@ -92,10 +92,9 @@ def full_targets() -> list[Target]:
 
 def quick_targets() -> list[Target]:
     """Места, где ВПО появляется чаще всего. Глубина ограничена там, где папки огромные."""
-    sysdrive = os.environ.get("SystemDrive", "C:") + "\\"
-    windir = os.environ.get("SystemRoot", sysdrive + "Windows")
-    progdata = os.environ.get("ProgramData", sysdrive + "ProgramData")
-    users = Path(os.environ.get("PUBLIC", sysdrive + r"Users\Public")).parent
+    # пути проверяемой системы: работающей или, в офлайн-режиме, целевой (cmdline.use_target)
+    sysdrive, windir, users = cmdline.ROOT, cmdline.WINDIR, Path(cmdline.USERS_DIR)
+    progdata = cmdline.expand("%ProgramData%")
     targets = [
         Target(sysdrive, 0),                       # файлы в корне диска
         Target(windir + r"\Temp"),

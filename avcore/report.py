@@ -188,7 +188,8 @@ def render_html(r: ScanResult) -> str:
         other = sorted((i for i in inv if not i["ms"]),
                        key=lambda i: (-SEV_RANK.get(i["verdict"], -1), i["name"].lower()))
         ms = sorted((i for i in inv if i["ms"]), key=lambda i: i["name"].lower())
-        out.append(f"<h2>Драйверы ядра ({len(inv)})</h2><p class='meta'>Ниже — загруженные драйверы, не подписанные "
+        which = "зарегистрированные в системе (офлайн)" if r.profile == "offline" else "загруженные"
+        out.append(f"<h2>Драйверы ядра ({len(inv)})</h2><p class='meta'>Ниже — {which} драйверы, не подписанные "
                    f"Microsoft, без файла или с находками ({len(other)}). Драйверы Windows ({len(ms)}) свёрнуты в конце "
                    f"раздела. Подписи WHQL («Microsoft Windows Hardware Compatibility Publisher») — это драйверы "
                    f"сторонних производителей, проверенные Microsoft, а не код Windows.</p>")
@@ -223,9 +224,10 @@ def render_html(r: ScanResult) -> str:
                        f"защитные программы)</summary>{hooks_table(hooks)}</details>")
 
     out.append("<h2>Статистика</h2><table>")
+    names = {**STAT_RU, "drivers": "Зарегистрированных драйверов"} if r.profile == "offline" else STAT_RU
     for k, v in r.stats.items():
         num = f"{v:,}".replace(",", " ")
-        out.append(f"<tr><td>{e(STAT_RU.get(k, k))}</td><td>{num}</td></tr>")
+        out.append(f"<tr><td>{e(names.get(k, k))}</td><td>{num}</td></tr>")
     out.append("</table><h2>Базы и параметры системы</h2><table>")
     for k, v in r.info.items():
         if k != "warnings":

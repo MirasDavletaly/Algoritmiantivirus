@@ -21,7 +21,6 @@ from .verdict import file_verdict
 
 log = logging.getLogger(__name__)
 
-WINDIR, SYSTEM32, USERS_DIR = cmdline.WINDIR, cmdline.SYSTEM32, cmdline.USERS_DIR
 SystemModuleInformation, SystemCodeIntegrityInformation = 11, 103
 CI_ENABLED, CI_TESTSIGN, CI_DEBUGMODE, CI_FLIGHTING, CI_HVCI = 0x01, 0x02, 0x80, 0x200, 0x400
 SERVICES = r"HKLM\SYSTEM\CurrentControlSet\Services"
@@ -52,7 +51,7 @@ def win32_path(path: str) -> str:
         return memory.dos_path(path)
     p = cmdline.normalize(path)
     if p.lower().startswith("\\windows\\"):
-        p = os.path.splitdrive(WINDIR)[0] + p
+        p = os.path.join(cmdline.ROOT, p[1:])
     return p
 
 
@@ -64,7 +63,7 @@ def dump_original(path: str, loaded: list[str]) -> str:
     if not prefix:
         return ""
     name = base[len(prefix):]
-    cands = [p for p in loaded if os.path.basename(p).lower() == name] + [os.path.join(SYSTEM32, "drivers", name)]
+    cands = [p for p in loaded if os.path.basename(p).lower() == name] + [os.path.join(cmdline.SYSTEM32, "drivers", name)]
     return next((c for c in cands if os.path.isfile(c)), "")
 
 
@@ -119,8 +118,9 @@ def ci_info(opts: int | None, blocklist) -> dict:
                 blocklist, "по умолчанию (в Windows 11 включён)")}
 
 
-def evaluate(paths: list[str], services: dict, scanner: files.FileScanner, workers: int):
-    """Загруженные драйверы → (находки, не удалось проверить, инвентарь, записи кэша)."""
+def evaluate(paths: list[str], services: dict, scanner: files.FileScanner, workers: int, loaded: bool = True):
+    """Драйверы → (находки, не удалось проверить, инвентарь, записи кэша). loaded=False — офлайн: это файлы
+    служб-драйверов выключенной системы, а не загруженные модули."""
     uniq = list(dict.fromkeys(paths))
 
     def check(path):
@@ -137,7 +137,7 @@ def evaluate(paths: list[str], services: dict, scanner: files.FileScanner, worke
     with ThreadPoolExecutor(max_workers=workers, thread_name_prefix="drivers") as pool:
         checked = list(pool.map(check, uniq))
     findings, skipped, inventory = [], [], []
-    users = os.path.normcase(USERS_DIR + "\\")
+    users = os.path.normcase(cmdline.USERS_DIR + "\\")
     by_name = {}
     for key, val in services.items():
         by_name.setdefault(os.path.basename(key), val)
@@ -152,7 +152,7 @@ def evaluate(paths: list[str], services: dict, scanner: files.FileScanner, worke
         missing = out is None and files.missing(real)
         hit = scanner.db.lookup_driver(out.sha256, out.md5, auth) if out and out.sha256 else None
         forced = []
-        if missing:
+        if missing and loaded:
             forced.append((60, "драйвер загружен в ядро, а файла на диске нет — его удалили после загрузки, поэтому ни "
                                "подпись, ни содержимое не проверить. Так прячутся руткиты и загрузчики уязвимых "
                                "драйверов, но так же делают и разовые утилиты (антивирусные сканеры вроде Kaspersky "
@@ -161,12 +161,14 @@ def evaluate(paths: list[str], services: dict, scanner: files.FileScanner, worke
                                "это повод для глубокой проверки (офлайн-режим, этап 9)"))
         low = os.path.normcase(real)
         if low.startswith(users) or "\\temp\\" in low:
-            forced.append((30, "драйвер загружен из профиля пользователя или временной папки — установленные драйверы "
+            forced.append((30, f"драйвер {'загружен' if loaded else 'зарегистрирован'} из профиля пользователя или временной папки — установленные драйверы "
                                "лежат в System32\\drivers или DriverStore"))
         if t and t["status"] in ("unsigned", "bad_digest"):
             forced.append((50, "у загруженного драйвера нет действительной подписи — 64-битная Windows такой не "
-                               "загружает, значит проверка подписи драйверов отключена или обойдена"))
-        if hit and hit["category"] == "vulnerable":
+                               "загружает, значит проверка подписи драйверов отключена или обойдена") if loaded else
+                          (30, "у драйвера нет действительной подписи — 64-битная Windows загрузит его, только если "
+                               "проверка подписи драйверов отключена или обойдена"))
+        if hit and hit["category"] == "vulnerable" and loaded:
             forced.append((20, "этот уязвимый драйвер сейчас загружен в ядро — воспользоваться им можно немедленно"))
         if out is not None and out.skipped:
             skipped.append(out.skipped)
@@ -176,7 +178,7 @@ def evaluate(paths: list[str], services: dict, scanner: files.FileScanner, worke
             finding.title = (f"Драйвер {os.path.basename(path)}" + (f" (служба {svc})" if svc else "") +
                              (f" — {'вредоносный' if hit['category'] == 'malicious' else 'уязвимый'} (LOLDrivers)"
                               if hit else ""))
-            head = [f"Загружен в ядро: {path}" + (" — файл не найден" if missing else "") +
+            head = [f"{'Загружен в ядро' if loaded else 'Файл драйвера'}: {path}" + (" — файл не найден" if missing else "") +
                     (f" (копия {real} для аварийного дампа)" if real != path else ""),
                     f"Служба: {svc}, запуск {START.get(start, start)}" +
                     (f"; в записи службы другой путь: {other}" if other else "") if svc else

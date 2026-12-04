@@ -13,6 +13,8 @@ from collections import Counter
 
 import pefile
 
+from . import cmdline
+
 ENTROPY_SAMPLE = 2 * 2**20          # энтропию секции считаем по первым 2 МБ — дальше ничего не меняется
 HIGH_ENTROPY = 7.2                  # из максимума 8.0; сжатое/зашифрованное ≈ 7.5–8.0, обычный код ≈ 5.5–6.8
 OVERLAY_MIN = 1 * 2**20
@@ -196,8 +198,8 @@ def _distance1(a: str, b: str) -> bool:
 
 
 def path_rules(path: str, is_pe: bool, windir: str | None = None) -> list[tuple[int, str]]:
-    windir = (windir or os.environ.get("SystemRoot", r"C:\Windows")).lower().rstrip("\\")
-    progdata = os.environ.get("ProgramData", r"C:\ProgramData").lower().rstrip("\\")
+    windir = (windir or cmdline.WINDIR).lower().rstrip("\\")        # в офлайн-режиме — папка целевой системы
+    progdata = cmdline.expand("%ProgramData%").lower().rstrip("\\")
     name = os.path.basename(path)
     low = name.lower()
     folder = os.path.dirname(path).lower().rstrip("\\") + "\\"
@@ -237,7 +239,7 @@ def path_rules(path: str, is_pe: bool, windir: str | None = None) -> list[tuple[
         if twin:
             rules.append((20, f"имя {name} отличается от системного {twin} одной буквой"))
 
-    if re.fullmatch(r"[a-z]:\\", folder):
+    if re.fullmatch(r"[a-z]:\\", folder) or folder == cmdline.ROOT.lower():
         rules.append((15, "исполняемый файл в корне диска"))
     elif "\\$recycle.bin\\" in folder:
         rules.append((20, "исполняемый файл в Корзине — нетипичное место"))

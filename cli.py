@@ -10,7 +10,7 @@ import sys
 from collections import Counter
 from pathlib import Path
 
-from avcore import boot, config, crossview, drivers, files, persistence, processes, rawdisk, report, updater, vss
+from avcore import boot, config, crossview, drivers, files, offline, persistence, processes, rawdisk, report, updater, vss
 from avcore.db import Database
 from avcore.models import SEVERITY_RU
 from avcore.signatures import YaraEngine
@@ -175,6 +175,72 @@ def cmd_boot(args, data: Path, settings: config.Settings, db: Database) -> int:
     result.info = {"Доступ": "администратор" if admin else "обычный пользователь", **db_info(db, engine),
                    **result.info, "warnings": warnings}
     print(f"{boot_summary(result)}, не удалось проверить {len(result.skipped)}")
+    return output(result, data)
+
+
+def cmd_offline(args, data: Path, settings: config.Settings, db: Database) -> int:
+    """Офлайн-проверка Windows, которая не запущена: с флешки WinPE или диск, подключённый к этому компьютеру."""
+    roots, problems = offline.find_targets()
+    for p in problems:
+        print(f"! {p.path}: {p.reason}", file=sys.stderr)
+    if args.list:
+        for root in roots:
+            try:
+                info = offline.describe(offline.OfflineRegistry(os.path.join(root, "Windows")))
+                print(f"{root}  {info['Система']}, компьютер {info['Имя компьютера']}")
+            except (OSError, ValueError) as e:
+                print(f"{root}  реестр не прочитан: {getattr(e, 'strerror', None) or e}")
+        if not roots:
+            print("Установок Windows (кроме работающей) не найдено.")
+        return 0
+    root = args.target or (roots[0] if len(roots) == 1 else "")
+    if not root:
+        print("Установок Windows (кроме работающей) не найдено — подключите диск или укажите --target."
+              if not roots else f"Найдено несколько установок Windows: {', '.join(roots)} — укажите --target.",
+              file=sys.stderr)
+        return 2
+    engine, warnings, admin = prepare(data, db)
+    warnings.append("Офлайн-проверка: процессы, память, перехваты функций и сетевые соединения не проверяются — "
+                    "система не запущена. Кэш проверенных файлов не используется: его могли заполнить, пока в "
+                    "системе работал руткит.")
+    max_size = (args.max_size or settings.max_file_size_mb) * 2**20
+    workers = args.workers or settings.worker_count()
+    try:
+        with offline.open_target(root, workers) as t:
+            print(f"Цель: {t.root} — {t.info['Система']}, компьютер {t.info['Имя компьютера']}", file=sys.stderr)
+            targets = files.quick_targets() if args.quick else [files.Target(t.root)]
+            result = files.scan(targets, db=db, yara_engine=engine, profile="offline", quick_filter=args.quick,
+                                max_size=max_size, workers=workers, use_cache=False, exclude=[str(data)],
+                                progress=print_progress)
+            sys.stderr.write("\n")
+            if not result.interrupted:
+                sys.stderr.write("Автозапуск целевой системы (реестр из файлов кустов, задачи, WMI)…\n")
+                merge(result, persistence.scan(db, engine, max_size=max_size, workers=workers, use_cache=False,
+                                               reg=t.reg, cls=offline.OfflineCollector))
+                sys.stderr.write("Драйверы целевой системы…\n")
+                merge(result, offline.drivers_scan(db, engine, t.reg, max_size=max_size, workers=workers))
+                if offline.is_winpe():      # загружены с флешки: диски компьютера — это диски проверяемой системы
+                    merge(result, run_boot(db, engine, args, settings))
+            result.skipped += t.skipped + t.reg.problems
+            info = t.info
+    except (OSError, ValueError) as e:
+        print(f"Цель {root} не открыта: {getattr(e, 'strerror', None) or e}"
+              + ("" if admin else " (запустите от имени администратора)"), file=sys.stderr)
+        return 2
+    result.info = {"Доступ": "администратор" if admin else "обычный пользователь",
+                   "Загрузка": "WinPE (флешка)" if offline.is_winpe() else "работающая Windows, целевой диск подключён",
+                   **info, **db_info(db, engine), **result.info, "warnings": warnings}
+    s = result.stats
+    dur = (result.finished - result.started).total_seconds()
+    print(f"Готово за {dur:.0f} с: файлов {s.get('files', 0)}, проверено {s.get('scanned', 0)}, "
+          f"не удалось проверить {s.get('skipped', 0)}" + (" — ПРЕРВАНО" if result.interrupted else ""))
+    if "autoruns" in result.inventory:
+        print(autoruns_summary(result))
+    if "drivers" in result.inventory:
+        print(f"Драйверы целевой системы: {len(result.inventory['drivers'])}, из списка LOLDrivers: "
+              f"{s.get('drivers_lol', 0)}")
+    if "boot" in result.inventory:
+        print(boot_summary(result))
     return output(result, data)
 
 
@@ -424,6 +490,14 @@ def main(argv: list[str] | None = None) -> int:
                                     "Secure Boot (буткиты)")
     p.add_argument("--max-size", type=int, help="лимит размера файла, МБ")
     p.add_argument("--no-cache", action="store_true", help="перепроверить файлы, игнорируя кэш")
+    p = sub.add_parser("offline", help="офлайн-проверка Windows, которая не запущена (с флешки WinPE или диск, "
+                                       "подключённый к этому компьютеру): файлы, автозапуск, драйверы, загрузка")
+    p.add_argument("--target", help="корень диска проверяемой Windows, например E:\\ (по умолчанию — найти самому)")
+    p.add_argument("--list", action="store_true", help="только показать найденные установки Windows")
+    p.add_argument("--quick", action="store_true", help="только типичные места заражения, а не весь диск")
+    p.add_argument("--workers", type=int, help="число потоков")
+    p.add_argument("--max-size", type=int, help="лимит размера файла, МБ")
+    p.add_argument("--no-cache", action="store_true", help=argparse.SUPPRESS)   # офлайн кэш не используется всегда
     u = sub.add_parser("update", help="обновить базы")
     u.add_argument("--key", help="Auth-Key abuse.ch (сохраняется в настройках)")
     u.add_argument("--full", action="store_true", help="принудительно скачать полный дамп MalwareBazaar")
@@ -444,7 +518,7 @@ def main(argv: list[str] | None = None) -> int:
     settings = config.load_settings(data)
     db = Database(data / "av.db")
     handler = {"quick": cmd_scan, "full": cmd_scan, "scan": cmd_scan, "autoruns": cmd_autoruns, "memory": cmd_memory,
-               "drivers": cmd_drivers, "rootkit": cmd_rootkit, "boot": cmd_boot, "update": cmd_update, "allow": cmd_allow, "info": cmd_info}[args.cmd]
+               "drivers": cmd_drivers, "rootkit": cmd_rootkit, "boot": cmd_boot, "offline": cmd_offline, "update": cmd_update, "allow": cmd_allow, "info": cmd_info}[args.cmd]
     try:
         return handler(args, data, settings, db)
     except Exception:

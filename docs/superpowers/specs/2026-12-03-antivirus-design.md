@@ -10,7 +10,7 @@
 | Расположение | `C:\Users\davle\OneDrive\Desktop\Антивирус`, git (выбор пользователя) | данные программы — `%ProgramData%\Antivirus`, venv — `%USERPROFILE%\.venvs\antivirus`: вне OneDrive, чтобы не синхронизировать базы/карантин/пакеты; пути к правилам читаются Python-ом, поэтому кириллица в пути проекта не мешает libyara |
 | Python | 3.12 | на него есть wheel всех зависимостей |
 | GUI | PySide6 | LGPL, API как у PyQt6 |
-| Офлайн | WinPE основной, Linux live — инструкция | WinPE штатно разблокирует BitLocker; офлайн-бэкенды чистый Python и работают и там, и там |
+| Офлайн | флешка WinPE или диск, подключённый к другой (чистой) Windows; Linux live — нет | WinPE штатно разблокирует BitLocker (manage-bde); подписи файлов цели проверяются WinVerifyTrust по её же каталогам CatRoot — это API Windows, в Linux его нет, а без подписей весь System32 цели стал бы «без подписи» |
 | Монитор | задача планировщика «при входе, наивысшие права» + трей | без IPC между session 0 и GUI; служба — позже, если понадобится |
 | C/C++ | только необязательный драйвер (этап 15) | всё остальное — ctypes |
 
@@ -26,17 +26,22 @@ Cross-view = одна проверка, два бэкенда данных:
 
 | Данные | API | Сырой путь | Офлайн |
 |---|---|---|---|
-| Файлы | os.scandir / FindFirstFile | MFT через `\\.\C:` (dissect.ntfs) | смонтированный том + MFT |
+| Файлы | os.scandir / FindFirstFile | MFT через `\\.\C:` (dissect.ntfs) | смонтированный том (руткит цели не запущен — прятать некому) |
 | Реестр | winreg | файлы кустов через MFT + журналы .LOG1/.LOG2 (свой разбор regf/HvLE, avcore/hive.py) | кусты с диска (hive.py) |
 | Процессы | список ядра (NtQuerySystemInformation) | перебор PID/TID (OpenProcess/OpenThread), владельцы соединений | — |
 | Код в памяти | ntdll/kernelbase/kernel32/sechost/advapi32/amsi в процессе | файл на диске (с поправками адресов); частные страницы — QueryWorkingSetEx | — |
 | Модули | список загрузчика (PEB) | образы MEM_IMAGE в адресном пространстве | — |
-| Службы, задачи | SCM, Планировщик (COM) | разделы реестра Services, TaskCache\Tree, файлы System32\Tasks | реестр с диска |
+| Службы, задачи | SCM, Планировщик (COM) | разделы реестра Services, TaskCache\Tree, файлы System32\Tasks | реестр с диска + XML System32\Tasks |
+| WMI-подписки | WMI (COM) | — | файлы репозитория wbem\Repository (dissect.cim) |
 | Разделы диска | IOCTL_DISK_GET_DRIVE_LAYOUT_EX | MBR/GPT с `\\.\PhysicalDriveN` (основная и резервная GPT, CRC) | то же |
-| Подпись | WinVerifyTrust + каталоги | — | signify + индекс CatRoot целевой системы |
+| Подпись | WinVerifyTrust + каталоги | — | WinVerifyTrust + индекс CatRoot целевой системы (CryptCATOpen) |
 
-Офлайн-режим = тот же движок с офлайн-бэкендами и корнем целевой системы (`E:\`). Он же сканирует диск
-другого ПК, подключённый по USB.
+Офлайн-режим (`avcore/offline.py`, `avscan offline`) = тот же движок с офлайн-бэкендами и корнем целевой системы
+(`E:\`). Пути из её реестра («C:\…») переводятся в этот корень (`cmdline.use_target`), переменные окружения — её
+собственные, реестр — `OfflineRegistry` из файлов кустов, кэш вердиктов не используется (его могли заполнить при
+активном рутките). Он же сканирует диск другого ПК, подключённый по USB, или подключённый VHDX виртуальной машины.
+Носитель: `winpe/build.ps1` (ADK: copype → DISM: WinPE-WMI, WinPE-SecureStartup, язык → MakeWinPEMedia);
+Python, программа и базы — в папке `\AV` носителя, а не в образе.
 
 ## Структура
 
@@ -51,8 +56,8 @@ cli.py   gui/   rules/   testkit/   tests/   winpe/   driver/ (необязат�
 ## Зависимости
 
 pefile, yara-python 4.5 (по регионам памяти, прочитанным ReadProcessMemory: исполняемая память без файла, --deep — данные), psutil (путь и пользователь процесса; родитель, время и потоки — NtQuerySystemInformation), pywin32 (COM: планировщик, WMI, BITS,
-VSS; ReadDirectoryChangesW), dissect.ntfs (AGPL-3.0: при распространении — открыть код или заменить своим разбором MFT), dissect.cim и dissect.esedb (офлайн WMI/BITS),
-signify, cryptography (AES-GCM), PySide6; сборка — pyinstaller; тесты — pytest.
+VSS; ReadDirectoryChangesW), dissect.ntfs (AGPL-3.0: при распространении — открыть код или заменить своим разбором MFT), dissect.cim (офлайн WMI, тоже AGPL-3.0; BITS офлайн не разбирается),
+cryptography (AES-GCM), PySide6; сборка — pyinstaller; тесты — pytest.
 Stdlib: sqlite3, hashlib, ctypes, concurrent.futures, struct/zlib, urllib, html, logging, argparse.
 
 ## Ключевые правила

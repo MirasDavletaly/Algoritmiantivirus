@@ -2,15 +2,17 @@
 
 Этап 7 сравнивает прочитанное отсюда с тем, что показывает Windows: раздел, который есть в файле куста,
 но не виден через API, кто-то прячет. Офлайн-режим (этап 9) прочитает так кусты выключенной системы.
-Читаются имена разделов и параметров, строковые данные. Журналы (.LOG1/.LOG2, формат HvLE, Windows 8.1+)
-применяются: свежие изменения Windows сначала пишет в журнал и лишь позже переносит в сам файл куста.
+Читаются имена разделов и параметров и данные (строки, списки строк, числа, двоичные — как их отдаёт winreg).
+Журналы (.LOG1/.LOG2, формат HvLE, Windows 8.1+) применяются: свежие изменения Windows сначала пишет в журнал
+и лишь позже переносит в сам файл куста.
 """
 import struct
 
 BASE = 4096          # базовый блок; смещения ячеек отсчитываются от его конца
 M32 = 0xFFFFFFFF
-REG_SZ, REG_EXPAND_SZ = 1, 2
-STRING_MAX = 64 * 1024
+REG_SZ, REG_EXPAND_SZ, REG_DWORD, REG_DWORD_BE, REG_MULTI_SZ, REG_QWORD = 1, 2, 4, 5, 7, 11
+DATA_MAX = 2**20     # данные параметра длиннее не читаются (в местах автозапуска таких нет)
+SEGMENT = 16344      # «большие данные» (запись db) хранятся кусками по столько байт
 
 
 class HiveError(ValueError):
@@ -84,6 +86,7 @@ class Hive:
             raise HiveError("это не файл куста реестра (нет сигнатуры regf)")
         self.data = data
         self.root = struct.unpack_from("<I", data, 0x24)[0]
+        self._kids: dict[int, dict[str, tuple[str, int]]] = {}    # кэш подразделов: в Classes\CLSID их десятки тысяч
 
     def _cell(self, off: int, sig: bytes = b"") -> int:
         pos = BASE + off + 4
@@ -106,45 +109,72 @@ class Hive:
             return [x for sub in struct.unpack_from(f"<{n}I", self.data, pos + 4) for x in self._list(sub)]
         raise HiveError(f"неизвестный список подразделов {sig!r}")
 
-    def _children(self, nk: int) -> dict[str, int]:
-        """{имя: смещение nk} подразделов (только хранимых в файле, без временных volatile)."""
-        count, lst = struct.unpack_from("<I4xI", self.data, self._cell(nk, b"nk") + 20)
-        out = {}
-        for off in self._list(lst) if count else []:
-            p = self._cell(off, b"nk")
-            flags, length = struct.unpack_from("<H", self.data, p + 2)[0], struct.unpack_from("<H", self.data, p + 72)[0]
-            out[self._name(p + 76, length, flags & 0x20)] = off
-        return out
+    def _children(self, nk: int) -> dict[str, tuple[str, int]]:
+        """{имя в нижнем регистре: (имя, смещение nk)} подразделов (хранимых в файле, без временных volatile)."""
+        kids = self._kids.get(nk)
+        if kids is None:
+            count, lst = struct.unpack_from("<I4xI", self.data, self._cell(nk, b"nk") + 20)
+            kids = {}
+            for off in self._list(lst) if count else []:
+                p = self._cell(off, b"nk")
+                flags, length = struct.unpack_from("<H", self.data, p + 2)[0], struct.unpack_from("<H", self.data, p + 72)[0]
+                name = self._name(p + 76, length, flags & 0x20)
+                kids[name.lower()] = (name, off)
+            self._kids[nk] = kids
+        return kids
 
     def key(self, path: str) -> int | None:
         """Смещение раздела или None, если такого нет."""
         off = self.root
         for part in filter(None, path.split("\\")):
-            off = {k.lower(): v for k, v in self._children(off).items()}.get(part.lower())
-            if off is None:
+            hit = self._children(off).get(part.lower())
+            if hit is None:
                 return None
+            off = hit[1]
         return off
 
     def subkeys(self, path: str) -> list[str] | None:
         off = self.key(path)
-        return None if off is None else list(self._children(off))
+        return None if off is None else [name for name, _ in self._children(off).values()]
 
-    def values(self, path: str) -> dict[str, str | None] | None:
-        """{имя параметра: строка для REG_SZ/REG_EXPAND_SZ, иначе None}; None — раздела нет."""
+    def _raw(self, size: int, off: int) -> bytes:
+        inline, size = size & 0x80000000, size & 0x7FFFFFFF
+        if inline:                                   # до 4 байт — прямо в поле смещения
+            return struct.pack("<I", off)[:size]
+        if size > DATA_MAX:
+            return b""
+        pos = self._cell(off)
+        if size > SEGMENT and self.data[pos:pos + 2] == b"db":
+            n, lst = struct.unpack_from("<HI", self.data, pos + 2)
+            parts = struct.unpack_from(f"<{n}I", self.data, self._cell(lst))
+            return b"".join(self.data[self._cell(s):self._cell(s) + SEGMENT] for s in parts)[:size]
+        return self.data[pos:pos + size]
+
+    def items(self, path: str) -> list[tuple[str, object]] | None:
+        """[(имя, данные)] как у winreg.EnumValue: строки — str (REG_EXPAND_SZ не раскрывается), REG_MULTI_SZ —
+        список строк, DWORD/QWORD — int, прочее — bytes. None — раздела нет."""
         off = self.key(path)
         if off is None:
             return None
         d = self.data
         count, lst = struct.unpack_from("<II", d, self._cell(off, b"nk") + 36)
-        out = {}
+        out = []
         for vk in struct.unpack_from(f"<{count}I", d, self._cell(lst)) if count else ():
             p = self._cell(vk, b"vk")
             length, size, data_off, typ, flags = struct.unpack_from("<HIIIH", d, p + 2)
-            text = None
+            raw = self._raw(size, data_off)
             if typ in (REG_SZ, REG_EXPAND_SZ):
-                inline, size = size & 0x80000000, size & 0x7FFFFFFF
-                raw = struct.pack("<I", data_off)[:size] if inline else \
-                    d[self._cell(data_off):self._cell(data_off) + size] if size <= STRING_MAX else b""
-                text = raw.decode("utf-16-le", "replace").split("\0")[0]
-            out[self._name(p + 20, length, flags & 1)] = text
+                data = raw.decode("utf-16-le", "replace").split("\0")[0]
+            elif typ == REG_MULTI_SZ:
+                data = [s for s in raw.decode("utf-16-le", "replace").split("\0") if s]
+            elif typ in (REG_DWORD, REG_DWORD_BE, REG_QWORD) and len(raw) >= (8 if typ == REG_QWORD else 4):
+                data = int.from_bytes(raw[:8 if typ == REG_QWORD else 4], "big" if typ == REG_DWORD_BE else "little")
+            else:
+                data = raw
+            out.append((self._name(p + 20, length, flags & 1), data))
         return out
+
+    def values(self, path: str) -> dict[str, str | None] | None:
+        """{имя параметра: строка для REG_SZ/REG_EXPAND_SZ, иначе None}; None — раздела нет."""
+        got = self.items(path)
+        return None if got is None else {n: d if isinstance(d, str) else None for n, d in got}

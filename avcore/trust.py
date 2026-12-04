@@ -7,6 +7,7 @@ WinVerifyTrust(каталог). Отзыв сертификатов не про�
 """
 import ctypes
 import msvcrt
+import os
 import threading
 import uuid
 from ctypes import wintypes
@@ -102,6 +103,11 @@ wintrust.CryptCATCatalogInfoFromContext.argtypes = [wintypes.HANDLE, ctypes.POIN
 wintrust.CryptCATCatalogInfoFromContext.restype = wintypes.BOOL
 wintrust.CryptCATAdminReleaseCatalogContext.argtypes = [wintypes.HANDLE, wintypes.HANDLE, wintypes.DWORD]
 wintrust.CryptCATAdminReleaseCatalogContext.restype = wintypes.BOOL
+wintrust.CryptCATOpen.argtypes = [wintypes.LPWSTR, wintypes.DWORD, ctypes.c_void_p, wintypes.DWORD, wintypes.DWORD]
+wintrust.CryptCATOpen.restype = wintypes.HANDLE
+wintrust.CryptCATEnumerateMember.argtypes = [wintypes.HANDLE, ctypes.c_void_p]
+wintrust.CryptCATEnumerateMember.restype = ctypes.c_void_p
+wintrust.CryptCATClose.argtypes = [wintypes.HANDLE]
 crypt32.CertGetNameStringW.argtypes = [ctypes.c_void_p, wintypes.DWORD, wintypes.DWORD, ctypes.c_void_p,
                                        wintypes.LPWSTR, wintypes.DWORD]
 crypt32.CertGetNameStringW.restype = wintypes.DWORD
@@ -200,6 +206,37 @@ def _cat_admin(alg: str | None):
     return h if h.value else None
 
 
+# Офлайн-режим: каталоги проверяемой системы {тег члена (хеш, HEX): файл .cat}. Файлы Windows подписаны
+# в основном каталогами, а каталоги другой системы (или WinPE) в базе этого компьютера не зарегистрированы —
+# без своего указателя весь System32 цели оказался бы «без подписи».
+CATALOGS: dict[str, str] | None = None
+
+
+def catalog_members(path: str) -> list[str]:
+    """Теги членов каталога (хеши файлов в HEX, SHA-1 и SHA-256)."""
+    h = wintrust.CryptCATOpen(path, 4, None, 0, 0)          # 4 = CRYPTCAT_OPEN_EXISTING
+    if h in (None, INVALID_HANDLE.value):
+        return []
+    out, m = [], None
+    try:
+        while m := wintrust.CryptCATEnumerateMember(h, m):
+            out.append(ctypes.wstring_at(ctypes.c_void_p.from_address(m + ctypes.sizeof(ctypes.c_void_p)).value))
+    finally:
+        wintrust.CryptCATClose(h)
+    return out
+
+
+def load_catalogs(folder: str, workers: int = 8) -> dict[str, str]:
+    """Указатель каталогов папки CatRoot\\{F750E6C3-…} целевой системы. Тысячи файлов — в несколько потоков."""
+    from concurrent.futures import ThreadPoolExecutor
+    cats = [os.path.join(folder, n) for n in os.listdir(folder) if n.lower().endswith(".cat")]
+    index = {}
+    with ThreadPoolExecutor(max_workers=workers, thread_name_prefix="catalogs") as pool:
+        for cat, tags in zip(cats, pool.map(catalog_members, cats)):
+            index.update(dict.fromkeys(tags, cat))
+    return index
+
+
 def _verify_catalog(path: str, handle: int) -> tuple[int, dict] | None:
     for alg in ("SHA256", None):          # новые каталоги — SHA-256, старые — SHA-1
         admin = _cat_admin(alg)
@@ -209,22 +246,28 @@ def _verify_catalog(path: str, handle: int) -> tuple[int, dict] | None:
         digest = (ctypes.c_ubyte * 64)()
         if not wintrust.CryptCATAdminCalcHashFromFileHandle2(admin, handle, ctypes.byref(size), digest, 0):
             continue
-        cat = wintrust.CryptCATAdminEnumCatalogFromHash(admin, digest, size.value, 0, None)
-        if not cat:
-            continue
-        try:
-            ci = CATALOG_INFO(cbStruct=ctypes.sizeof(CATALOG_INFO))
-            if not wintrust.CryptCATCatalogInfoFromContext(cat, ctypes.byref(ci), 0):
+        tag = bytes(digest[:size.value]).hex().upper()
+        catalog, cat = (CATALOGS or {}).get(tag), None      # сначала каталоги проверяемой системы
+        if not catalog:
+            cat = wintrust.CryptCATAdminEnumCatalogFromHash(admin, digest, size.value, 0, None)
+            if not cat:
                 continue
+        try:
+            if cat:
+                ci = CATALOG_INFO(cbStruct=ctypes.sizeof(CATALOG_INFO))
+                if not wintrust.CryptCATCatalogInfoFromContext(cat, ctypes.byref(ci), 0):
+                    continue
+                catalog = ci.wszCatalogFile
             info = WINTRUST_CATALOG_INFO(
-                cbStruct=ctypes.sizeof(WINTRUST_CATALOG_INFO), pcwszCatalogFilePath=ci.wszCatalogFile,
-                pcwszMemberTag=bytes(digest[:size.value]).hex().upper(), pcwszMemberFilePath=path,
-                hMemberFile=handle, pbCalculatedFileHash=digest, cbCalculatedFileHash=size.value, hCatAdmin=admin)
+                cbStruct=ctypes.sizeof(WINTRUST_CATALOG_INFO), pcwszCatalogFilePath=catalog,
+                pcwszMemberTag=tag, pcwszMemberFilePath=path, hMemberFile=handle,
+                pbCalculatedFileHash=digest, cbCalculatedFileHash=size.value, hCatAdmin=admin)
             code, signer = _winverifytrust(WTD_CHOICE_CATALOG, info)
-            signer["catalog_file"] = ci.wszCatalogFile
+            signer["catalog_file"] = catalog
             return code, signer
         finally:
-            wintrust.CryptCATAdminReleaseCatalogContext(admin, cat, 0)
+            if cat:
+                wintrust.CryptCATAdminReleaseCatalogContext(admin, cat, 0)
     return None
 
 
