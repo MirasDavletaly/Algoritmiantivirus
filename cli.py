@@ -372,6 +372,21 @@ def cmd_monitor(args, data: Path, settings: config.Settings, db: Database) -> in
     return 0
 
 
+def cmd_install(args, data: Path, settings: config.Settings, db: Database) -> int:
+    """Установка собранной программы (Program Files, права папок, ярлык, монитор при входе) или удаление."""
+    from avcore import install
+    target = Path(args.target) if args.target else None
+    try:
+        lines = (install.uninstall(target, data) if args.cmd == "uninstall" else
+                 install.install(None, target, data, autostart=not args.no_autostart, shortcut=not args.no_shortcut))
+    except (OSError, RuntimeError) as e:
+        print(f"Не выполнено: {e}", file=sys.stderr)
+        return 2
+    for line in lines:
+        print(line)
+    return 0
+
+
 def cmd_info(args, data: Path, settings: config.Settings, db: Database) -> int:
     engine = YaraEngine([config.BUNDLED_RULES, data / "rules"], data / "rules.compiled")
     print(f"Папка данных:        {data}")
@@ -471,16 +486,28 @@ def main(argv: list[str] | None = None) -> int:
                    help="run — работать в этой консоли (по умолчанию); status — работает ли; events — последние события; "
                         "install/uninstall — запуск при входе в Windows со значком в трее (нужны права администратора)")
     m.add_argument("--limit", type=int, default=30, help="events: сколько событий показать")
+    i = sub.add_parser("install", help="установить собранную программу: Program Files, папка данных только для "
+                                       "администраторов, ярлык в «Пуск», монитор при входе (от администратора)")
+    i.add_argument("--target", help="куда установить (по умолчанию Program Files\\Antivirus)")
+    i.add_argument("--no-autostart", action="store_true", help="не запускать монитор при входе в Windows")
+    i.add_argument("--no-shortcut", action="store_true", help="без ярлыка в меню «Пуск»")
+    u = sub.add_parser("uninstall", help="удалить программу (данные, отчёты и карантин остаются; от администратора)")
+    u.add_argument("--target", help="папка программы (по умолчанию — из записи об установке)")
     sub.add_parser("info", help="состояние баз и настроек")
     args = ap.parse_args(argv)
 
     if args.data_dir:
         os.environ["AV_DATA_DIR"] = args.data_dir
     data = config.data_dir()
+    if not config.writable(data):
+        print(f"Папка данных {data} доступна на запись только администраторам (так её закрывает установка) — "
+              f"запустите консоль от имени администратора.", file=sys.stderr)
+        return 2
     setup_logging(data, args.verbose)
     settings = config.load_settings(data)
     db = Database(data / "av.db")
-    handler = {**dict.fromkeys(jobs.KINDS, cmd_job), "offline": cmd_offline, "update": cmd_update, "allow": cmd_allow, "quarantine": cmd_quarantine, "monitor": cmd_monitor, "info": cmd_info}[args.cmd]
+    handler = {**dict.fromkeys(jobs.KINDS, cmd_job), "offline": cmd_offline, "update": cmd_update, "allow": cmd_allow, "quarantine": cmd_quarantine, "monitor": cmd_monitor, "install": cmd_install, "uninstall": cmd_install,
+               "info": cmd_info}[args.cmd]
     try:
         return handler(args, data, settings, db)
     except Exception:

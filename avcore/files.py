@@ -165,7 +165,14 @@ def walk(targets: list[Target], exclude: list[str] = ()) -> Iterator[tuple[str, 
     excluded = {norm(p) for p in exclude}
     for t in targets:
         root = to_long(t.path)
-        if norm(root) in excluded or not os.path.isdir(root):
+        if norm(root) in excluded:
+            continue
+        if not os.path.isdir(root):
+            if os.path.isfile(root):                # цель — один файл (avscan scan ФАЙЛ, выбор файлов в окне)
+                try:
+                    yield root, os.stat(root, follow_symlinks=False)
+                except FileNotFoundError:
+                    pass
             continue
         stack = [(root, 0)]
         while stack:

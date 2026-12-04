@@ -171,12 +171,14 @@ def elevate(data: Path, *extra: str) -> bool:
     return ctypes.windll.shell32.ShellExecuteW(None, "runas", exe, subprocess.list2cmdline(args), None, 1) > 32
 
 
-def shield_icon(state: str) -> QIcon:
-    """Значок монитора: щит цвета состояния (TRAY), с галочкой, когда защита работает, с «!» — когда ждёт решения."""
-    pm = QPixmap(64, 64)
+def shield_icon(state: str, size: int = 64) -> QIcon:
+    """Значок монитора: щит цвета состояния (TRAY), с галочкой, когда защита работает, с «!» — когда ждёт решения.
+    Рисуется в координатах 64×64 и масштабируется (значок .exe — packaging/make_icon.py)."""
+    pm = QPixmap(size, size)
     pm.fill(Qt.GlobalColor.transparent)
     p = QPainter(pm)
     p.setRenderHint(QPainter.RenderHint.Antialiasing)
+    p.scale(size / 64, size / 64)
     shield = QPainterPath()
     shield.moveTo(32, 3)
     shield.lineTo(58, 12)
@@ -1284,10 +1286,23 @@ def main(argv: list[str] | None = None) -> int:
     ap.add_argument("--tray", action="store_true", help="монитор в реальном времени со значком в трее, окно скрыто")
     ap.add_argument("--autostart", choices=("on", "off"),
                     help="включить/отключить запуск монитора при входе в Windows (нужны права администратора)")
+    ap.add_argument("--uninstall", action="store_true",
+                    help="удалить установленную программу (так её запускает «Приложения и возможности»)")
     args = ap.parse_args(argv)
     if args.data_dir:
         os.environ["AV_DATA_DIR"] = args.data_dir
     data = config.data_dir()
+    if not is_admin() and (args.uninstall or not config.writable(data)):
+        # после установки папка данных закрыта на запись для всех, кроме администраторов: перезапуск с запросом UAC
+        app = QApplication.instance() or QApplication(sys.argv[:1])
+        extra = ["--tray"] * args.tray + ["--uninstall"] * args.uninstall + (["--autostart", args.autostart]
+                                                                           if args.autostart else [])
+        if elevate(data, *extra):
+            return 0
+        inform(None, "Удаление программы — только от имени администратора." if args.uninstall else
+               f"Папка данных {data} доступна на запись только администраторам (так её закрывает установка) — "
+               f"без их прав окно не откроется.", error=True)
+        return 2
     (data / "logs").mkdir(exist_ok=True)
     fh = logging.handlers.RotatingFileHandler(data / "logs" / "gui.log", maxBytes=5 * 2**20, backupCount=3,
                                               encoding="utf-8")
@@ -1297,6 +1312,7 @@ def main(argv: list[str] | None = None) -> int:
     app.setStyle("Fusion")
     app.styleHints().setColorScheme(Qt.ColorScheme.Light)   # цвета уровней и плашек — под светлую тему
     app.setStyleSheet(STYLE)
+    app.setWindowIcon(shield_icon("full"))
 
     def excepthook(tp, value, tb):
         log.error("Необработанная ошибка", exc_info=(tp, value, tb))
@@ -1313,6 +1329,17 @@ def main(argv: list[str] | None = None) -> int:
             return 2
         finally:
             db.close()
+    if args.uninstall:
+        from avcore import install
+        if not confirm(None, "Удалить антивирус? Монитор остановится, программа удалится из папки установки.\n\n"
+                             f"Данные, отчёты и карантин останутся в {data}."):
+            return 1
+        try:
+            inform(None, "\n".join(install.uninstall(data=data)))
+            return 0
+        except (OSError, RuntimeError) as e:
+            inform(None, f"Удаление не выполнено: {e}", error=True)
+            return 2
     if args.tray:
         db = Database(data / "av.db")
         st = realtime.state(db)

@@ -5,7 +5,8 @@ import sys
 from dataclasses import asdict, dataclass, field, fields
 from pathlib import Path
 
-# Встроенные правила лежат рядом с пакетом (в .exe путь поменяется — этап 14).
+# Встроенные правила лежат рядом с пакетом; в собранной программе — в папке _internal (packaging/antivirus.spec
+# кладёт их туда же относительно avcore, поэтому путь тот же).
 BUNDLED_RULES = Path(__file__).resolve().parent.parent / "rules"
 
 
@@ -47,11 +48,23 @@ def save_settings(directory: Path, settings: Settings) -> None:
     os.replace(tmp, path)
 
 
+def writable(directory: Path) -> bool:
+    """Можно ли писать в папку (после установки папка данных доступна на запись только администраторам).
+    Не tempfile: в Windows он принимает отказ в доступе за занятое имя и перебирает имена ~2 млрд раз."""
+    try:
+        fd = os.open(directory / f".write-test-{os.getpid()}-{os.urandom(6).hex()}",
+                     os.O_CREAT | os.O_EXCL | os.O_WRONLY | os.O_TEMPORARY)     # O_TEMPORARY — удалится при закрытии
+    except OSError:
+        return False
+    os.close(fd)
+    return True
+
+
 def gui_command(*args: str) -> tuple[str, list[str]]:
-    """Как запустить окно (или монитор в трее — с --tray): (программа, аргументы). Собранный .exe — сам себя;
-    из исходников — pythonw.exe (без окна консоли) и gui.py рядом с пакетом."""
+    """Как запустить окно (или монитор в трее — с --tray): (программа, аргументы). Собранная программа — avgui.exe
+    рядом с avgui.exe/avscan.exe; из исходников — pythonw.exe (без окна консоли) и gui.py рядом с пакетом."""
     if getattr(sys, "frozen", False):
-        return sys.executable, list(args)
+        return str(Path(sys.executable).with_name("avgui.exe")), list(args)
     windowless = Path(sys.executable).with_name("pythonw.exe")
     return (str(windowless if windowless.exists() else sys.executable),
             [str(Path(__file__).resolve().parent.parent / "gui.py"), *args])

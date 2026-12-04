@@ -1,0 +1,55 @@
+﻿<#
+.SYNOPSIS
+  Сборка антивируса в .exe (PyInstaller) — этап 14.
+
+.DESCRIPTION
+  Результат — папка <Out>\dist\Antivirus: avgui.exe (окно и монитор в трее), avscan.exe (консоль) и _internal
+  (Python, библиотеки, встроенные правила). Python на целевом компьютере не нужен. Папку можно переносить целиком;
+  установка в Program Files с закрытием прав — avscan.exe install из консоли администратора (см. README).
+  Права администратора для сборки не нужны. По умолчанию сборка идёт вне OneDrive: синхронизация тысяч мелких
+  файлов замедляет её и может держать файлы занятыми.
+
+.EXAMPLE
+  .\packaging\build.ps1
+  .\packaging\build.ps1 -Out D:\Build
+#>
+param(
+    [string]$Python = "$env:USERPROFILE\.venvs\antivirus\Scripts\python.exe",
+    [string]$Out = "$env:USERPROFILE\AntivirusBuild"
+)
+# Без $ErrorActionPreference = "Stop": PowerShell 5.1 тогда считает ошибкой любую строку программы в stderr
+# (PyInstaller пишет туда журнал). Успех внешних программ проверяется по коду выхода.
+if (-not (Test-Path $Python)) { throw "Нет Python $Python — создайте окружение (README, «Установка») или укажите -Python" }
+
+& $Python -c "import importlib.util, sys; sys.exit(importlib.util.find_spec('PyInstaller') is None)"
+if ($LASTEXITCODE) {
+    Write-Host "Ставлю PyInstaller…"
+    & $Python -m pip install --disable-pip-version-check "pyinstaller>=6.10"
+    if ($LASTEXITCODE) { throw "PyInstaller не установлен" }
+}
+
+$work = Join-Path $Out "work"
+$dist = Join-Path $Out "dist"
+New-Item -ItemType Directory -Force $work -ErrorAction Stop | Out-Null
+$icon = Join-Path $work "antivirus.ico"
+& $Python (Join-Path $PSScriptRoot "make_icon.py") $icon
+if ($LASTEXITCODE) { throw "Значок не создан" }
+
+$env:AV_ICON = $icon
+& $Python -m PyInstaller --noconfirm --clean --log-level WARN --distpath $dist --workpath $work `
+    (Join-Path $PSScriptRoot "antivirus.spec")
+if ($LASTEXITCODE) { throw "Сборка PyInstaller не удалась (код $LASTEXITCODE)" }
+
+$app = Join-Path $dist "Antivirus"
+# Проверка сборки: avscan.exe запускается, видит встроенные правила и базу (отдельная папка данных — не трогать
+# настоящую %ProgramData%\Antivirus)
+$smoke = Join-Path $work "smoke-data"
+$info = & (Join-Path $app "avscan.exe") --data-dir $smoke info
+if ($LASTEXITCODE) { throw "avscan.exe info завершился с кодом $LASTEXITCODE" }
+if (-not ($info -match "eicar")) { throw "В собранной программе нет встроенных правил (rules\eicar.yar):`n$($info -join "`n")" }
+
+$size = (Get-ChildItem $app -Recurse -File | Measure-Object Length -Sum).Sum / 1MB
+Write-Host ""
+Write-Host ("Готово: {0} ({1:N0} МБ)" -f $app, $size)
+Write-Host "  Запуск без установки: $app\avgui.exe"
+Write-Host "  Установка (консоль от имени администратора): & '$app\avscan.exe' install"

@@ -20,6 +20,7 @@ import math
 import os
 import queue
 import stat
+import sys
 import threading
 import time
 import winreg
@@ -919,8 +920,15 @@ def autostart_info() -> dict | None:
 
 def install_autostart(exe: str, args: list[str]) -> None:
     """Запуск монитора при входе текущего пользователя, с наивысшими правами (без окна UAC). Создать задачу с
-    наивысшими правами может только администратор — иначе PermissionError."""
+    наивысшими правами может только администратор — иначе PermissionError. Собранная программа — только из папки
+    установки (avscan install закрывает её на запись): из папки, куда пишет пользователь, задача запускала бы с
+    наивысшими правами то, что любое ВПО с правами пользователя может подменить."""
     import subprocess
+    if getattr(sys, "frozen", False):
+        from . import install                       # не на уровне модуля: install сам импортирует realtime
+        if not install.is_installed(Path(exe).parent):
+            raise PermissionError("монитор с наивысшими правами запускается только из установленной программы — "
+                                  "сначала установите её (avscan install)")
     svc = _scheduler()
     user = win32api.GetUserNameEx(win32con.NameSamCompatible)
     td = svc.NewTask(0)

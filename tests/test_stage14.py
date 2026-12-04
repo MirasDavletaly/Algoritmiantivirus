@@ -1,0 +1,219 @@
+"""Тесты этапа 14: сборка .exe, установка и права папок, запуск окна с запросом прав, удаление.
+
+Без прав администратора: отказы установки/удаления, защита lock от чужих папок, закрытая папка данных (окно
+просит UAC, консоль отказывает), автозапуск собранной программы — только из папки установки, проверка одного файла.
+От администратора — установка из поддельной сборки во временные папки (без ярлыка, записи в реестре и задачи
+автозапуска: настоящие не трогаются) с проверкой владельца и прав, затем удаление. Собранная программа
+(packaging\\build.ps1) проверяется, если она есть: EICAR-подобный безвредный маркер через свои YARA-правила.
+"""
+import ctypes
+import os
+import subprocess
+import sys
+from pathlib import Path
+
+import pytest
+
+os.environ.setdefault("QT_QPA_PLATFORM", "offscreen")
+from PySide6.QtWidgets import QApplication  # noqa: E402
+
+import cli  # noqa: E402
+import gui  # noqa: E402
+from avcore import config, files, install, jobs, realtime  # noqa: E402
+from avcore.db import Database  # noqa: E402
+from avcore.winapi import is_admin  # noqa: E402
+
+ADMIN = is_admin()
+BUILT = Path(os.environ.get("AV_BUILD") or Path.home() / "AntivirusBuild" / "dist" / "Antivirus")
+MARKER = "AV-STAGE14-HARMLESS-TEST-MARKER-7f3c"
+
+
+@pytest.fixture(scope="module")
+def app():
+    return QApplication.instance() or QApplication([])
+
+
+@pytest.fixture
+def frozen(monkeypatch, tmp_path):
+    """Как будто это собранный avscan.exe в tmp_path\\app."""
+    exe = tmp_path / "app" / "avscan.exe"
+    monkeypatch.setattr(sys, "frozen", True, raising=False)
+    monkeypatch.setattr(sys, "executable", str(exe))
+    return exe
+
+
+def test_gui_command_frozen(frozen):
+    assert config.gui_command("--tray") == (str(frozen.with_name("avgui.exe")), ["--tray"])
+
+
+def test_writable_false_when_write_denied(tmp_path):
+    d = tmp_path / "locked"
+    d.mkdir()
+    assert config.writable(d)
+    subprocess.run(["icacls", str(d), "/deny", "*S-1-1-0:(W)"], check=True, capture_output=True)
+    try:
+        assert not config.writable(d)
+    finally:
+        subprocess.run(["icacls", str(d), "/remove:d", "*S-1-1-0"], check=True, capture_output=True)
+
+
+@pytest.fixture(autouse=True)
+def keep_data_env(monkeypatch):
+    """main() пишет --data-dir в AV_DATA_DIR — monkeypatch вернёт прежнее значение (или его отсутствие)."""
+    monkeypatch.setenv("AV_DATA_DIR", "")       # запоминает исходное состояние, даже если переменной не было
+    monkeypatch.delenv("AV_DATA_DIR")
+
+
+def test_cli_refuses_locked_data(monkeypatch, tmp_path, capsys):
+    monkeypatch.setattr(config, "writable", lambda d: False)
+    assert cli.main(["--data-dir", str(tmp_path), "info"]) == 2
+    assert "только администраторам" in capsys.readouterr().err
+
+
+def test_gui_elevates_when_data_locked(app, monkeypatch, tmp_path):
+    calls, said = [], []
+    monkeypatch.setattr(gui, "is_admin", lambda: False)
+    monkeypatch.setattr(config, "writable", lambda d: False)
+    monkeypatch.setattr(gui, "elevate", lambda data, *extra: calls.append((data, extra)) or True)
+    monkeypatch.setattr(gui, "inform", lambda parent, text, error=False: said.append((text, error)))
+    monkeypatch.setattr(gui, "MainWindow", None)            # окно не должно создаваться
+    assert gui.main(["--data-dir", str(tmp_path), "--tray"]) == 0
+    assert calls == [(tmp_path, ("--tray",))] and not said
+    monkeypatch.setattr(gui, "elevate", lambda data, *extra: False)      # отказ в окне UAC
+    assert gui.main(["--data-dir", str(tmp_path)]) == 2
+    assert said and said[0][1] and "только администраторам" in said[0][0]
+
+
+def test_gui_uninstall(app, monkeypatch, tmp_path):
+    calls, said, removed = [], [], []
+    monkeypatch.setattr(gui, "elevate", lambda data, *extra: calls.append(extra) or True)
+    monkeypatch.setattr(gui, "inform", lambda parent, text, error=False: said.append(text))
+    monkeypatch.setattr(install, "uninstall", lambda target=None, data=None: removed.append(data) or ["удалено"])
+    monkeypatch.setattr(gui, "is_admin", lambda: False)        # из «Приложений»: без прав → запрос UAC
+    assert gui.main(["--data-dir", str(tmp_path), "--uninstall"]) == 0
+    assert calls == [("--uninstall",)] and not removed
+    monkeypatch.setattr(gui, "is_admin", lambda: True)
+    monkeypatch.setattr(sys, "excepthook", sys.excepthook)      # main подменяет его — вернуть после теста
+    monkeypatch.setattr(gui, "confirm", lambda parent, text, title="": False)
+    assert gui.main(["--data-dir", str(tmp_path), "--uninstall"]) == 1 and not removed
+    monkeypatch.setattr(gui, "confirm", lambda parent, text, title="": True)
+    assert gui.main(["--data-dir", str(tmp_path), "--uninstall"]) == 0
+    assert removed == [tmp_path] and said[-1] == "удалено"
+
+
+def test_install_uninstall_refuse_without_admin(monkeypatch, tmp_path):
+    monkeypatch.setattr(install, "is_admin", lambda: False)
+    with pytest.raises(PermissionError):
+        install.install(tmp_path, tmp_path / "t", tmp_path / "d")
+    with pytest.raises(PermissionError):
+        install.uninstall(tmp_path / "t", tmp_path / "d")
+
+
+def test_install_needs_built_program(monkeypatch, tmp_path):
+    monkeypatch.setattr(install, "is_admin", lambda: True)
+    with pytest.raises(RuntimeError, match="собранная программа"):       # из исходников — не устанавливается
+        install.install(None, tmp_path / "t", tmp_path / "d")
+    with pytest.raises(FileNotFoundError, match="avgui.exe"):            # папка без avgui.exe / avscan.exe
+        install.install(tmp_path, tmp_path / "t", tmp_path / "d")
+    assert not (tmp_path / "t").exists()                                 # ничего не скопировано
+
+
+def test_lock_refuses_foreign_folders(tmp_path):
+    foreign = tmp_path / "foreign"
+    foreign.mkdir()
+    (foreign / "notes.txt").write_text("чужое")
+    for folder in (foreign, Path(tmp_path.anchor), Path(tmp_path.anchor) / "Users"):
+        with pytest.raises(RuntimeError, match="не меняются"):
+            install.lock(folder)
+
+
+def test_running_from_matches_whole_folder(tmp_path):
+    scripts = Path(sys.executable).parent
+    p = subprocess.Popen([sys.executable, "-c", "import time; time.sleep(30)"])
+    try:
+        assert p.pid in {x.pid for x in install.running_from(scripts)}
+        assert p.pid not in {x.pid for x in install.running_from(Path(str(scripts)[:-1]))}   # …\Script ≠ …\Scripts
+    finally:
+        p.kill()
+
+
+def test_frozen_autostart_only_from_install_folder(frozen, monkeypatch):
+    monkeypatch.setattr(install, "registered_target", lambda: None)
+    with pytest.raises(PermissionError, match="установленной"):
+        realtime.install_autostart(str(frozen.with_name("avgui.exe")), ["--tray"])
+    monkeypatch.setattr(install, "registered_target", lambda: frozen.parent)
+    monkeypatch.setattr(realtime, "_scheduler", lambda: (_ for _ in ()).throw(RuntimeError("дошло до планировщика")))
+    with pytest.raises(RuntimeError, match="планировщика"):           # из папки установки проверка пропускает
+        realtime.install_autostart(str(frozen.with_name("avgui.exe")), ["--tray"])
+
+
+def test_scan_single_file(tmp_path):
+    """Цель — файл, а не папка (avscan scan ФАЙЛ): до этапа 14 такие цели молча пропускались."""
+    f = tmp_path / "one.txt"
+    f.write_text("hello")
+    data = tmp_path / "data"
+    data.mkdir()
+    db = Database(data / "av.db")
+    try:
+        engine, _, _ = jobs.prepare(data, db)
+        result = files.scan([files.Target(str(f))], db=db, yara_engine=engine, profile="scan", quick_filter=False,
+                            max_size=2**20, workers=1)
+    finally:
+        db.close()
+    assert result.stats["files"] == 1 and result.stats["scanned"] == 1
+
+
+@pytest.mark.skipif(not (BUILT / "avscan.exe").is_file(), reason="нет сборки: packaging\\build.ps1")
+def test_built_exe_detects(tmp_path):
+    """Собранный avscan.exe: свои YARA-правила из папки данных, хеш из базы, один файл и папка в аргументах."""
+    import hashlib
+    import json
+    data, target = tmp_path / "data", tmp_path / "target"
+    (data / "rules").mkdir(parents=True)
+    target.mkdir()
+    (data / "rules" / "stage14.yar").write_text(
+        f'rule Stage14_Marker {{ strings: $m = "{MARKER}" condition: $m }}', encoding="utf-8")
+    (target / "marker.txt").write_text(f"безвредный файл с маркером {MARKER}", encoding="utf-8")
+    victim = tmp_path / "victim.bin"
+    victim.write_bytes(os.urandom(4096))
+    db = Database(data / "av.db")
+    db.add_hashes([(hashlib.sha256(victim.read_bytes()).digest(), "Test.Harmless (тест)", "test")])
+    db.close()
+    r = subprocess.run([str(BUILT / "avscan.exe"), "--data-dir", str(data), "scan", str(target), str(victim)],
+                       capture_output=True, timeout=300)
+    assert r.returncode == 1, r.stderr.decode("cp1251", "replace")         # 1 — есть находки
+    report = json.loads(max((data / "reports").glob("*.json"), key=os.path.getmtime).read_text(encoding="utf-8"))
+    found = {Path(f["path"]).name: " ".join(f["reasons"]) for f in report["findings"]}
+    assert set(found) == {"marker.txt", "victim.bin"}, found
+    assert "Stage14_Marker" in found["marker.txt"] and "Test.Harmless" in found["victim.bin"]
+
+
+@pytest.mark.skipif(not ADMIN, reason="установка — только от имени администратора")
+def test_install_locks_and_uninstall_removes(monkeypatch, tmp_path):
+    import win32security
+    src, target, data = tmp_path / "build", tmp_path / "target", tmp_path / "data"
+    (src / "_internal").mkdir(parents=True)
+    for name in ("avgui.exe", "avscan.exe", "_internal/lib.txt"):
+        (src / name).write_bytes(b"test")
+    data.mkdir()
+    monkeypatch.setattr(install, "shortcut_path", lambda: tmp_path / "Антивирус.lnk")
+    monkeypatch.setattr(install, "UNINSTALL_KEY", install.UNINSTALL_KEY + "Stage14Test")   # настоящую запись не трогать
+    monkeypatch.setattr(realtime, "remove_autostart", lambda: False)                        # и настоящую задачу
+    monkeypatch.setattr(realtime, "remove_decoys", lambda roots: 0)                         # и приманки в «Документах»
+    lines = install.install(src, target, data, autostart=False, shortcut=False, register=False)
+    assert (target / "_internal" / "lib.txt").is_file() and any("скопирована" in x for x in lines)
+    for path in (target, target / "avscan.exe", data):
+        sd = win32security.GetNamedSecurityInfo(str(path), win32security.SE_FILE_OBJECT,
+                                                win32security.OWNER_SECURITY_INFORMATION
+                                                | win32security.DACL_SECURITY_INFORMATION)
+        assert win32security.ConvertSidToStringSid(sd.GetSecurityDescriptorOwner()) == "S-1-5-32-544", path
+        dacl = sd.GetSecurityDescriptorDacl()
+        aces = {}
+        for i in range(dacl.GetAceCount()):
+            (kind, _flags), mask, sid = dacl.GetAce(i)
+            assert kind == 0, f"{path}: не только разрешающие записи"
+            aces[win32security.ConvertSidToStringSid(sid)] = mask
+        assert set(aces) == {"S-1-5-18", "S-1-5-32-544", "S-1-5-32-545"}, f"{path}: {aces}"
+        assert aces["S-1-5-32-545"] & 0x2 == 0, f"{path}: у пользователей есть запись"            # FILE_WRITE_DATA
+    lines = install.uninstall(target, data)
+    assert not target.exists() and data.exists() and any("остались" in x for x in lines)

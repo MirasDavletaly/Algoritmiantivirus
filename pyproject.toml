@@ -21,6 +21,7 @@ dependencies = [
 
 [project.optional-dependencies]
 dev = ["pytest>=8"]
+build = ["pyinstaller>=6.10"]   # packaging\build.ps1 → avgui.exe + avscan.exe
 
 [project.scripts]
 avscan = "cli:main"
