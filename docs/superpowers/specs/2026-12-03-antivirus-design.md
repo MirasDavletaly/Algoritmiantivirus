@@ -27,7 +27,11 @@ Cross-view = одна проверка, два бэкенда данных:
 | Данные | API | Сырой путь | Офлайн |
 |---|---|---|---|
 | Файлы | os.scandir / FindFirstFile | MFT через `\\.\C:` (dissect.ntfs) | смонтированный том + MFT |
-| Реестр | winreg | кусты из теневой копии (regipy + журналы .LOG1/.LOG2) | кусты с диска (regipy) |
+| Реестр | winreg | файлы кустов через MFT + журналы .LOG1/.LOG2 (свой разбор regf/HvLE, avcore/hive.py) | кусты с диска (hive.py) |
+| Процессы | список ядра (NtQuerySystemInformation) | перебор PID/TID (OpenProcess/OpenThread), владельцы соединений | — |
+| Код в памяти | ntdll/kernelbase/kernel32/sechost/advapi32/amsi в процессе | файл на диске (с поправками адресов); частные страницы — QueryWorkingSetEx | — |
+| Модули | список загрузчика (PEB) | образы MEM_IMAGE в адресном пространстве | — |
+| Службы, задачи | SCM, Планировщик (COM) | разделы реестра Services, TaskCache\Tree, файлы System32\Tasks | реестр с диска |
 | Подпись | WinVerifyTrust + каталоги | — | signify + индекс CatRoot целевой системы |
 
 Офлайн-режим = тот же движок с офлайн-бэкендами и корнем целевой системы (`E:\`). Он же сканирует диск
@@ -37,7 +41,7 @@ Cross-view = одна проверка, два бэкенда данных:
 
 ```
 avcore/  models, winapi (+привилегии, ADS), db, hashing, signatures, updater, trust, pe_heuristics, vss,
-         rawdisk, registry, cmdline (разбор команд), files, persistence (автозапуск), processes (процессы, модули), memory (чтение памяти), drivers (драйверы ядра, LOLDrivers), boot, network,
+         rawdisk, registry, hive (кусты с диска), cmdline (разбор команд), files, persistence (автозапуск), processes (процессы, модули), memory (чтение памяти), drivers (драйверы ядра, LOLDrivers), crossview (руткит-скан), boot, network,
          etw, realtime, quarantine, offline, report, config
 cli.py   gui/   rules/   testkit/   tests/   winpe/   driver/ (необязательно)
 ```
@@ -46,7 +50,7 @@ cli.py   gui/   rules/   testkit/   tests/   winpe/   driver/ (необязат�
 ## Зависимости
 
 pefile, yara-python 4.5 (по регионам памяти, прочитанным ReadProcessMemory: исполняемая память без файла, --deep — данные), psutil (путь и пользователь процесса; родитель, время и потоки — NtQuerySystemInformation), pywin32 (COM: планировщик, WMI, BITS,
-VSS; ReadDirectoryChangesW), dissect.ntfs (AGPL-3.0: при распространении — открыть код или заменить своим разбором MFT), regipy, dissect.cim и dissect.esedb (офлайн WMI/BITS),
+VSS; ReadDirectoryChangesW), dissect.ntfs (AGPL-3.0: при распространении — открыть код или заменить своим разбором MFT), dissect.cim и dissect.esedb (офлайн WMI/BITS),
 signify, cryptography (AES-GCM), PySide6; сборка — pyinstaller; тесты — pytest.
 Stdlib: sqlite3, hashlib, ctypes, concurrent.futures, struct/zlib, urllib, html, logging, argparse.
 
@@ -57,6 +61,9 @@ Stdlib: sqlite3, hashlib, ctypes, concurrent.futures, struct/zlib, urllib, html,
 - Для rundll32/regsvr32/mshta/powershell в автозапуске оценивается аргумент, а не подписанный бинарник.
 - Признаки настройки и памяти (внедрённый код, подмена образа, родитель, команда) не снижаются подписью:
   внедрение в подписанный Microsoft процесс остаётся находкой. Карантин — только если опасен сам файл.
+- Cross-view: расхождение двух взглядов — признак, который не снижает подпись; в объяснении — что с чем не
+  сошлось. Перехват функции, ведущий в подписанный модуль (песочница Chromium, защитные программы), — норма.
+  Расхождения с диском перепроверяются через несколько секунд (диск отстаёт от кэша).
 - LOLDrivers: вредоносный драйвер = известное ВПО; уязвимый = +40 баллов, которые не снижает никакая подпись
   (уязвимые драйверы подписаны, часто WHQL), +20, если загружен. Сверка по SHA-256/MD5 файла и SHA-256
   Authentihash (только для загруженных драйверов). Проверки внутри ядра (SSDT/IRP, callbacks, скрытые драйверы) —

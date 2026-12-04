@@ -80,6 +80,7 @@ class Region:
     size: int
     protect: int
     type: int
+    alloc: int = 0      # AllocationBase: начало выделения (у образа — адрес его заголовка)
 
     @property
     def exec(self) -> bool:
@@ -238,7 +239,7 @@ class Process:
         while kernel32.VirtualQueryEx(self.h, addr, ctypes.byref(mbi), ctypes.sizeof(mbi)):
             base = mbi.BaseAddress or 0
             if mbi.State == MEM_COMMIT:
-                out.append(Region(base, mbi.RegionSize, mbi.Protect, mbi.Type))
+                out.append(Region(base, mbi.RegionSize, mbi.Protect, mbi.Type, mbi.AllocationBase or 0))
             nxt = base + mbi.RegionSize
             if nxt <= addr or nxt >= 2**47:
                 break

@@ -10,7 +10,7 @@ import sys
 from collections import Counter
 from pathlib import Path
 
-from avcore import config, drivers, files, persistence, processes, rawdisk, report, updater, vss
+from avcore import config, crossview, drivers, files, persistence, processes, rawdisk, report, updater, vss
 from avcore.db import Database
 from avcore.models import SEVERITY_RU
 from avcore.signatures import YaraEngine
@@ -91,6 +91,12 @@ def run_drivers(db: Database, engine: YaraEngine, args, settings: config.Setting
                         workers=args.workers or settings.worker_count(), use_cache=not args.no_cache)
 
 
+def run_rootkit(db: Database, engine: YaraEngine, args, settings: config.Settings):
+    sys.stderr.write("Поиск скрытого (cross-view: процессы, перехваты, службы, задачи, файлы, реестр)…\n")
+    return crossview.scan(db, engine, max_size=(args.max_size or settings.max_file_size_mb) * 2**20,
+                          workers=args.workers or settings.worker_count(), use_cache=not args.no_cache)
+
+
 def output(result, data: Path) -> int:
     """Итоги в консоль + отчёты HTML/JSON. Код выхода: 1 — есть находки."""
     ordered = sorted(result.findings, key=lambda f: (-f.severity, -f.confidence, f.path))
@@ -137,6 +143,28 @@ def drivers_summary(result) -> str:
     inv = result.inventory.get("drivers", [])
     return (f"Драйверы: загружено {len(inv)} (не Microsoft: {sum(1 for i in inv if not i['ms'])}), "
             f"из списка LOLDrivers: {result.stats.get('drivers_lol', 0)}")
+
+
+def rootkit_summary(result) -> str:
+    rows = result.inventory.get("crossview", [])
+    hidden = sum(r["hidden"] for r in rows)
+    skipped = [r["check"] for r in rows if r["status"].startswith(("не проверено", "ошибка"))]
+    return (f"Cross-view: сравнений {len(rows) - len(skipped)}, скрытых объектов {hidden}"
+            + (f"; не выполнено: {', '.join(skipped)}" if skipped else ""))
+
+
+def cmd_rootkit(args, data: Path, settings: config.Settings, db: Database) -> int:
+    engine, warnings, admin = prepare(data, db)
+    if not admin:
+        warnings.append("Без прав администратора не сравниваются файлы и реестр с диском, задачи планировщика, "
+                        "перехваты в процессах служб и других пользователей.")
+        print("! " + warnings[-1], file=sys.stderr)
+    result = run_rootkit(db, engine, args, settings)
+    result.info = {"Доступ": "администратор" if admin else "обычный пользователь", **db_info(db, engine),
+                   "warnings": warnings}
+    dur = (result.finished - result.started).total_seconds()
+    print(f"Готово за {dur:.0f} с. {rootkit_summary(result)}, не удалось проверить {len(result.skipped)}")
+    return output(result, data)
 
 
 def cmd_drivers(args, data: Path, settings: config.Settings, db: Database) -> int:
@@ -209,6 +237,8 @@ def cmd_scan(args, data: Path, settings: config.Settings, db: Database) -> int:
             merge(result, run_autoruns(db, engine, args, settings, locked))
             merge(result, run_processes(db, engine, args, settings))
             merge(result, run_drivers(db, engine, args, settings))
+            if args.cmd == "full":
+                merge(result, run_rootkit(db, engine, args, settings))
     finally:
         if snapshots:
             snapshots.close()
@@ -230,6 +260,8 @@ def cmd_scan(args, data: Path, settings: config.Settings, db: Database) -> int:
         print(processes_summary(result))
     if "drivers" in result.inventory:
         print(drivers_summary(result))
+    if "crossview" in result.inventory:
+        print(rootkit_summary(result))
     return output(result, data)
 
 
@@ -323,7 +355,7 @@ def main(argv: list[str] | None = None) -> int:
     for stream in (sys.stdout, sys.stderr):
         stream.reconfigure(errors="replace")
     ap = argparse.ArgumentParser(prog="avscan", description="Антивирусный сканер: хеши, YARA, подписи, PE-эвристика, "
-                                                         "автозапуск, процессы и память")
+                                                         "автозапуск, процессы и память, драйверы, руткиты")
     ap.add_argument("--data-dir", help="папка данных (по умолчанию %%ProgramData%%\\Antivirus)")
     ap.add_argument("-v", "--verbose", action="store_true")
     sub = ap.add_subparsers(dest="cmd", required=True)
@@ -336,7 +368,7 @@ def main(argv: list[str] | None = None) -> int:
                        help="не создавать теневую копию: занятые файлы читать только через MFT")
 
     scan_opts(sub.add_parser("quick", help="быстрая проверка типичных мест заражения"))
-    scan_opts(sub.add_parser("full", help="полная проверка всех локальных дисков"))
+    scan_opts(sub.add_parser("full", help="полная проверка всех локальных дисков + поиск скрытого (rootkit)"))
     p = sub.add_parser("scan", help="проверить указанные файлы/папки (все типы файлов)")
     p.add_argument("paths", nargs="+")
     scan_opts(p)
@@ -352,6 +384,11 @@ def main(argv: list[str] | None = None) -> int:
     p.add_argument("--max-size", type=int, help="лимит размера файла, МБ")
     p.add_argument("--no-cache", action="store_true", help="перепроверить файлы, игнорируя кэш")
     p = sub.add_parser("drivers", help="проверить драйверы ядра: подпись, файл на диске, список LOLDrivers, Code Integrity")
+    p.add_argument("--workers", type=int, help="число потоков")
+    p.add_argument("--max-size", type=int, help="лимит размера файла, МБ")
+    p.add_argument("--no-cache", action="store_true", help="перепроверить файлы, игнорируя кэш")
+    p = sub.add_parser("rootkit", help="поиск скрытого (руткитов): процессы, перехваты функций, скрытые DLL, службы, "
+                                       "задачи, файлы и реестр — сравнением двух способов чтения")
     p.add_argument("--workers", type=int, help="число потоков")
     p.add_argument("--max-size", type=int, help="лимит размера файла, МБ")
     p.add_argument("--no-cache", action="store_true", help="перепроверить файлы, игнорируя кэш")
@@ -375,7 +412,7 @@ def main(argv: list[str] | None = None) -> int:
     settings = config.load_settings(data)
     db = Database(data / "av.db")
     handler = {"quick": cmd_scan, "full": cmd_scan, "scan": cmd_scan, "autoruns": cmd_autoruns, "memory": cmd_memory,
-               "drivers": cmd_drivers, "update": cmd_update, "allow": cmd_allow, "info": cmd_info}[args.cmd]
+               "drivers": cmd_drivers, "rootkit": cmd_rootkit, "update": cmd_update, "allow": cmd_allow, "info": cmd_info}[args.cmd]
     try:
         return handler(args, data, settings, db)
     except Exception:

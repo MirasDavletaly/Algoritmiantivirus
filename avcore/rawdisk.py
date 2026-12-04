@@ -87,6 +87,34 @@ class RawReader:
             except Exception as e:
                 raise RawError(f"ошибка разбора MFT: {type(e).__name__}: {e}") from None
 
+    def listdir(self, path: str) -> dict[str, tuple[int, int]]:
+        """{имя: (номер записи MFT, номер последовательности)} по индексу папки $I30 (без коротких имён 8.3).
+        Бросает RawError."""
+        try:
+            root = winapi.volume_root(path)
+        except OSError as e:
+            raise RawError(f"не удалось определить том: {e}") from None
+        with self._lock:
+            fs = self._volume(root)
+            try:
+                return {name: (ref.SegmentNumberLowPart | ref.SegmentNumberHighPart << 32, ref.SequenceNumber)
+                        for name, e in fs.mft.get(path[len(root):]).listdir(ignore_dos=True).items()
+                        for ref in [e.header.FileReference]}
+            except (FileNotFoundError, NotADirectoryError):
+                raise RawError(f"в MFT нет папки «{path}»") from None
+            except Exception as e:
+                raise RawError(f"ошибка разбора MFT: {type(e).__name__}: {e}") from None
+
+    def alive(self, path: str, ref: tuple[int, int]) -> bool:
+        """Запись MFT из listdir занята тем же файлом: индекс папки на диске обновляется с задержкой,
+        и в нём может ещё лежать имя только что удалённого файла."""
+        with self._lock:
+            try:
+                rec = self._volume(winapi.volume_root(path)).mft.get(ref[0])
+                return bool(rec.header.Flags & 1) and rec.header.SequenceNumber == ref[1]
+            except Exception:
+                return False
+
     def close(self) -> None:
         with self._lock:
             for v in self._vols.values():

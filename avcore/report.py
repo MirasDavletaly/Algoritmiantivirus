@@ -22,6 +22,7 @@ STAT_RU = {
     "modules": "Загруженных модулей (DLL)", "modules_files": "Файлов модулей проверено",
     "memory_bytes": "Байт памяти проверено YARA",
     "drivers": "Загруженных драйверов", "drivers_lol": "Из них в списке LOLDrivers",
+    "crossview_hidden": "Скрытых объектов (cross-view)", "hooks_legit": "Перехватов из подписанных модулей (норма)",
 }
 SEV_RANK = {v: k for k, v in SEVERITY_RU.items()}
 SKIPPED_SHOWN = 300
@@ -92,6 +93,30 @@ def drivers_table(rows: list[dict]) -> str:
     return "\n".join(out)
 
 
+def crossview_table(rows: list[dict]) -> str:
+    e = escape
+    out = ["<table class='inv'><tr><th>Проверка</th><th>Что с чем сравнивается</th><th>Объектов</th>"
+           "<th>Результат</th></tr>"]
+    for i in rows:
+        status = f"<b>{e(i['status'])}</b>" if i["hidden"] else e(i["status"])
+        out.append(f"<tr><td><b>{e(i['check'])}</b></td><td>{e(i['how'])}</td><td>{e(i['count'])}</td>"
+                   f"<td>{status}</td></tr>")
+    out.append("</table>")
+    return "\n".join(out)
+
+
+def hooks_table(rows: list[dict]) -> str:
+    e = escape
+    out = ["<table class='inv'><tr><th>Процесс</th><th>Функция</th><th>Куда ведёт</th><th>Вердикт</th></tr>"]
+    for i in rows:
+        pids = ", ".join(map(str, i["pids"][:8])) + (f" и ещё {len(i['pids']) - 8}" if len(i["pids"]) > 8 else "")
+        out.append(f"<tr><td><b>{e(i['process'])}</b><br><span class='meta'>PID {e(pids)}</span></td>"
+                   f"<td class='path'>{e(i['function'])}</td><td class='path'>{e(i['target'])}</td>"
+                   f"<td>{e(i['verdict'])}<br><span class='meta'>{e(i['note'])}</span></td></tr>")
+    out.append("</table>")
+    return "\n".join(out)
+
+
 def render_html(r: ScanResult) -> str:
     e = escape
     out = [f"<!DOCTYPE html><html lang='ru'><head><meta charset='utf-8'><title>Отчёт: {e(r.profile)}</title>"
@@ -156,6 +181,18 @@ def render_html(r: ScanResult) -> str:
                    f"сторонних производителей, проверенные Microsoft, а не код Windows.</p>")
         out.append(drivers_table(other))
         out.append(f"<details><summary>Драйверы Windows — {len(ms)}</summary>{drivers_table(ms)}</details>")
+
+    rows = r.inventory.get("crossview")
+    if rows is not None:
+        hooks = r.inventory.get("hooks", [])
+        out.append("<h2>Поиск скрытого (cross-view)</h2><p class='meta'>Одно и то же читается двумя независимыми "
+                   "способами; объект, который виден одним способом и не виден другим, кто-то прячет. Руткит в ядре "
+                   "может подделать оба способа — против него нужна проверка с загрузочного носителя.</p>")
+        out.append(crossview_table(rows))
+        if hooks:
+            out.append(f"<details><summary>Изменённый код системных библиотек в памяти процессов — {len(hooks)} "
+                       f"(перехваты из подписанных модулей — норма: так работают песочница Chromium, "
+                       f"защитные программы)</summary>{hooks_table(hooks)}</details>")
 
     out.append("<h2>Статистика</h2><table>")
     for k, v in r.stats.items():

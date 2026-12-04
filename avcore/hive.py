@@ -1,0 +1,150 @@
+"""Куст реестра из байтов файла (формат regf) — в обход API реестра.
+
+Этап 7 сравнивает прочитанное отсюда с тем, что показывает Windows: раздел, который есть в файле куста,
+но не виден через API, кто-то прячет. Офлайн-режим (этап 9) прочитает так кусты выключенной системы.
+Читаются имена разделов и параметров, строковые данные. Журналы (.LOG1/.LOG2, формат HvLE, Windows 8.1+)
+применяются: свежие изменения Windows сначала пишет в журнал и лишь позже переносит в сам файл куста.
+"""
+import struct
+
+BASE = 4096          # базовый блок; смещения ячеек отсчитываются от его конца
+M32 = 0xFFFFFFFF
+REG_SZ, REG_EXPAND_SZ = 1, 2
+STRING_MAX = 64 * 1024
+
+
+class HiveError(ValueError):
+    pass
+
+
+def marvin32(data: bytes, seed: int = 0x82EF4D887A4E55C5) -> int:
+    """Хеш Marvin32 (64 бита) — им Windows подписывает записи журнала HvLE."""
+    lo, hi = seed & M32, seed >> 32
+    n = len(data) & ~3
+    words = [w for (w,) in struct.iter_unpack("<I", data[:n])]
+    final = 0x80
+    for b in reversed(data[n:]):
+        final = (final << 8) | b
+    for w in words + [final, 0]:
+        lo = (lo + w) & M32
+        hi ^= lo
+        lo = ((lo << 20) | (lo >> 12)) & M32
+        lo = (lo + hi) & M32
+        hi = ((hi << 9) | (hi >> 23)) & M32
+        hi ^= lo
+        lo = ((lo << 27) | (lo >> 5)) & M32
+        lo = (lo + hi) & M32
+        hi = ((hi << 19) | (hi >> 13)) & M32
+    return (hi << 32) | lo
+
+
+def replay(primary: bytes, logs: list[bytes]) -> tuple[bytes, int]:
+    """Применить к файлу куста записи журналов, которых в нём ещё нет. → (куст, применено записей).
+
+    Вторичный номер последовательности в заголовке куста — номер первой записи, ещё не перенесённой в файл;
+    записи применяются подряд с этого номера (из обоих журналов), каждая сверяется по двум хешам Marvin32.
+    Старые и недописанные записи пропускаются — по номеру и хешу."""
+    if primary[:4] != b"regf":
+        raise HiveError("нет сигнатуры regf")
+    seq = struct.unpack_from("<I", primary, 8)[0]
+    entries = {}
+    for log in logs:
+        off = 512
+        while off + 40 <= len(log) and log[off:off + 4] == b"HvLE":
+            size, _, n, bins, count, h1, h2 = struct.unpack_from("<IIIIIQQ", log, off + 4)
+            if size < 40 + 8 * count or size % 512 or off + size > len(log):
+                break
+            if n >= seq and n not in entries and marvin32(log[off:off + 32]) == h2 \
+                    and marvin32(log[off + 40:off + size]) == h1:
+                entries[n] = (log, off, size, bins, count)
+            off += size
+    if seq not in entries:
+        return primary, 0
+    hive, applied = bytearray(primary), 0
+    while seq in entries:
+        log, off, size, bins, count = entries.pop(seq)
+        if len(hive) < BASE + bins:
+            hive.extend(bytes(BASE + bins - len(hive)))
+        refs = struct.unpack_from(f"<{2 * count}I", log, off + 40)
+        pos = off + 40 + 8 * count
+        for page, length in zip(refs[::2], refs[1::2]):
+            if pos + length > off + size or BASE + page + length > len(hive):
+                raise HiveError(f"запись журнала {seq} ссылается за пределы куста")
+            hive[BASE + page:BASE + page + length] = log[pos:pos + length]
+            pos += length
+        seq, applied = seq + 1, applied + 1
+    return bytes(hive), applied
+
+
+class Hive:
+    """Разделы адресуются путём от корня куста: 'Microsoft\\Windows\\CurrentVersion\\Run' (без учёта регистра)."""
+
+    def __init__(self, data: bytes):
+        if data[:4] != b"regf" or len(data) < BASE + 8:
+            raise HiveError("это не файл куста реестра (нет сигнатуры regf)")
+        self.data = data
+        self.root = struct.unpack_from("<I", data, 0x24)[0]
+
+    def _cell(self, off: int, sig: bytes = b"") -> int:
+        pos = BASE + off + 4
+        if off == M32 or pos + 4 > len(self.data) or (sig and self.data[pos:pos + 2] != sig):
+            raise HiveError(f"повреждённая ссылка 0x{off:x} (ожидалось {sig.decode() or 'ячейка'})")
+        return pos
+
+    def _name(self, pos: int, length: int, ascii_: bool) -> str:
+        raw = self.data[pos:pos + length]
+        return raw.decode("latin-1") if ascii_ else raw.decode("utf-16-le", "replace")
+
+    def _list(self, off: int) -> list[int]:
+        pos = self._cell(off)
+        sig, n = self.data[pos:pos + 2], struct.unpack_from("<H", self.data, pos + 2)[0]
+        if sig in (b"lf", b"lh"):
+            return list(struct.unpack_from(f"<{2 * n}I", self.data, pos + 4)[::2])
+        if sig == b"li":
+            return list(struct.unpack_from(f"<{n}I", self.data, pos + 4))
+        if sig == b"ri":
+            return [x for sub in struct.unpack_from(f"<{n}I", self.data, pos + 4) for x in self._list(sub)]
+        raise HiveError(f"неизвестный список подразделов {sig!r}")
+
+    def _children(self, nk: int) -> dict[str, int]:
+        """{имя: смещение nk} подразделов (только хранимых в файле, без временных volatile)."""
+        count, lst = struct.unpack_from("<I4xI", self.data, self._cell(nk, b"nk") + 20)
+        out = {}
+        for off in self._list(lst) if count else []:
+            p = self._cell(off, b"nk")
+            flags, length = struct.unpack_from("<H", self.data, p + 2)[0], struct.unpack_from("<H", self.data, p + 72)[0]
+            out[self._name(p + 76, length, flags & 0x20)] = off
+        return out
+
+    def key(self, path: str) -> int | None:
+        """Смещение раздела или None, если такого нет."""
+        off = self.root
+        for part in filter(None, path.split("\\")):
+            off = {k.lower(): v for k, v in self._children(off).items()}.get(part.lower())
+            if off is None:
+                return None
+        return off
+
+    def subkeys(self, path: str) -> list[str] | None:
+        off = self.key(path)
+        return None if off is None else list(self._children(off))
+
+    def values(self, path: str) -> dict[str, str | None] | None:
+        """{имя параметра: строка для REG_SZ/REG_EXPAND_SZ, иначе None}; None — раздела нет."""
+        off = self.key(path)
+        if off is None:
+            return None
+        d = self.data
+        count, lst = struct.unpack_from("<II", d, self._cell(off, b"nk") + 36)
+        out = {}
+        for vk in struct.unpack_from(f"<{count}I", d, self._cell(lst)) if count else ():
+            p = self._cell(vk, b"vk")
+            length, size, data_off, typ, flags = struct.unpack_from("<HIIIH", d, p + 2)
+            text = None
+            if typ in (REG_SZ, REG_EXPAND_SZ):
+                inline, size = size & 0x80000000, size & 0x7FFFFFFF
+                raw = struct.pack("<I", data_off)[:size] if inline else \
+                    d[self._cell(data_off):self._cell(data_off) + size] if size <= STRING_MAX else b""
+                text = raw.decode("utf-16-le", "replace").split("\0")[0]
+            out[self._name(p + 20, length, flags & 1)] = text
+        return out
