@@ -128,6 +128,28 @@ def test_proxy_hosts():
     assert N.proxy_hosts("socks=[::1]:1080") == [("::1", 1080)] and N.proxy_hosts("host:99999") == [("host", 0)]
 
 
+def test_dns_cache_from_wmi(monkeypatch):
+    """Разбор строк MSFT_DNSClientCache: A/AAAA, CNAME (цель тоже имя), несуществующее имя (DGA), .arpa — мимо."""
+    import win32com.client
+    from types import SimpleNamespace as R
+    rows = [R(Entry="www.Evil.example.", Name="www.evil.example", Type=5, Data="cdn.bad.example"),
+            R(Entry="cdn.bad.example", Name="cdn.bad.example", Type=1, Data=C2),
+            R(Entry="cdn.bad.example", Name="cdn.bad.example", Type=1, Data=C2),
+            R(Entry="v6.example", Name="v6.example", Type=28, Data="2a0b:4140::5"),
+            R(Entry="qzxj7.example", Name="qzxj7.example", Type=1, Data=None),
+            R(Entry="1.0.0.127.in-addr.arpa", Name="1.0.0.127.in-addr.arpa", Type=12, Data="localhost")]
+    wmi = R(ExecQuery=lambda q: rows if "MSFT_DNSClientCache" in q else [])
+    monkeypatch.setattr(win32com.client, "GetObject", lambda moniker: wmi)
+    got = N.dns_cache()
+    assert got == {"www.evil.example": [], "cdn.bad.example": [C2], "v6.example": ["2a0b:4140::5"], "qzxj7.example": []}
+    rows.clear()
+    monkeypatch.setattr(N, "is_admin", lambda: False)
+    with pytest.raises(OSError, match="только администратор"):
+        N.dns_cache()
+    monkeypatch.setattr(N, "is_admin", lambda: True)
+    assert N.dns_cache() == {}                                    # у администратора пустой кэш — просто пуст
+
+
 def test_scan_settings_offline(env, tmp_path):
     """Только настройки (как офлайн): hosts перенаправлен и подменён, DNS вручную, прокси, NRPT VPN и в интернет."""
     db, engine = env

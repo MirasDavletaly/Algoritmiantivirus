@@ -3,11 +3,10 @@
 
 Блок-листы (avscan update): ThreatFox — адреса и домены управляющих серверов и раздачи ВПО за 6 месяцев
 (abuse.ch, нужен бесплатный ключ), Spamhaus DROP — сети, целиком отданные преступникам. Имена, к которым
-обращался компьютер, — из кэша DNS (в новых сборках Windows 11 его читает только администратор).
+обращался компьютер, — из кэша DNS (WMI; в новых сборках Windows 11 его читает только администратор).
 Модуль только читает: соединения не разрываются, настройки не меняются. Настройки (hosts, DNS, прокси, NRPT)
 читаются и офлайн — из реестра и файлов выключенной системы; соединения и кэш DNS — только у работающей.
 """
-import ctypes
 import ipaddress
 import logging
 import os
@@ -15,7 +14,6 @@ import re
 import socket
 import urllib.parse
 from concurrent.futures import ThreadPoolExecutor
-from ctypes import wintypes
 from datetime import datetime
 
 import psutil
@@ -23,6 +21,7 @@ import psutil
 from . import cmdline, crossview, files, memory, trust
 from .models import SEVERITY_RU, ScanResult, Skipped
 from .registry import LiveRegistry
+from .winapi import is_admin
 
 log = logging.getLogger(__name__)
 
@@ -33,6 +32,7 @@ NRPT = (r"HKLM\SOFTWARE\Policies\Microsoft\Windows NT\DNSClient\DnsPolicyConfig"
         r"HKLM\SYSTEM\CurrentControlSet\Services\Dnscache\Parameters\DnsPolicyConfig")
 INET = r"Software\Microsoft\Windows\CurrentVersion\Internet Settings"
 BACKDOOR_PORTS = frozenset({1337, 4444, 6666, 6667, 12345, 31337, 54321})
+DNS_TYPE_A, DNS_TYPE_CNAME, DNS_TYPE_AAAA = 1, 5, 28
 
 # Публичные DNS-сервисы: такие адреса в настройках — норма
 KNOWN_DNS = {
@@ -135,60 +135,34 @@ def connections() -> list[dict]:
     return rows
 
 
-class _CacheEntry(ctypes.Structure):
-    pass
-
-
-_CacheEntry._fields_ = [("next", ctypes.POINTER(_CacheEntry)), ("name", wintypes.LPWSTR), ("type", wintypes.WORD),
-                        ("data_len", wintypes.WORD), ("flags", wintypes.DWORD)]
-
-
-class _Record(ctypes.Structure):
-    pass
-
-
-_Record._fields_ = [("next", ctypes.POINTER(_Record)), ("name", wintypes.LPWSTR), ("type", wintypes.WORD),
-                    ("data_len", wintypes.WORD), ("flags", wintypes.DWORD), ("ttl", wintypes.DWORD),
-                    ("reserved", wintypes.DWORD), ("data", ctypes.c_ubyte * 16)]
-
-_dns = ctypes.WinDLL("dnsapi", use_last_error=True)
-_dns.DnsGetCacheDataTable.argtypes = [ctypes.POINTER(ctypes.POINTER(_CacheEntry))]
-_dns.DnsGetCacheDataTable.restype = wintypes.BOOL
-_dns.DnsQuery_W.argtypes = [wintypes.LPCWSTR, wintypes.WORD, wintypes.DWORD, ctypes.c_void_p,
-                            ctypes.POINTER(ctypes.POINTER(_Record)), ctypes.c_void_p]
-_dns.DnsQuery_W.restype = ctypes.c_long
-_dns.DnsRecordListFree.argtypes = [ctypes.c_void_p, ctypes.c_int]
-DNS_QUERY_NO_WIRE_QUERY, DNS_TYPE_A, DNS_TYPE_AAAA = 0x10, 1, 28
-
-
 def dns_cache() -> dict[str, list[str]]:
-    """{имя: [адреса]} из кэша DNS-клиента Windows — к чему недавно обращался компьютер. Адреса — из того же кэша
-    (запрос с DNS_QUERY_NO_WIRE_QUERY в сеть не уходит). Бросает OSError, если таблица не отдаётся."""
-    head = ctypes.POINTER(_CacheEntry)()
-    if not _dns.DnsGetCacheDataTable(ctypes.byref(head)):
-        raise OSError("кэш DNS не прочитан (в новых сборках Windows 11 — только администратору, как и ipconfig /displaydns)")
-    names, p = {}, head
-    while p:                         # ponytail: записи таблицы не освобождаются — разовая утечка в десятки КБ за проверку
-        e = p.contents
-        if e.name and e.type in (DNS_TYPE_A, DNS_TYPE_AAAA) and not e.name.lower().endswith((".arpa", ".local")):
-            names.setdefault(e.name.lower(), set()).add(e.type)
-        p = e.next
-    out = {}
-    for name, types in names.items():
-        for typ in types:
-            rec = ctypes.POINTER(_Record)()
-            if _dns.DnsQuery_W(name, typ, DNS_QUERY_NO_WIRE_QUERY, None, ctypes.byref(rec), None) != 0:
+    """{имя: [адреса]} из кэша DNS-клиента Windows — к чему недавно обращался компьютер, в том числе имена, которых
+    не существует (так ВПО с DGA ищет свой сервер). Источник — WMI MSFT_DNSClientCache (как Get-DnsClientCache):
+    DnsGetCacheDataTable в новых сборках Windows 11 пуст даже у администратора. Бросает OSError, если кэш не отдан."""
+    import pythoncom
+    import pywintypes
+    import win32com.client
+    pythoncom.CoInitialize()
+    try:
+        w = win32com.client.GetObject(r"winmgmts:{impersonationLevel=impersonate}!\\.\root\StandardCimv2")
+        rows = list(w.ExecQuery("SELECT Entry, Name, Type, Data FROM MSFT_DNSClientCache"))
+    except pywintypes.com_error as e:
+        raise OSError(f"кэш DNS не прочитан: {e.strerror}") from None
+    if not rows and not is_admin():
+        raise OSError("кэш DNS не отдан: в новых сборках Windows 11 его читает только администратор "
+                      "(как и ipconfig /displaydns)")
+    out: dict[str, list[str]] = {}
+    for r in rows:
+        typ, data = int(r.Type or 0), str(r.Data or "").strip()
+        names = {str(x or "").lower().rstrip(".") for x in (r.Entry, r.Name)}
+        if typ == DNS_TYPE_CNAME and data:
+            names.add(data.lower().rstrip("."))          # имя, на которое ссылается запись, тоже сверяется
+        for name in names - {""}:
+            if name.endswith((".arpa", ".local")):
                 continue
-            r = rec
-            while r:
-                c = r.contents
-                if c.type == DNS_TYPE_A:
-                    out.setdefault(name, []).append(str(ipaddress.IPv4Address(bytes(c.data[:4]))))
-                elif c.type == DNS_TYPE_AAAA:
-                    out.setdefault(name, []).append(str(ipaddress.IPv6Address(bytes(c.data[:16]))))
-                r = c.next
-            _dns.DnsRecordListFree(rec, 1)
-        out.setdefault(name, [])
+            ips = out.setdefault(name, [])
+            if typ in (DNS_TYPE_A, DNS_TYPE_AAAA) and _addr(data) is not None and data not in ips:
+                ips.append(data)
     return out
 
 
