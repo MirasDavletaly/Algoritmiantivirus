@@ -21,6 +21,7 @@ STAT_RU = {
     "processes": "Процессов", "processes_memory": "Процессов, чья память прочитана",
     "modules": "Загруженных модулей (DLL)", "modules_files": "Файлов модулей проверено",
     "memory_bytes": "Байт памяти проверено YARA",
+    "drivers": "Загруженных драйверов", "drivers_lol": "Из них в списке LOLDrivers",
 }
 SEV_RANK = {v: k for k, v in SEVERITY_RU.items()}
 SKIPPED_SHOWN = 300
@@ -71,6 +72,22 @@ def processes_table(rows: list[dict]) -> str:
         out.append(f"<tr><td>{i['pid']}</td><td><b>{e(i['name'])}</b>{parent}{user}</td>"
                    f"<td class='path'>{e(i['exe'] or '—')}{cmd}</td><td>{e(i['signature'] or '—')}</td>"
                    f"<td>{e(i['memory'])}</td><td>{verdict}</td></tr>")
+    out.append("</table>")
+    return "\n".join(out)
+
+
+def drivers_table(rows: list[dict]) -> str:
+    e = escape
+    out = ["<table class='inv'><tr><th>Драйвер</th><th>Файл</th><th>Служба</th><th>Подпись</th>"
+           "<th>LOLDrivers</th><th>Вердикт</th></tr>"]
+    for i in rows:
+        status = f"<br><span class='meta'>{e(i['status'])}</span>" if i["status"] else ""
+        sha = f"<br><span class='meta'>SHA-256 {i['sha256'][:16]}…</span>" if i["sha256"] else ""
+        start = f"<br><span class='meta'>{e(i['start'])}</span>" if i["start"] else ""
+        verdict = f"<b>{e(i['verdict'])}</b>" if i["verdict"] else "ок"
+        out.append(f"<tr><td><b>{e(i['name'])}</b></td><td class='path'>{e(i['path'])}{status}</td>"
+                   f"<td>{e(i['service'] or '—')}{start}</td><td>{e(i['signature'] or '—')}{sha}</td>"
+                   f"<td>{e(i['lol'] or '—')}</td><td>{verdict}</td></tr>")
     out.append("</table>")
     return "\n".join(out)
 
@@ -128,11 +145,23 @@ def render_html(r: ScanResult) -> str:
         out.append(processes_table(other))
         out.append(f"<details><summary>Процессы Windows — {len(ms)}</summary>{processes_table(ms)}</details>")
 
+    inv = r.inventory.get("drivers")
+    if inv is not None:
+        other = sorted((i for i in inv if not i["ms"]),
+                       key=lambda i: (-SEV_RANK.get(i["verdict"], -1), i["name"].lower()))
+        ms = sorted((i for i in inv if i["ms"]), key=lambda i: i["name"].lower())
+        out.append(f"<h2>Драйверы ядра ({len(inv)})</h2><p class='meta'>Ниже — загруженные драйверы, не подписанные "
+                   f"Microsoft, без файла или с находками ({len(other)}). Драйверы Windows ({len(ms)}) свёрнуты в конце "
+                   f"раздела. Подписи WHQL («Microsoft Windows Hardware Compatibility Publisher») — это драйверы "
+                   f"сторонних производителей, проверенные Microsoft, а не код Windows.</p>")
+        out.append(drivers_table(other))
+        out.append(f"<details><summary>Драйверы Windows — {len(ms)}</summary>{drivers_table(ms)}</details>")
+
     out.append("<h2>Статистика</h2><table>")
     for k, v in r.stats.items():
         num = f"{v:,}".replace(",", " ")
         out.append(f"<tr><td>{e(STAT_RU.get(k, k))}</td><td>{num}</td></tr>")
-    out.append("</table><h2>Базы</h2><table>")
+    out.append("</table><h2>Базы и параметры системы</h2><table>")
     for k, v in r.info.items():
         if k != "warnings":
             out.append(f"<tr><td>{e(k)}</td><td>{e(str(v))}</td></tr>")

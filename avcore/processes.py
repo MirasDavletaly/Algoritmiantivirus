@@ -25,9 +25,8 @@ import pefile
 import psutil
 
 from . import cmdline, files, memory, trust, winapi
-from .models import SEVERITY_RU, ScanResult, Severity, Skipped
+from .models import SEVERITY_RU, ScanResult, Skipped
 from .signatures import is_generic
-from .verdict import file_verdict
 
 log = logging.getLogger(__name__)
 
@@ -255,10 +254,11 @@ def _yara_hits(engine, data: bytes, specific_only: bool) -> list[dict]:
     return [h for h in hits if not (specific_only and is_generic(h))]
 
 
-def inspect(pid: int, name: str, exe: str, tids: list[int], engine, deep: bool = False) -> dict:
+def inspect(pid: int, name: str, exe: str, tids: list[int], engine, deep: bool = False,
+            created: int | None = None) -> dict:
     """Память одного процесса. → {"reasons": [(баллы, текст)], "modules": [пути], "jit", "summary", "partial"}.
     Бросает OSError, если процесс не открыть."""
-    with memory.Process(pid) as p:
+    with memory.Process(pid, created) as p:
         regions = p.regions()
         modules = [cmdline.normalize(m[2]) for m in p.modules()]
         jit = jit_process(name, modules)
@@ -334,17 +334,6 @@ def inspect(pid: int, name: str, exe: str, tids: list[int], engine, deep: bool =
                 "scanned": scanned}
 
 
-def _missing(path: str) -> bool:
-    """Файла точно нет (нет доступа к папке — не «нет файла»)."""
-    try:
-        os.stat(files.to_long(path))
-        return False
-    except (FileNotFoundError, NotADirectoryError):
-        return True
-    except OSError:
-        return False
-
-
 def _system_proc(p: Proc, trusts: dict) -> bool:
     """Процесс Windows: образ подписан Microsoft и лежит в папке Windows."""
     t = trusts.get(os.path.normcase(p.exe))
@@ -374,24 +363,6 @@ def _module_signs(path: str, t: dict | None, hosts: list[Proc]) -> list[tuple[in
     return extra
 
 
-def _verdict(scanner, subject: str, out, extra, forced):
-    """Находка по файлу с признаками контекста; карантин — только если опасен сам файл."""
-    if out is not None and out.analysis is not None:
-        v = scanner.verdict(subject, out.sha256, out.md5, out.analysis, extra, forced)
-        finding, allowed = v.finding, v.kind == "allowed"
-        if finding and finding.action == "quarantine":
-            alone = scanner.verdict(subject, out.sha256, out.md5, out.analysis).finding
-            if not (alone and alone.severity >= Severity.HIGH):
-                finding.action = "review"
-        return finding, allowed
-    if forced:
-        finding = file_verdict(subject, b"", b"", None, {"yara": [], "pe": None}, forced=forced)
-        if finding:
-            finding.action = "review"
-        return finding, False
-    return None, False
-
-
 def scan(db, yara_engine, *, max_size: int, workers: int, use_cache: bool = True, deep: bool = False,
          pids: list[int] | None = None) -> ScanResult:
     result = ScanResult(profile="memory", started=datetime.now())
@@ -414,7 +385,7 @@ def scan(db, yara_engine, *, max_size: int, workers: int, use_cache: bool = True
             return None, "защищённый процесс (PPL): память недоступна из пользовательского режима — " \
                          "проверены файл, командная строка и родитель"
         try:
-            return inspect(p.pid, p.name, p.exe, threads.get(p.pid, []), yara_engine, deep), ""
+            return inspect(p.pid, p.name, p.exe, threads.get(p.pid, []), yara_engine, deep, p.created), ""
         except OSError as e:
             if e.winerror == 5:
                 return None, "нет доступа к памяти процесса" + ("" if admin else " (нужны права администратора)")
@@ -486,11 +457,11 @@ def scan(db, yara_engine, *, max_size: int, workers: int, use_cache: bool = True
         if p.exe and not img_ms and cmdline.system_twin(p.exe):
             forced.append((35, f"имя системного файла Windows «{os.path.basename(p.exe)}», а запущен не из папки Windows "
                                "— маскировка под системный процесс"))
-        exe_missing = bool(p.exe) and os.path.isabs(p.exe) and _missing(p.exe)
+        exe_missing = bool(p.exe) and os.path.isabs(p.exe) and files.missing(p.exe)
         if exe_missing:
             forced.append((40, "файла процесса нет на диске — удалён после запуска (так ВПО заметает следы; "
                                "бывает и у программ, обновившихся на ходу)"))
-        finding, allowed = _verdict(scanner, subject or p.name, out, [], forced)
+        finding, allowed = files.context_verdict(scanner, subject or p.name, out, [], forced)
         if m and m["partial"]:
             result.skipped.append(Skipped(f"{p.name} (PID {p.pid})", m["partial"]))
         par = procs.get(p.ppid)
@@ -517,7 +488,7 @@ def scan(db, yara_engine, *, max_size: int, workers: int, use_cache: bool = True
     module_findings = 0
     for key, hs in hosts.items():
         path = module_path[key]
-        exists = not _missing(path)
+        exists = not files.missing(path)
         if exists and key not in inspected:
             continue                       # модуль программы из Program Files в обычном процессе — не проверялся
         out = inspected.get(key, (None, None))[0]
@@ -526,7 +497,7 @@ def scan(db, yara_engine, *, max_size: int, workers: int, use_cache: bool = True
         extra = _module_signs(path, t, sys_hosts) if exists else []
         forced = [] if exists else [(30, "DLL загружена из файла, которого уже нет на диске — так прячут внедрённые "
                                          "библиотеки (бывает и у программ, обновившихся на ходу)")]
-        finding, _ = _verdict(scanner, path, out, extra, forced)
+        finding, _ = files.context_verdict(scanner, path, out, extra, forced)
         if finding:
             module_findings += 1
             finding.module = "processes"

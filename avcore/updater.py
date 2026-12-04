@@ -1,4 +1,4 @@
-"""Обновление баз: хеши MalwareBazaar (abuse.ch) и правила YARA Forge."""
+"""Обновление баз: хеши MalwareBazaar (abuse.ch), правила YARA Forge, список драйверов LOLDrivers."""
 import csv
 import io
 import json
@@ -24,6 +24,7 @@ log = logging.getLogger(__name__)
 MB_EXPORT = "https://mb-api.abuse.ch/v2/files/exports/{key}/{name}"
 YARA_FORGE = "https://github.com/YARAHQ/yara-forge/releases/latest/download/yara-forge-rules-{pkg}.zip"
 YARA_PACKAGES = ("core", "extended", "full")
+LOLDRIVERS = "https://www.loldrivers.io/api/drivers.json"     # без ключа; ~36 МБ JSON
 USER_AGENT = "avcore-updater/0.1"
 # Полный дамп abuse.ch отдаёт не больше 4 раз в сутки на аккаунт: качаем его раз в сутки, между — recent.csv (48 ч).
 FULL_INTERVAL = timedelta(hours=24)
@@ -46,7 +47,8 @@ def download(url: str, dest: Path, label: str) -> Path:
             raise UpdateError(f"{label}: суточный лимит загрузок исчерпан, повторите через "
                               f"{e.headers.get('Retry-After', '?')} с") from None
         if e.code in (401, 403):
-            raise UpdateError(f"{label}: ключ abuse.ch не принят (HTTP {e.code})") from None
+            raise UpdateError(f"{label}: доступ запрещён (HTTP {e.code})"
+                              + (" — ключ abuse.ch не принят" if "abuse.ch" in url else "")) from None
         raise UpdateError(f"{label}: сервер ответил HTTP {e.code}") from None
     except (urllib.error.URLError, TimeoutError) as e:
         raise UpdateError(f"{label}: сеть недоступна ({getattr(e, 'reason', e)})") from None
@@ -186,6 +188,40 @@ def update_certs(db: Database, key: str, work_dir: Path) -> int:
     db.replace_certs(rows)
     db.set_meta("cscb_at", datetime.now(timezone.utc).isoformat(timespec="seconds"))
     return len(rows)
+
+
+def parse_loldrivers(entries: list) -> list[tuple[bytes, str, str, str, int]]:
+    """drivers.json LOLDrivers → (хеш, имя, malicious|vulnerable, Id записи, подтверждена). Берутся SHA-256 и MD5
+    файла и SHA-256 Authentihash (SHA-1 сканер не считает). Вредоносные записи — первыми (см. Database.replace_drivers)."""
+    rows = []
+    for e in sorted((e for e in entries if isinstance(e, dict)), key=lambda e: e.get("Category") != "malicious"):
+        category = "malicious" if e.get("Category") == "malicious" else "vulnerable"
+        verified = int(str(e.get("Verified")).lower() == "true")
+        tag = next(iter(e.get("Tags") or []), "")
+        for s in e.get("KnownVulnerableSamples") or []:
+            if not isinstance(s, dict):
+                continue
+            name = (s.get("ResearchEvidence") or {}).get("Filename") or tag or ""
+            auth = s.get("Authentihash") if isinstance(s.get("Authentihash"), dict) else {}
+            for v, n in ((s.get("SHA256"), 64), (s.get("MD5"), 32), (auth.get("SHA256"), 64)):
+                v = v.strip().lower() if isinstance(v, str) else ""
+                if len(v) == n and _is_hex(v):
+                    rows.append((bytes.fromhex(v), str(name), category, str(e.get("Id", "")), verified))
+    return rows
+
+
+def update_loldrivers(db: Database, work_dir: Path) -> int:
+    with tempfile.TemporaryDirectory(dir=work_dir) as tmp:
+        path = download(LOLDRIVERS, Path(tmp) / "drivers.json", "LOLDrivers")
+        try:
+            entries = json.loads(path.read_bytes())
+        except ValueError as e:
+            raise UpdateError(f"LOLDrivers: ответ не JSON ({e})") from None
+    rows = parse_loldrivers(entries if isinstance(entries, list) else [])
+    if not rows:
+        raise UpdateError("LOLDrivers: в списке нет ни одного хеша (формат изменился?)")
+    db.set_meta("loldrivers_at", datetime.now(timezone.utc).isoformat(timespec="seconds"))
+    return db.replace_drivers(rows)
 
 
 def update_yara(rules_dir: Path, package: str) -> Path:

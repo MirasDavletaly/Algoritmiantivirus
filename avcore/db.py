@@ -1,4 +1,4 @@
-"""SQLite: база вредоносных хешей, кэш проверенных файлов, служебные метки."""
+"""SQLite: база вредоносных хешей, список уязвимых драйверов, кэш проверенных файлов, служебные метки."""
 import sqlite3
 import threading
 from collections.abc import Iterable
@@ -31,6 +31,13 @@ CREATE TABLE IF NOT EXISTS badcert(  -- abuse.ch Code Signing Certificate Blockl
     thumb BLOB PRIMARY KEY,           -- SHA-1 или SHA-256 отпечаток сертификата подписанта
     name TEXT NOT NULL,
     reason TEXT NOT NULL
+) WITHOUT ROWID;
+CREATE TABLE IF NOT EXISTS baddriver(  -- LOLDrivers: уязвимые и вредоносные драйверы (атаки BYOVD)
+    hash BLOB PRIMARY KEY,            -- SHA-256 или MD5 файла, SHA-256 Authentihash (хеш кода без подписи)
+    name TEXT NOT NULL,
+    category TEXT NOT NULL,           -- malicious | vulnerable
+    ref TEXT NOT NULL,                -- Id записи LOLDrivers
+    verified INTEGER NOT NULL         -- запись подтверждена мейнтейнерами
 ) WITHOUT ROWID;
 CREATE TABLE IF NOT EXISTS allowhash(  -- разрешённые пользователем файлы (ложные срабатывания)
     sha256 BLOB PRIMARY KEY,
@@ -141,6 +148,31 @@ class Database:
 
     def cert_count(self) -> int:
         return self._conn().execute("SELECT COUNT(*) FROM badcert").fetchone()[0]
+
+    # --- LOLDrivers
+    def replace_drivers(self, rows: list[tuple[bytes, str, str, str, int]]) -> int:
+        """(hash, name, category, ref, verified); при повторе хеша остаётся первая строка — вредоносные идут первыми."""
+        with self._conn() as c:
+            c.execute("DELETE FROM baddriver")
+            c.executemany("INSERT OR IGNORE INTO baddriver VALUES(?, ?, ?, ?, ?)", rows)
+        return self.driver_count()
+
+    def lookup_driver(self, sha256: bytes, md5: bytes, auth: bytes = b"") -> dict | None:
+        """Совпадение с LOLDrivers по хешу файла или Authentihash → {name, category, ref, verified, auth}."""
+        keys = [k for k in (sha256, md5, auth) if k]
+        if not keys:
+            return None
+        rows = self._conn().execute(
+            f"SELECT hash, name, category, ref, verified FROM baddriver WHERE hash IN ({','.join('?' * len(keys))})",
+            keys).fetchall()
+        if not rows:
+            return None
+        h, name, category, ref, verified = min(rows, key=lambda r: (r[2] != "malicious", r[0] not in (sha256, md5)))
+        return {"name": name, "category": category, "ref": ref, "verified": bool(verified),
+                "auth": h not in (sha256, md5)}
+
+    def driver_count(self) -> int:
+        return self._conn().execute("SELECT COUNT(*) FROM baddriver").fetchone()[0]
 
     # --- разрешённые файлы: по точному содержимому, изменённый файл проверяется заново
     def allow_add(self, sha256: bytes, note: str) -> None:

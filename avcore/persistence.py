@@ -19,9 +19,8 @@ from dataclasses import dataclass, field
 from datetime import datetime
 
 from . import cmdline, files, trust, winapi
-from .models import SEVERITY_RU, ScanResult, Severity, Skipped
+from .models import SEVERITY_RU, ScanResult, Skipped
 from .registry import LiveRegistry
-from .verdict import file_verdict
 
 log = logging.getLogger(__name__)
 
@@ -719,18 +718,8 @@ def evaluate(entries: list[Entry], scanner: files.FileScanner, workers: int):
         if not e.enabled:
             extra, forced = [], []
 
-        finding, allowed = None, False
-        if analysis is not None:
-            v = scanner.verdict(e.target, out.sha256, out.md5, analysis, extra, forced)
-            finding, allowed = v.finding, v.kind == "allowed"
-            if finding and finding.action == "quarantine":   # карантин — только если опасен сам файл, а не настройка
-                alone = scanner.verdict(e.target, out.sha256, out.md5, analysis).finding
-                if not (alone and alone.severity >= Severity.HIGH):
-                    finding.action = "review"
-        elif forced:     # файла нет или он не прочитан, но сама настройка подозрительна
-            finding = file_verdict(e.target or e.location, b"", b"", None, {"yara": [], "pe": None}, forced=forced)
-            if finding:
-                finding.action = "review"
+        # карантин — только если опасен сам файл, а не настройка; файла нет — находка по самой настройке
+        finding, allowed = files.context_verdict(scanner, e.target or e.location, out, extra, forced)
 
         exists = out is not None
         status = "" if analysis is not None else OUTCOME_NOTE.get(out.kind, out.kind) if out else \

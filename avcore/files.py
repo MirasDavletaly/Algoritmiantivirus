@@ -440,14 +440,47 @@ class FileScanner:
             pe["trust"] = trust.verify(path, handle) if handle is not None else dict(trust.UNCHECKED)
         return sha256, md5, {"yara": hits, "pe": pe}, partial
 
-    def verdict(self, shown: str, sha256: bytes, md5: bytes, analysis: dict, extra=(), forced=()) -> Outcome:
-        """Вердикт по уже посчитанному анализу (extra/forced — см. verdict.file_verdict)."""
+    def verdict(self, shown: str, sha256: bytes, md5: bytes, analysis: dict, extra=(), forced=(),
+                driver_hit: dict | None = None) -> Outcome:
+        """Вердикт по уже посчитанному анализу (extra/forced/driver_hit — см. verdict.file_verdict).
+        driver_hit не передан — ищется в LOLDrivers по хешу файла (Authentihash считает только модуль драйверов)."""
         if sha256 in self.allowed:
             return Outcome("allowed", sha256=sha256, md5=md5, analysis=analysis)
         t = (analysis.get("pe") or {}).get("trust")
         cert = self.db.lookup_cert(t["leaf_sha1"], t["leaf_sha256"]) if t and t["leaf_sha1"] else None
-        finding = file_verdict(shown, sha256, md5, self.db.lookup_hash(sha256, md5), analysis, cert, extra, forced)
+        finding = file_verdict(shown, sha256, md5, self.db.lookup_hash(sha256, md5), analysis, cert, extra, forced,
+                               driver_hit or self.db.lookup_driver(sha256, md5))
         return Outcome(finding=finding, sha256=sha256, md5=md5, analysis=analysis)
+
+
+def missing(path: str) -> bool:
+    """Файла точно нет (нет доступа к папке — не «нет файла»)."""
+    try:
+        os.stat(to_long(path))
+        return False
+    except (FileNotFoundError, NotADirectoryError):
+        return True
+    except OSError:
+        return False
+
+
+def context_verdict(scanner: FileScanner, subject: str, out: Outcome | None, extra, forced, driver_hit=None):
+    """Находка по файлу с признаками контекста (автозапуск, процесс, драйвер) → (находка | None, разрешён ли).
+    Карантин предлагается, только если опасен сам файл — без признаков контекста."""
+    if out is not None and out.analysis is not None:
+        v = scanner.verdict(subject, out.sha256, out.md5, out.analysis, extra, forced, driver_hit)
+        finding, allowed = v.finding, v.kind == "allowed"
+        if finding and finding.action == "quarantine":
+            alone = scanner.verdict(subject, out.sha256, out.md5, out.analysis, driver_hit=driver_hit).finding
+            if not (alone and alone.severity >= Severity.HIGH):
+                finding.action = "review"
+        return finding, allowed
+    if forced:
+        finding = file_verdict(subject, b"", b"", None, {"yara": [], "pe": None}, forced=forced)
+        if finding:
+            finding.action = "review"
+        return finding, False
+    return None, False
 
 
 def inspect_file(scanner: FileScanner, path: str) -> tuple[Outcome | None, dict | None]:

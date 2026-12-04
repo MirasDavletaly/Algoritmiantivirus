@@ -94,6 +94,17 @@ def test_image_diff_applies_relocations(path):
     assert PR.image_diff(read, base, io.BytesIO(disk))[0] == 1
 
 
+def test_pid_reuse_detected():
+    """Процесс из снимка завершился, его PID достался новому — память нового не приписывается старому."""
+    me = os.getpid()
+    created = memory.system_processes()[me][1]
+    with memory.Process(me, created) as p:
+        assert p.image_base()
+    with pytest.raises(OSError) as e:
+        memory.Process(me, created + 1)
+    assert e.value.winerror == 87
+
+
 def test_live_cmd_process(tmp_path):
     """Настоящий cmd.exe: командная строка как есть, снимок процессов, секция fothk не считается перехватом."""
     if b"fothk" not in [s.Name.rstrip(b"\0") for s in pefile.PE(os.path.join(SYS32, "cmd.exe"), fast_load=True).sections]:

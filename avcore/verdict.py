@@ -27,13 +27,16 @@ def heuristic_severity(score: int) -> Severity | None:
 
 
 def file_verdict(path: str, sha256: bytes, md5: bytes, hash_hit: tuple[str, str] | None,
-                 analysis: dict, cert_hit: str | None = None, extra=(), forced=()) -> Finding | None:
+                 analysis: dict, cert_hit: str | None = None, extra=(), forced=(),
+                 driver_hit: dict | None = None) -> Finding | None:
     """analysis = {"yara": [...], "pe": {"valid", "rules", "features", "trust"} | None}.
 
     extra  — признаки контекста, относящиеся к файлу (например, «неподписанный файл в автозапуске»):
              как и признаки содержимого, снижаются подписью и не учитываются для кода Microsoft;
     forced — признаки настройки, которая запускает файл (Debugger у sethc.exe, -EncodedCommand): учитываются
              всегда — подписанный Microsoft powershell.exe безопасен, а команда, которую ему дали, может быть нет.
+    driver_hit — совпадение со списком LOLDrivers (Database.lookup_driver): вредоносный драйвер — как известное
+             ВПО; уязвимый — признак, который учитывается всегда (уязвимые драйверы подписаны, в том числе WHQL).
     """
     hits = analysis.get("yara") or []
     pe = analysis.get("pe")
@@ -56,6 +59,28 @@ def file_verdict(path: str, sha256: bytes, md5: bytes, hash_hit: tuple[str, str]
         else:
             reasons.append(line)
             severity, confidence = Severity.CRITICAL, 99
+
+    # 1б. Список LOLDrivers
+    driver_points, bad_driver = [], driver_hit and driver_hit["category"] == "malicious"
+    if driver_hit:
+        name = driver_hit["name"] or "без имени"
+        how = "хеш кода Authentihash — он одинаков и у переподписанной копии" if driver_hit["auth"] else "хеш файла"
+        note = "" if driver_hit["verified"] else " (запись пока не подтверждена мейнтейнерами LOLDrivers)"
+        ref = f"https://www.loldrivers.io/drivers/{driver_hit['ref']}/"
+        if bad_driver:
+            line = f"Совпал {how} с вредоносным драйвером из списка LOLDrivers: {name}{note} — {ref}"
+            if ms:
+                reasons.append(line + ". Но файл подписан Microsoft — проверьте вручную")
+                severity, confidence = max(severity, Severity.LOW), max(confidence, 40)
+            else:
+                reasons.append(line)
+                severity, confidence = Severity.CRITICAL, 99
+        else:
+            driver_points.append((40 if driver_hit["verified"] else 30,
+                                  f"известный уязвимый драйвер {name} из списка LOLDrivers (совпал {how}){note}. "
+                                  "Сам по себе он не вредоносный — такие ставят утилиты для железа, разгона, "
+                                  "мониторинга и античиты, — но злоумышленник с правами администратора загружает его, "
+                                  f"чтобы через уязвимость попасть в ядро и отключить защиту (атака BYOVD) — {ref}"))
 
     # 2. YARA (общие правила на коде Microsoft не учитываем — там они почти всегда ложные)
     shown = [h for h in hits if not (ms and is_generic(h))]
@@ -90,7 +115,7 @@ def file_verdict(path: str, sha256: bytes, md5: bytes, hash_hit: tuple[str, str]
         points = signs + (peh.trust_rules(trust) if trust else [])
         if cert_hit:
             points.append((BLOCKED_CERT_POINTS, f"сертификат подписи в блок-листе abuse.ch (им подписывали ВПО): {cert_hit}"))
-    points += list(forced)
+    points += list(forced) + driver_points
     score = sum(p for p, _ in points)
     hsev = heuristic_severity(score)
     if hsev is not None:
@@ -112,6 +137,8 @@ def file_verdict(path: str, sha256: bytes, md5: bytes, hash_hit: tuple[str, str]
     if hash_hit:
         title = (f"Известное ВПО: {hash_hit[0] or 'образец из ' + hash_hit[1]}" if not ms
                  else "Совпадение с базой ВПО (файл подписан Microsoft)")
+    elif driver_hit:
+        title = f"{'Вредоносный' if bad_driver else 'Уязвимый'} драйвер (LOLDrivers): {driver_hit['name'] or 'без имени'}"
     elif shown:
         title = f"YARA: {max(shown, key=lambda h: (severity_for_hit(h), h['score']))['rule']}"
     else:

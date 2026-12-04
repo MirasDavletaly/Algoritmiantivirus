@@ -10,7 +10,7 @@ import sys
 from collections import Counter
 from pathlib import Path
 
-from avcore import config, files, persistence, processes, rawdisk, report, updater, vss
+from avcore import config, drivers, files, persistence, processes, rawdisk, report, updater, vss
 from avcore.db import Database
 from avcore.models import SEVERITY_RU
 from avcore.signatures import YaraEngine
@@ -51,6 +51,8 @@ def prepare(data: Path, db: Database) -> tuple[YaraEngine, list[str], bool]:
         warnings.append("Не удалось включить SeBackupPrivilege: папки с запрещающими правами не будут прочитаны.")
     if not db.get_meta("mb_full_at"):
         warnings.append("База хешей MalwareBazaar не загружена — выполните: avscan update --key КЛЮЧ")
+    if not db.driver_count():
+        warnings.append("Список уязвимых и вредоносных драйверов LOLDrivers не загружен — выполните: avscan update")
     if not any(f.startswith("yara-forge") for f in engine.files):
         warnings.append("Правила YARA Forge не загружены — выполните: avscan update")
     for ns, err in engine.broken:
@@ -62,10 +64,12 @@ def prepare(data: Path, db: Database) -> tuple[YaraEngine, list[str], bool]:
 
 def db_info(db: Database, engine: YaraEngine) -> dict:
     return {"Хешей в базе": db.hash_count(), "Сертификатов в блок-листе": db.cert_count(),
+            "Хешей драйверов LOLDrivers": db.driver_count(),
             "Версия правил YARA": engine.version, "Файлы правил": ", ".join(engine.files) or "нет",
             "Обновление MalwareBazaar (полное)": db.get_meta("mb_full_at", "никогда"),
             "Обновление MalwareBazaar (свежее)": db.get_meta("mb_recent_at", "никогда"),
-            "Обновление YARA Forge": db.get_meta("yara_at", "никогда")}
+            "Обновление YARA Forge": db.get_meta("yara_at", "никогда"),
+            "Обновление LOLDrivers": db.get_meta("loldrivers_at", "никогда")}
 
 
 def run_autoruns(db: Database, engine: YaraEngine, args, settings: config.Settings, locked=None):
@@ -79,6 +83,12 @@ def run_processes(db: Database, engine: YaraEngine, args, settings: config.Setti
     return processes.scan(db, engine, max_size=(args.max_size or settings.max_file_size_mb) * 2**20,
                           workers=args.workers or settings.worker_count(), use_cache=not args.no_cache,
                           deep=getattr(args, "deep", False), pids=getattr(args, "pid", None))
+
+
+def run_drivers(db: Database, engine: YaraEngine, args, settings: config.Settings):
+    sys.stderr.write("Проверка драйверов ядра…\n")
+    return drivers.scan(db, engine, max_size=(args.max_size or settings.max_file_size_mb) * 2**20,
+                        workers=args.workers or settings.worker_count(), use_cache=not args.no_cache)
 
 
 def output(result, data: Path) -> int:
@@ -98,8 +108,9 @@ def output(result, data: Path) -> int:
 
 
 def merge(result, extra) -> None:
-    """Добавить результат проверки автозапуска/процессов к результату сканера файлов."""
+    """Добавить результат проверки автозапуска/процессов/драйверов к результату сканера файлов."""
     result.findings += extra.findings
+    result.info.update(extra.info)
     result.skipped += extra.skipped
     result.inventory.update(extra.inventory)
     result.stats.update({k: v for k, v in extra.stats.items() if k not in ("findings", "skipped")})
@@ -120,6 +131,22 @@ def processes_summary(result) -> str:
     return (f"Процессы: {len(inv)} (не Microsoft: {sum(1 for i in inv if not i['ms'])}), память прочитана у "
             f"{s.get('processes_memory', 0)}, модулей {s.get('modules', 0)} (файлов проверено "
             f"{s.get('modules_files', 0)}), памяти через YARA {s.get('memory_bytes', 0) // 2**20} МБ")
+
+
+def drivers_summary(result) -> str:
+    inv = result.inventory.get("drivers", [])
+    return (f"Драйверы: загружено {len(inv)} (не Microsoft: {sum(1 for i in inv if not i['ms'])}), "
+            f"из списка LOLDrivers: {result.stats.get('drivers_lol', 0)}")
+
+
+def cmd_drivers(args, data: Path, settings: config.Settings, db: Database) -> int:
+    engine, warnings, admin = prepare(data, db)
+    result = run_drivers(db, engine, args, settings)
+    result.info = {"Доступ": "администратор" if admin else "обычный пользователь", **db_info(db, engine),
+                   **result.info, "warnings": warnings}
+    dur = (result.finished - result.started).total_seconds()
+    print(f"Готово за {dur:.0f} с. {drivers_summary(result)}, не удалось проверить {len(result.skipped)}")
+    return output(result, data)
 
 
 def cmd_memory(args, data: Path, settings: config.Settings, db: Database) -> int:
@@ -178,9 +205,10 @@ def cmd_scan(args, data: Path, settings: config.Settings, db: Database) -> int:
                             max_size=max_size, workers=workers, use_cache=not args.no_cache,
                             exclude=[str(data)], progress=print_progress, locked=locked)
         sys.stderr.write("\n")
-        if args.cmd != "scan" and not result.interrupted:   # быстрая и полная проверки: + автозапуск и процессы
+        if args.cmd != "scan" and not result.interrupted:   # быстрая и полная: + автозапуск, процессы, драйверы
             merge(result, run_autoruns(db, engine, args, settings, locked))
             merge(result, run_processes(db, engine, args, settings))
+            merge(result, run_drivers(db, engine, args, settings))
     finally:
         if snapshots:
             snapshots.close()
@@ -189,7 +217,7 @@ def cmd_scan(args, data: Path, settings: config.Settings, db: Database) -> int:
     for e in snapshots.errors if snapshots else []:
         warnings.append(f"Теневая копия не создана ({e}) — занятые файлы прочитаны напрямую через MFT.")
         print("! " + warnings[-1], file=sys.stderr)
-    result.info = {"Доступ": access, **db_info(db, engine), "warnings": warnings}
+    result.info = {"Доступ": access, **db_info(db, engine), **result.info, "warnings": warnings}
 
     s = result.stats
     dur = (result.finished - result.started).total_seconds()
@@ -200,6 +228,8 @@ def cmd_scan(args, data: Path, settings: config.Settings, db: Database) -> int:
         print(autoruns_summary(result))
     if "processes" in result.inventory:
         print(processes_summary(result))
+    if "drivers" in result.inventory:
+        print(drivers_summary(result))
     return output(result, data)
 
 
@@ -229,6 +259,12 @@ def cmd_update(args, data: Path, settings: config.Settings, db: Database) -> int
             print(f"Блок-лист сертификатов abuse.ch: {updater.update_certs(db, key, data)} отпечатков")
         except updater.UpdateError as e:
             print(f"MalwareBazaar: {e}", file=sys.stderr)
+            failed = True
+    if args.only in (None, "loldrivers"):
+        try:
+            print(f"LOLDrivers: {updater.update_loldrivers(db, data)} хешей уязвимых и вредоносных драйверов")
+        except updater.UpdateError as e:
+            print(f"LOLDrivers: {e}", file=sys.stderr)
             failed = True
     return 2 if failed else 0
 
@@ -275,6 +311,7 @@ def cmd_info(args, data: Path, settings: config.Settings, db: Database) -> int:
     print(f"Хешей в базе:        {db.hash_count()}")
     print(f"Блок-лист сертиф.:   {db.cert_count()} (обновлён {db.get_meta('cscb_at', 'никогда')})")
     print(f"MalwareBazaar:       полное {db.get_meta('mb_full_at', 'никогда')}, свежее {db.get_meta('mb_recent_at', 'никогда')}")
+    print(f"LOLDrivers:          {db.driver_count()} хешей (обновлён {db.get_meta('loldrivers_at', 'никогда')})")
     print(f"YARA:                версия {engine.version}, файлы: {', '.join(engine.files) or 'нет'}")
     for ns, err in engine.broken:
         print(f"  пропущен {ns}: {err}")
@@ -314,11 +351,15 @@ def main(argv: list[str] | None = None) -> int:
     p.add_argument("--workers", type=int, help="число потоков")
     p.add_argument("--max-size", type=int, help="лимит размера файла, МБ")
     p.add_argument("--no-cache", action="store_true", help="перепроверить файлы, игнорируя кэш")
+    p = sub.add_parser("drivers", help="проверить драйверы ядра: подпись, файл на диске, список LOLDrivers, Code Integrity")
+    p.add_argument("--workers", type=int, help="число потоков")
+    p.add_argument("--max-size", type=int, help="лимит размера файла, МБ")
+    p.add_argument("--no-cache", action="store_true", help="перепроверить файлы, игнорируя кэш")
     u = sub.add_parser("update", help="обновить базы")
     u.add_argument("--key", help="Auth-Key abuse.ch (сохраняется в настройках)")
     u.add_argument("--full", action="store_true", help="принудительно скачать полный дамп MalwareBazaar")
     u.add_argument("--yara-package", choices=updater.YARA_PACKAGES, help="пакет YARA Forge")
-    u.add_argument("--only", choices=("hashes", "yara"))
+    u.add_argument("--only", choices=("hashes", "yara", "loldrivers"))
     a = sub.add_parser("allow", help="разрешённые файлы (ложные срабатывания)")
     a.add_argument("action", choices=("add", "remove", "list"))
     a.add_argument("target", nargs="?", help="путь к файлу или SHA-256")
@@ -334,7 +375,7 @@ def main(argv: list[str] | None = None) -> int:
     settings = config.load_settings(data)
     db = Database(data / "av.db")
     handler = {"quick": cmd_scan, "full": cmd_scan, "scan": cmd_scan, "autoruns": cmd_autoruns, "memory": cmd_memory,
-               "update": cmd_update, "allow": cmd_allow, "info": cmd_info}[args.cmd]
+               "drivers": cmd_drivers, "update": cmd_update, "allow": cmd_allow, "info": cmd_info}[args.cmd]
     try:
         return handler(args, data, settings, db)
     except Exception:

@@ -6,9 +6,12 @@
 WinVerifyTrust(каталог). Отзыв сертификатов не проверяется (нужна сеть; этап сети может добавить).
 """
 import ctypes
+import msvcrt
 import threading
 import uuid
 from ctypes import wintypes
+
+from .winapi import open_shared
 
 wintrust = ctypes.WinDLL("wintrust", use_last_error=True)
 crypt32 = ctypes.WinDLL("crypt32", use_last_error=True)
@@ -223,6 +226,21 @@ def _verify_catalog(path: str, handle: int) -> tuple[int, dict] | None:
         finally:
             wintrust.CryptCATAdminReleaseCatalogContext(admin, cat, 0)
     return None
+
+
+def authentihash(path: str) -> bytes:
+    """SHA-256 Authentihash PE-файла: хеш без подписи и поля контрольной суммы — по нему каталоги Windows
+    и LOLDrivers узнают файл, даже если его переподписали другим сертификатом. Бросает OSError."""
+    admin = _cat_admin("SHA256")
+    if admin is None:
+        raise OSError("контекст каталогов SHA-256 недоступен")
+    with open_shared(path) as f:
+        size = wintypes.DWORD(64)
+        digest = (ctypes.c_ubyte * 64)()
+        if not wintrust.CryptCATAdminCalcHashFromFileHandle2(admin, msvcrt.get_osfhandle(f.fileno()),
+                                                            ctypes.byref(size), digest, 0):
+            raise ctypes.WinError(ctypes.get_last_error())
+    return bytes(digest[:size.value])
 
 
 # Для файлов, прочитанных с диска напрямую (MFT): дескриптора нет, подпись проверить нечем.

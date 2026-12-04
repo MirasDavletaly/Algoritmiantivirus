@@ -37,7 +37,7 @@ Cross-view = одна проверка, два бэкенда данных:
 
 ```
 avcore/  models, winapi (+привилегии, ADS), db, hashing, signatures, updater, trust, pe_heuristics, vss,
-         rawdisk, registry, cmdline (разбор команд), files, persistence (автозапуск), processes (процессы, модули), memory (чтение памяти), drivers, boot, network,
+         rawdisk, registry, cmdline (разбор команд), files, persistence (автозапуск), processes (процессы, модули), memory (чтение памяти), drivers (драйверы ядра, LOLDrivers), boot, network,
          etw, realtime, quarantine, offline, report, config
 cli.py   gui/   rules/   testkit/   tests/   winpe/   driver/ (необязательно)
 ```
@@ -57,6 +57,10 @@ Stdlib: sqlite3, hashlib, ctypes, concurrent.futures, struct/zlib, urllib, html,
 - Для rundll32/regsvr32/mshta/powershell в автозапуске оценивается аргумент, а не подписанный бинарник.
 - Признаки настройки и памяти (внедрённый код, подмена образа, родитель, команда) не снижаются подписью:
   внедрение в подписанный Microsoft процесс остаётся находкой. Карантин — только если опасен сам файл.
+- LOLDrivers: вредоносный драйвер = известное ВПО; уязвимый = +40 баллов, которые не снижает никакая подпись
+  (уязвимые драйверы подписаны, часто WHQL), +20, если загружен. Сверка по SHA-256/MD5 файла и SHA-256
+  Authentihash (только для загруженных драйверов). Проверки внутри ядра (SSDT/IRP, callbacks, скрытые драйверы) —
+  только собственным драйвером, этап 15.
 - Баллы эвристики: <30 чисто, 30–59 подозрительно (низкая), 60–79 подозрительно (высокая),
   ≥80 вероятно вредоносно. Хеш/YARA — отдельная шкала высокой уверенности.
 - Кэш: (серийник тома, FileID, размер, mtime) → хеши + результат YARA + версия правил.

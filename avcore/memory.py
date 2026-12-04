@@ -57,6 +57,7 @@ kernel32.OpenProcess.restype = H
 kernel32.OpenThread.argtypes = [DW, wintypes.BOOL, DW]
 kernel32.OpenThread.restype = H
 kernel32.CloseHandle.argtypes = [H]
+kernel32.GetProcessTimes.argtypes = [H] + [ctypes.POINTER(ctypes.c_ulonglong)] * 4
 kernel32.VirtualQueryEx.argtypes = [H, PV, ctypes.POINTER(MEMORY_BASIC_INFORMATION), ctypes.c_size_t]
 kernel32.VirtualQueryEx.restype = ctypes.c_size_t
 kernel32.ReadProcessMemory.argtypes = [H, PV, PV, ctypes.c_size_t, ctypes.POINTER(ctypes.c_size_t)]
@@ -157,19 +158,24 @@ def command_line(pid: int) -> str | None:
         kernel32.CloseHandle(h)
 
 
-def system_processes() -> dict[int, tuple[int, int, str, list[int]]]:
-    """Все процессы одним запросом к ядру: {pid: (pid родителя, время создания FILETIME, имя образа, [TID])}.
-    Работает и без прав (имена и потоки чужих процессов тоже видны). Раскладка структур — x64."""
-    size = 1 << 20
+def system_info(cls: int, size: int = 1 << 16):
+    """NtQuerySystemInformation(cls) с подбором размера буфера → ctypes-буфер (строки внутри ссылаются на него)."""
     while True:
         buf = ctypes.create_string_buffer(size)
         need = wintypes.ULONG()
-        st = ntdll.NtQuerySystemInformation(SystemProcessInformation, buf, size, ctypes.byref(need))
+        st = ntdll.NtQuerySystemInformation(cls, buf, size, ctypes.byref(need))
         if st != STATUS_INFO_LENGTH_MISMATCH:
             break
         size = max(size * 2, need.value + 65536)
     if st < 0:
-        raise OSError(f"NtQuerySystemInformation: 0x{st & 0xFFFFFFFF:08X}")
+        raise OSError(f"NtQuerySystemInformation({cls}): 0x{st & 0xFFFFFFFF:08X}")
+    return buf
+
+
+def system_processes() -> dict[int, tuple[int, int, str, list[int]]]:
+    """Все процессы одним запросом к ядру: {pid: (pid родителя, время создания FILETIME, имя образа, [TID])}.
+    Работает и без прав (имена и потоки чужих процессов тоже видны). Раскладка структур — x64."""
+    buf = system_info(SystemProcessInformation, 1 << 20)
     raw, out, off = buf.raw, {}, 0
     while True:
         nxt, nthreads = struct.unpack_from("<II", raw, off)                # SYSTEM_PROCESS_INFORMATION
@@ -202,11 +208,18 @@ def thread_start(tid: int) -> int:
 class Process:
     """Открытый на чтение процесс. Бросает OSError (winerror 5 — нет доступа), если открыть нельзя."""
 
-    def __init__(self, pid: int):
+    def __init__(self, pid: int, created: int | None = None):
+        """created — время создания из снимка system_processes(): если процесс с этим PID уже другой
+        (прежний завершился, PID достался новому), бросается OSError с winerror 87, как для завершившегося."""
         self.pid = pid
         self.h = kernel32.OpenProcess(PROCESS_QUERY_INFORMATION | PROCESS_VM_READ, False, pid)
         if not self.h:
             raise ctypes.WinError(ctypes.get_last_error())
+        if created is not None:
+            t = [ctypes.c_ulonglong() for _ in range(4)]
+            if kernel32.GetProcessTimes(self.h, *map(ctypes.byref, t)) and t[0].value != created:
+                self.close()
+                raise ctypes.WinError(87, "PID занят другим процессом")
 
     def close(self) -> None:
         if self.h:
