@@ -10,16 +10,14 @@ import sys
 from collections import Counter
 from pathlib import Path
 
-from avcore import (boot, config, crossview, drivers, files, network, offline, persistence, processes, quarantine,
-                    rawdisk, report, restorepoint, updater, vss)
+from avcore import boot, config, files, jobs, network, offline, persistence, quarantine, report, restorepoint, updater
 from avcore.db import Database
 from avcore.models import SEVERITY_RU, Severity
 from avcore.signatures import YaraEngine
-from avcore.winapi import enable_privilege, is_admin
+from avcore.winapi import is_admin
 
 log = logging.getLogger("avscan")
 CONSOLE_FINDINGS = 50
-QUICK_MAX_MB = 32     # быстрая проверка не читает большие установщики/архивы — они в «не удалось проверить»
 
 
 def setup_logging(data: Path, verbose: bool) -> None:
@@ -40,80 +38,6 @@ def print_progress(stats: Counter, current: str) -> None:
     sys.stderr.flush()
 
 
-def prepare(data: Path, db: Database) -> tuple[YaraEngine, list[str], bool]:
-    """Движок YARA, предупреждения о неполной проверке, признак администратора."""
-    engine = YaraEngine([config.BUNDLED_RULES, data / "rules"], data / "rules.compiled")
-    warnings = []
-    admin = is_admin()
-    if not admin:
-        warnings.append("Запуск без прав администратора: системные папки, чужие профили, занятые файлы, "
-                        "кусты реестра других пользователей и задания BITS будут в «не удалось проверить».")
-    elif not enable_privilege("SeBackupPrivilege"):
-        warnings.append("Не удалось включить SeBackupPrivilege: папки с запрещающими правами не будут прочитаны.")
-    if not db.get_meta("mb_full_at"):
-        warnings.append("База хешей MalwareBazaar не загружена — выполните: avscan update --key КЛЮЧ")
-    if not db.driver_count():
-        warnings.append("Список уязвимых и вредоносных драйверов LOLDrivers не загружен — выполните: avscan update")
-    if not db.net_count():
-        warnings.append("Сетевые блок-листы (ThreatFox, Spamhaus DROP) не загружены — выполните: avscan update")
-    if not any(f.startswith("yara-forge") for f in engine.files):
-        warnings.append("Правила YARA Forge не загружены — выполните: avscan update")
-    for ns, err in engine.broken:
-        warnings.append(f"Файл правил {ns} пропущен из-за ошибки: {err}")
-    for w in warnings:
-        print("! " + w, file=sys.stderr)
-    return engine, warnings, admin
-
-
-def db_info(db: Database, engine: YaraEngine) -> dict:
-    return {"Хешей в базе": db.hash_count(), "Сертификатов в блок-листе": db.cert_count(),
-            "Хешей драйверов LOLDrivers": db.driver_count(), "Записей в сетевых блок-листах": db.net_count(),
-            "Версия правил YARA": engine.version, "Файлы правил": ", ".join(engine.files) or "нет",
-            "Обновление MalwareBazaar (полное)": db.get_meta("mb_full_at", "никогда"),
-            "Обновление MalwareBazaar (свежее)": db.get_meta("mb_recent_at", "никогда"),
-            "Обновление YARA Forge": db.get_meta("yara_at", "никогда"),
-            "Обновление LOLDrivers": db.get_meta("loldrivers_at", "никогда"),
-            "Обновление ThreatFox": db.get_meta("threatfox_at", "никогда"),
-            "Обновление Spamhaus DROP": db.get_meta("drop_at", "никогда")}
-
-
-def run_autoruns(db: Database, engine: YaraEngine, args, settings: config.Settings, locked=None):
-    sys.stderr.write("Проверка автозапуска…\n")
-    return persistence.scan(db, engine, max_size=(args.max_size or settings.max_file_size_mb) * 2**20,
-                            workers=args.workers or settings.worker_count(), use_cache=not args.no_cache, locked=locked)
-
-
-def run_processes(db: Database, engine: YaraEngine, args, settings: config.Settings):
-    sys.stderr.write("Проверка процессов и памяти…\n")
-    return processes.scan(db, engine, max_size=(args.max_size or settings.max_file_size_mb) * 2**20,
-                          workers=args.workers or settings.worker_count(), use_cache=not args.no_cache,
-                          deep=getattr(args, "deep", False), pids=getattr(args, "pid", None))
-
-
-def run_drivers(db: Database, engine: YaraEngine, args, settings: config.Settings):
-    sys.stderr.write("Проверка драйверов ядра…\n")
-    return drivers.scan(db, engine, max_size=(args.max_size or settings.max_file_size_mb) * 2**20,
-                        workers=args.workers or settings.worker_count(), use_cache=not args.no_cache)
-
-
-def run_network(db: Database, engine: YaraEngine, args, settings: config.Settings):
-    sys.stderr.write("Проверка сети: соединения, открытые порты, hosts, DNS, прокси…\n")
-    return network.scan(db, engine, max_size=(args.max_size or settings.max_file_size_mb) * 2**20,
-                        workers=args.workers or settings.worker_count(), use_cache=not args.no_cache)
-
-
-def run_rootkit(db: Database, engine: YaraEngine, args, settings: config.Settings):
-    sys.stderr.write("Поиск скрытого (cross-view: процессы, перехваты, службы, задачи, файлы, реестр)…\n")
-    return crossview.scan(db, engine, max_size=(args.max_size or settings.max_file_size_mb) * 2**20,
-                          workers=args.workers or settings.worker_count(), use_cache=not args.no_cache)
-
-
-def run_boot(db: Database, engine: YaraEngine, args, settings: config.Settings):
-    sys.stderr.write("Проверка загрузочных областей (MBR, GPT, VBR, раздел EFI, записи загрузки UEFI)…\n")
-    return boot.scan(db, engine, max_size=(args.max_size or settings.max_file_size_mb) * 2**20,
-                     use_cache=not args.no_cache)
-
-
 def output(result, data: Path) -> int:
     """Итоги в консоль + отчёты HTML/JSON. Код выхода: 1 — есть находки."""
     ordered = sorted(result.findings, key=lambda f: (-f.severity, -f.confidence, f.path))
@@ -130,73 +54,6 @@ def output(result, data: Path) -> int:
     html_path, json_path = report.write_reports(result, data / "reports")
     print(f"\nОтчёт: {html_path}\nJSON:  {json_path}")
     return 1 if result.findings else 0
-
-
-def merge(result, extra) -> None:
-    """Добавить результат проверки автозапуска/процессов/драйверов к результату сканера файлов."""
-    result.findings += extra.findings
-    result.info.update(extra.info)
-    result.skipped += extra.skipped
-    result.inventory.update(extra.inventory)
-    result.stats.update({k: v for k, v in extra.stats.items() if k not in ("findings", "skipped")})
-    result.stats["findings"], result.stats["skipped"] = len(result.findings), len(result.skipped)
-    result.finished = extra.finished
-
-
-def autoruns_summary(result) -> str:
-    inv = result.inventory.get("autoruns", [])
-    other = sum(1 for i in inv if not i["ms"])
-    return (f"Автозапуск: записей {len(inv)} (не Microsoft: {other}), файлов проверено "
-            f"{result.stats.get('autoruns_files', 0)}")
-
-
-def processes_summary(result) -> str:
-    inv = result.inventory.get("processes", [])
-    s = result.stats
-    return (f"Процессы: {len(inv)} (не Microsoft: {sum(1 for i in inv if not i['ms'])}), память прочитана у "
-            f"{s.get('processes_memory', 0)}, модулей {s.get('modules', 0)} (файлов проверено "
-            f"{s.get('modules_files', 0)}), памяти через YARA {s.get('memory_bytes', 0) // 2**20} МБ")
-
-
-def drivers_summary(result) -> str:
-    inv = result.inventory.get("drivers", [])
-    return (f"Драйверы: загружено {len(inv)} (не Microsoft: {sum(1 for i in inv if not i['ms'])}), "
-            f"из списка LOLDrivers: {result.stats.get('drivers_lol', 0)}")
-
-
-def network_summary(result) -> str:
-    s = result.stats
-    listed = sum(1 for c in result.inventory.get("net_conns", []) if c["listed"])
-    return (f"Сеть: соединений и портов {s.get('net_conns', 0)} (с адресами из блок-листов {listed}), открытых в сеть "
-            f"портов {s.get('net_listen', 0)}, имён в кэше DNS {s.get('dns_names', 0)}, записей в блок-листах "
-            f"{s.get('net_ioc', 0)}")
-
-
-def rootkit_summary(result) -> str:
-    rows = result.inventory.get("crossview", [])
-    hidden = sum(r["hidden"] for r in rows)
-    skipped = [r["check"] for r in rows if r["status"].startswith(("не проверено", "ошибка"))]
-    return (f"Cross-view: сравнений {len(rows) - len(skipped)}, скрытых объектов {hidden}"
-            + (f"; не выполнено: {', '.join(skipped)}" if skipped else ""))
-
-
-def boot_summary(result) -> str:
-    s, info = result.stats, result.info
-    return (f"Загрузка: прошивка {info.get('Тип прошивки', '?')}, Secure Boot {info.get('Secure Boot', '?')}, "
-            f"областей проверено {s.get('boot_areas', 0)}, файлов в разделе EFI {s.get('esp_files', 0)}")
-
-
-def cmd_boot(args, data: Path, settings: config.Settings, db: Database) -> int:
-    engine, warnings, admin = prepare(data, db)
-    if not admin:
-        warnings.append("Без прав администратора проверяются только тип прошивки, Secure Boot и разметка дисков "
-                        "по данным Windows: MBR, GPT, VBR, раздел EFI и записи загрузки UEFI не читаются.")
-        print("! " + warnings[-1], file=sys.stderr)
-    result = run_boot(db, engine, args, settings)
-    result.info = {"Доступ": "администратор" if admin else "обычный пользователь", **db_info(db, engine),
-                   **result.info, "warnings": warnings}
-    print(f"{boot_summary(result)}, не удалось проверить {len(result.skipped)}")
-    return output(result, data)
 
 
 def cmd_offline(args, data: Path, settings: config.Settings, db: Database) -> int:
@@ -220,7 +77,9 @@ def cmd_offline(args, data: Path, settings: config.Settings, db: Database) -> in
               if not roots else f"Найдено несколько установок Windows: {', '.join(roots)} — укажите --target.",
               file=sys.stderr)
         return 2
-    engine, warnings, admin = prepare(data, db)
+    engine, warnings, admin = jobs.prepare(data, db)
+    for w in warnings:
+        print("! " + w, file=sys.stderr)
     warnings.append("Офлайн-проверка: процессы, память, перехваты функций и сетевые соединения не проверяются — "
                     "система не запущена. Кэш проверенных файлов не используется: его могли заполнить, пока в "
                     "системе работал руткит.")
@@ -236,15 +95,16 @@ def cmd_offline(args, data: Path, settings: config.Settings, db: Database) -> in
             sys.stderr.write("\n")
             if not result.interrupted:
                 sys.stderr.write("Автозапуск целевой системы (реестр из файлов кустов, задачи, WMI)…\n")
-                merge(result, persistence.scan(db, engine, max_size=max_size, workers=workers, use_cache=False,
+                jobs.merge(result, persistence.scan(db, engine, max_size=max_size, workers=workers, use_cache=False,
                                                reg=t.reg, cls=offline.OfflineCollector))
                 sys.stderr.write("Драйверы целевой системы…\n")
-                merge(result, offline.drivers_scan(db, engine, t.reg, max_size=max_size, workers=workers))
+                jobs.merge(result, offline.drivers_scan(db, engine, t.reg, max_size=max_size, workers=workers))
                 sys.stderr.write("Сетевые настройки целевой системы (hosts, DNS, прокси, NRPT)…\n")
-                merge(result, network.scan(db, engine, max_size=max_size, workers=workers, use_cache=False,
+                jobs.merge(result, network.scan(db, engine, max_size=max_size, workers=workers, use_cache=False,
                                            reg=t.reg, live=False))
                 if offline.is_winpe():      # загружены с флешки: диски компьютера — это диски проверяемой системы
-                    merge(result, run_boot(db, engine, args, settings))
+                    sys.stderr.write("Загрузочные области…\n")
+                    jobs.merge(result, boot.scan(db, engine, max_size=max_size, use_cache=False))
             result.skipped += t.skipped + t.reg.problems
             info = t.info
     except (OSError, ValueError) as e:
@@ -253,154 +113,50 @@ def cmd_offline(args, data: Path, settings: config.Settings, db: Database) -> in
         return 2
     result.info = {"Доступ": "администратор" if admin else "обычный пользователь",
                    "Загрузка": "WinPE (флешка)" if offline.is_winpe() else "работающая Windows, целевой диск подключён",
-                   **info, **db_info(db, engine), **result.info, "warnings": warnings}
-    s = result.stats
-    dur = (result.finished - result.started).total_seconds()
-    print(f"Готово за {dur:.0f} с: файлов {s.get('files', 0)}, проверено {s.get('scanned', 0)}, "
-          f"не удалось проверить {s.get('skipped', 0)}" + (" — ПРЕРВАНО" if result.interrupted else ""))
-    if "autoruns" in result.inventory:
-        print(autoruns_summary(result))
-    if "drivers" in result.inventory:
-        print(f"Драйверы целевой системы: {len(result.inventory['drivers'])}, из списка LOLDrivers: "
-              f"{s.get('drivers_lol', 0)}")
-    if "boot" in result.inventory:
-        print(boot_summary(result))
+                   **info, **jobs.db_info(db, engine), **result.info, "warnings": warnings}
+    print(jobs.headline(result))
+    for line in jobs.summaries(result):
+        print(line)
     return output(result, data)
 
 
-def cmd_rootkit(args, data: Path, settings: config.Settings, db: Database) -> int:
-    engine, warnings, admin = prepare(data, db)
-    if not admin:
-        warnings.append("Без прав администратора не сравниваются файлы и реестр с диском, задачи планировщика, "
-                        "перехваты в процессах служб и других пользователей.")
-        print("! " + warnings[-1], file=sys.stderr)
-    result = run_rootkit(db, engine, args, settings)
-    result.info = {"Доступ": "администратор" if admin else "обычный пользователь", **db_info(db, engine),
-                   "warnings": warnings}
-    dur = (result.finished - result.started).total_seconds()
-    print(f"Готово за {dur:.0f} с. {rootkit_summary(result)}, не удалось проверить {len(result.skipped)}")
-    return output(result, data)
+def cmd_job(args, data: Path, settings: config.Settings, db: Database) -> int:
+    """quick, full, scan и проверки одного модуля — через avcore.jobs (так же их запускает GUI)."""
+    paths = getattr(args, "paths", None) or []
+    missing = [p for p in paths if not os.path.exists(p)]
+    if missing:
+        print(f"Путь не найден: {', '.join(missing)}", file=sys.stderr)
+        return 2
+    opts = jobs.Options(workers=getattr(args, "workers", None) or 0, max_size_mb=args.max_size or 0, use_cache=not args.no_cache,
+                        no_vss=getattr(args, "no_vss", False), deep=getattr(args, "deep", False),
+                        pids=getattr(args, "pid", None), paths=paths)
+    line_open = False                          # строка прогресса обхода файлов ещё не закрыта переводом строки
 
+    def progress(stats: Counter, current: str) -> None:
+        nonlocal line_open
+        line_open = True
+        print_progress(stats, current)
 
-def cmd_drivers(args, data: Path, settings: config.Settings, db: Database) -> int:
-    engine, warnings, admin = prepare(data, db)
-    result = run_drivers(db, engine, args, settings)
-    result.info = {"Доступ": "администратор" if admin else "обычный пользователь", **db_info(db, engine),
-                   **result.info, "warnings": warnings}
-    dur = (result.finished - result.started).total_seconds()
-    print(f"Готово за {dur:.0f} с. {drivers_summary(result)}, не удалось проверить {len(result.skipped)}")
-    return output(result, data)
+    def newline() -> None:
+        nonlocal line_open
+        if line_open:
+            sys.stderr.write("\n")
+            line_open = False
 
+    def stage(text: str) -> None:
+        newline()
+        sys.stderr.write(text + "\n")
 
-def cmd_network(args, data: Path, settings: config.Settings, db: Database) -> int:
-    engine, warnings, admin = prepare(data, db)
-    if not admin:
-        warnings.append("Без прав администратора не читается кэш DNS: домены, к которым обращался компьютер, не "
-                        "сверяются с блок-листами (адреса соединений сверяются).")
-        print("! " + warnings[-1], file=sys.stderr)
-    result = run_network(db, engine, args, settings)
-    result.info = {"Доступ": "администратор" if admin else "обычный пользователь", **db_info(db, engine),
-                   **result.info, "warnings": warnings}
-    print(f"{network_summary(result)}, не удалось проверить {len(result.skipped)}")
-    return output(result, data)
-
-
-def cmd_memory(args, data: Path, settings: config.Settings, db: Database) -> int:
-    engine, warnings, admin = prepare(data, db)
-    if not admin:
-        warnings.append("Без прав администратора память процессов служб, других пользователей и программ, "
-                        "запущенных от администратора, не читается.")
-        print("! " + warnings[-1], file=sys.stderr)
-    result = run_processes(db, engine, args, settings)
-    result.info = {"Доступ": "администратор, SeDebugPrivilege" if admin else "обычный пользователь",
-                   **db_info(db, engine), "warnings": warnings}
-    dur = (result.finished - result.started).total_seconds()
-    print(f"Готово за {dur:.0f} с. {processes_summary(result)}, не удалось проверить {len(result.skipped)}")
-    return output(result, data)
-
-
-def cmd_autoruns(args, data: Path, settings: config.Settings, db: Database) -> int:
-    engine, warnings, admin = prepare(data, db)
-    result = run_autoruns(db, engine, args, settings)
-    result.info = {"Доступ": "администратор" if admin else "обычный пользователь", **db_info(db, engine),
-                   "warnings": warnings}
-    dur = (result.finished - result.started).total_seconds()
-    print(f"Готово за {dur:.0f} с. {autoruns_summary(result)}, не удалось проверить {len(result.skipped)}")
-    return output(result, data)
-
-
-def cmd_scan(args, data: Path, settings: config.Settings, db: Database) -> int:
-    engine, warnings, admin = prepare(data, db)
-
-    if args.cmd == "quick":
-        targets, quick = files.quick_targets(), True
-    elif args.cmd == "full":
-        targets, quick = files.full_targets(), False
-    else:
-        missing = [p for p in args.paths if not os.path.exists(p)]
-        if missing:
-            print(f"Путь не найден: {', '.join(missing)}", file=sys.stderr)
-            return 2
-        targets, quick = [files.Target(p) for p in args.paths], False
-
-    max_mb = args.max_size or (min(QUICK_MAX_MB, settings.max_file_size_mb) if quick else settings.max_file_size_mb)
-    max_size = max_mb * 2**20
-    workers = args.workers or settings.worker_count()
-    # Занятые файлы: только от администратора и не в быстрой проверке (теневая копия — секунды и место на диске)
-    snapshots = raw = locked = None
-    if admin and not quick:
-        snapshots = None if args.no_vss else vss.Snapshots()
-        raw = rawdisk.RawReader()
-        locked = files.LockedReader(snapshots, raw)
-    access = ("администратор, SeBackupPrivilege" if admin else "обычный пользователь") + \
-             ("; занятые файлы — " + ("MFT" if args.no_vss else "теневая копия, при отказе MFT") if locked else "")
-    log.info("Скан %s: %d целей, потоков %d, кэш %s, доступ: %s", args.cmd, len(targets), workers,
-             not args.no_cache, access)
-    try:
-        result = files.scan(targets, db=db, yara_engine=engine, profile=args.cmd, quick_filter=quick,
-                            max_size=max_size, workers=workers, use_cache=not args.no_cache,
-                            exclude=[str(data)], progress=print_progress, locked=locked)
-        sys.stderr.write("\n")
-        if args.cmd != "scan" and not result.interrupted:   # быстрая и полная: + автозапуск, процессы, драйверы, загрузка
-            merge(result, run_autoruns(db, engine, args, settings, locked))
-            merge(result, run_processes(db, engine, args, settings))
-            merge(result, run_drivers(db, engine, args, settings))
-            merge(result, run_boot(db, engine, args, settings))
-            merge(result, run_network(db, engine, args, settings))
-            if args.cmd == "full":
-                merge(result, run_rootkit(db, engine, args, settings))
-    finally:
-        if snapshots:
-            snapshots.close()
-        if raw:
-            raw.close()
-    for e in snapshots.errors if snapshots else []:
-        warnings.append(f"Теневая копия не создана ({e}) — занятые файлы прочитаны напрямую через MFT.")
-        print("! " + warnings[-1], file=sys.stderr)
-    result.info = {"Доступ": access, **db_info(db, engine), **result.info, "warnings": warnings}
-
-    s = result.stats
-    dur = (result.finished - result.started).total_seconds()
-    print(f"Готово за {dur:.0f} с: файлов {s.get('files', 0)}, проверено {s.get('scanned', 0)}, "
-          f"из кэша {s.get('cached', 0)}, не удалось проверить {s.get('skipped', 0)}"
-          + (" — ПРЕРВАНО" if result.interrupted else ""))
-    if "autoruns" in result.inventory:
-        print(autoruns_summary(result))
-    if "processes" in result.inventory:
-        print(processes_summary(result))
-    if "drivers" in result.inventory:
-        print(drivers_summary(result))
-    if "boot" in result.inventory:
-        print(boot_summary(result))
-    if "net_conns" in result.inventory:
-        print(network_summary(result))
-    if "crossview" in result.inventory:
-        print(rootkit_summary(result))
+    result = jobs.run(args.cmd, data, settings, db, opts, progress=progress, stage=stage,
+                      warn=lambda w: (newline(), print("! " + w, file=sys.stderr)))
+    newline()
+    print(jobs.headline(result))
+    for line in jobs.summaries(result):
+        print(line)
     return output(result, data)
 
 
 def cmd_update(args, data: Path, settings: config.Settings, db: Database) -> int:
-    from datetime import datetime, timezone
     if args.key:
         settings.abusech_key = args.key.strip()
         config.save_settings(data, settings)
@@ -408,38 +164,9 @@ def cmd_update(args, data: Path, settings: config.Settings, db: Database) -> int
     if args.yara_package:
         settings.yara_package = args.yara_package
         config.save_settings(data, settings)
-    key = settings.abusech_key or os.environ.get("ABUSECH_AUTH_KEY", "")
-    failed = False
-    if args.only in (None, "yara"):
-        try:
-            path = updater.update_yara(data / "rules", settings.yara_package)
-            db.set_meta("yara_at", datetime.now(timezone.utc).isoformat(timespec="seconds"))
-            print(f"YARA Forge ({settings.yara_package}): {path}")
-        except updater.UpdateError as e:
-            print(f"YARA Forge: {e}", file=sys.stderr)
-            failed = True
-    if args.only in (None, "hashes"):
-        try:
-            r = updater.update_hashes(db, key, data, force_full=args.full)
-            print(f"MalwareBazaar {r['file']}: записей {r['records']}, новых хешей {r['added']}, всего {r['total']}")
-            print(f"Блок-лист сертификатов abuse.ch: {updater.update_certs(db, key, data)} отпечатков")
-        except updater.UpdateError as e:
-            print(f"MalwareBazaar: {e}", file=sys.stderr)
-            failed = True
-    if args.only in (None, "network"):
-        try:
-            got = updater.update_network(db, key, data)
-            print("Сетевые блок-листы: " + "; ".join(f"{k} — {v}" for k, v in got.items()))
-        except updater.UpdateError as e:
-            print(f"Сетевые блок-листы: {e}", file=sys.stderr)
-            failed = True
-    if args.only in (None, "loldrivers"):
-        try:
-            print(f"LOLDrivers: {updater.update_loldrivers(db, data)} хешей уязвимых и вредоносных драйверов")
-        except updater.UpdateError as e:
-            print(f"LOLDrivers: {e}", file=sys.stderr)
-            failed = True
-    return 2 if failed else 0
+    ok = jobs.update(db, data, settings, args.only, args.full,
+                     say=lambda text, good: print(text, file=sys.stdout if good else sys.stderr))
+    return 0 if ok else 2
 
 
 def cmd_allow(args, data: Path, settings: config.Settings, db: Database) -> int:
@@ -477,12 +204,6 @@ def cmd_allow(args, data: Path, settings: config.Settings, db: Database) -> int:
     return 0
 
 
-QSTATE = {"quarantined": "в карантине", "pending_reboot": "удалится при перезагрузке",
-          "copied": "копия есть, оригинал на месте", "restored": "восстановлен", "deleted": "удалён навсегда",
-          "copying": "не завершено"}
-QKIND = {"file": "файл", "regvalue": "значение реестра", "service": "служба", "task": "задача"}
-
-
 def ask(question: str, yes: bool) -> bool:
     """Подтверждение пользователя; --yes — согласие, данное заранее."""
     if yes:
@@ -492,25 +213,6 @@ def ask(question: str, yes: bool) -> bool:
         return input(f"{question} [д/н]: ").strip().lower() in ("д", "да", "y", "yes")
     except EOFError:
         return False
-
-
-def cure_plan(findings: list[dict]) -> tuple[list[tuple[dict, str]], list[tuple[dict, str]]]:
-    """Находки отчёта → ([(находка, «entry» | «file»)] — что можно сделать, [(находка, почему только вручную)]).
-    Сначала отключаются записи автозапуска, потом файлы — чтобы запись не запустила файл снова."""
-    rank = {s.name: s for s in Severity}
-    entries, filelist, manual = [], [], []
-    for f in sorted(findings, key=lambda f: -rank.get(f["severity"], 0)):
-        plan = quarantine.entry_plan(f["evidence"]) if f["module"] == "autoruns" else None
-        if isinstance(plan, tuple):
-            entries.append((f, "entry"))
-        exists = os.path.isfile(files.to_long(f["path"])) if os.path.isabs(f["path"]) else False
-        if f["action"] == "quarantine" and exists and not (isinstance(plan, tuple) and plan[0] == "file"):
-            filelist.append((f, "file"))
-        elif not isinstance(plan, tuple):
-            manual.append((f, plan if isinstance(plan, str) else
-                           "файла уже нет" if f["action"] == "quarantine" else
-                           "требует ручной проверки: карантин предлагается только для файлов, опасных сами по себе"))
-    return entries + filelist, manual
 
 
 def restore_point(args) -> bool:
@@ -532,8 +234,8 @@ def cmd_quarantine(args, data: Path, settings: config.Settings, db: Database) ->
         rows = q.items()
         for r in rows:
             name = f" → {r['name']}" if r["name"] else ""
-            print(f"№{r['id']:<4} {QSTATE.get(r['state'], r['state']):<30} {r['added'].replace('T', ' ')}  "
-                  f"{QKIND.get(r['kind'], r['kind'])}: {r['original']}{name}\n       {r['reason'].splitlines()[0][:150]}")
+            print(f"№{r['id']:<4} {quarantine.QSTATE.get(r['state'], r['state']):<30} {r['added'].replace('T', ' ')}  "
+                  f"{quarantine.QKIND.get(r['kind'], r['kind'])}: {r['original']}{name}\n       {r['reason'].splitlines()[0][:150]}")
         if not rows:
             print("Карантин пуст.")
         return 0
@@ -569,7 +271,7 @@ def cmd_quarantine(args, data: Path, settings: config.Settings, db: Database) ->
             print("Отчётов нет — сначала проверка (avscan quick).", file=sys.stderr)
             return 2
         findings = json.loads(path.read_text(encoding="utf-8"))["findings"]
-        todo, manual = cure_plan(findings)
+        todo, manual = quarantine.cure_plan(findings)
         print(f"Отчёт: {path}\nНаходок: {len(findings)}; можно отключить или поместить в карантин: {len(todo)}; "
               f"только вручную: {len(manual)}")
 
@@ -711,8 +413,7 @@ def main(argv: list[str] | None = None) -> int:
     setup_logging(data, args.verbose)
     settings = config.load_settings(data)
     db = Database(data / "av.db")
-    handler = {"quick": cmd_scan, "full": cmd_scan, "scan": cmd_scan, "autoruns": cmd_autoruns, "memory": cmd_memory,
-               "drivers": cmd_drivers, "rootkit": cmd_rootkit, "boot": cmd_boot, "network": cmd_network, "offline": cmd_offline, "update": cmd_update, "allow": cmd_allow, "quarantine": cmd_quarantine, "info": cmd_info}[args.cmd]
+    handler = {**dict.fromkeys(jobs.KINDS, cmd_job), "offline": cmd_offline, "update": cmd_update, "allow": cmd_allow, "quarantine": cmd_quarantine, "info": cmd_info}[args.cmd]
     try:
         return handler(args, data, settings, db)
     except Exception:

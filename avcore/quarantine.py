@@ -29,6 +29,7 @@ from cryptography.hazmat.primitives.ciphers.aead import AESGCM
 
 from . import cmdline, files, persistence as P, trust
 from .db import Database
+from .models import Severity
 from .rawdisk import RawReader
 from .winapi import flush_volume, is_admin, kernel32, open_shared, split_stream
 
@@ -48,6 +49,10 @@ KillFn = Callable[[list[tuple[int, str]]], bool]
 
 class QuarantineError(Exception):
     pass
+
+
+class Conflict(QuarantineError):
+    """На прежнем месте уже есть файл или значение: восстановить можно поверх (overwrite) или в другую папку."""
 
 
 @dataclass
@@ -344,7 +349,7 @@ class Quarantine:
                 except FileNotFoundError:
                     cur = None
                 if cur is not None and cur != (_from_json(d["data"]), d["type"]) and not overwrite:
-                    raise QuarantineError("значение уже создано заново с другими данными — восстановить поверх: --overwrite")
+                    raise Conflict("значение уже создано заново с другими данными — восстановить поверх: --overwrite")
                 winreg.SetValueEx(k, row["name"], 0, d["type"], _from_json(d["data"]))
             msg = f"значение «{row['name'] or '(по умолчанию)'}» возвращено в {row['original']}"
         elif row["kind"] == "service":
@@ -369,7 +374,7 @@ class Quarantine:
         if row["state"] == "copied" and not to and os.path.exists(long) and not overwrite:
             return "оригинал не удалялся и на месте — восстанавливать нечего; запись карантина закрыта"
         if os.path.exists(long) and not overwrite:
-            raise QuarantineError(f"по пути {dest} уже есть файл — заменить: --overwrite, или в другую папку: --to")
+            raise Conflict(f"по пути {dest} уже есть файл — заменить: --overwrite, или в другую папку: --to")
         if self._digest(self.blob(row["id"])) != row["sha256"]:      # сначала проверка, потом запись
             raise QuarantineError("копия повреждена: хеш не совпал — файл не восстановлен")
         os.makedirs(os.path.dirname(long), exist_ok=True)
@@ -440,3 +445,28 @@ def _task(path: str):
 
 kernel32.MoveFileExW.argtypes = [ctypes.c_wchar_p, ctypes.c_wchar_p, ctypes.c_uint32]
 kernel32.SetFileAttributesW.argtypes = [ctypes.c_wchar_p, ctypes.c_uint32]
+
+
+QSTATE = {"quarantined": "в карантине", "pending_reboot": "удалится при перезагрузке",
+          "copied": "копия есть, оригинал на месте", "restored": "восстановлен", "deleted": "удалён навсегда",
+          "copying": "не завершено"}
+QKIND = {"file": "файл", "regvalue": "значение реестра", "service": "служба", "task": "задача"}
+
+
+def cure_plan(findings: list[dict]) -> tuple[list[tuple[dict, str]], list[tuple[dict, str]]]:
+    """Находки отчёта → ([(находка, «entry» | «file»)] — что можно сделать, [(находка, почему только вручную)]).
+    Сначала отключаются записи автозапуска, потом файлы — чтобы запись не запустила файл снова."""
+    rank = {s.name: s for s in Severity}
+    entries, filelist, manual = [], [], []
+    for f in sorted(findings, key=lambda f: -rank.get(f["severity"], 0)):
+        plan = entry_plan(f["evidence"]) if f["module"] == "autoruns" else None
+        if isinstance(plan, tuple):
+            entries.append((f, "entry"))
+        exists = os.path.isfile(files.to_long(f["path"])) if os.path.isabs(f["path"]) else False
+        if f["action"] == "quarantine" and exists and not (isinstance(plan, tuple) and plan[0] == "file"):
+            filelist.append((f, "file"))
+        elif not isinstance(plan, tuple):
+            manual.append((f, plan if isinstance(plan, str) else
+                           "файла уже нет" if f["action"] == "quarantine" else
+                           "требует ручной проверки: карантин предлагается только для файлов, опасных сами по себе"))
+    return entries + filelist, manual

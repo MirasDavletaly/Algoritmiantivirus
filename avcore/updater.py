@@ -115,7 +115,7 @@ def parse_mb_csv(lines: Iterable[str]) -> Iterator[tuple[bytes | None, bytes | N
 def update_hashes(db: Database, key: str, work_dir: Path, force_full: bool = False) -> dict:
     if not key:
         raise UpdateError("Нужен бесплатный Auth-Key abuse.ch: зарегистрируйтесь на https://auth.abuse.ch/ "
-                          "и выполните: avscan update --key ВАШ_КЛЮЧ")
+                          "и укажите ключ (в окне: «Настройки», в консоли: avscan update --key ВАШ_КЛЮЧ)")
     now = datetime.now(timezone.utc)
     last_full = db.get_meta("mb_full_at")
     full = force_full or not last_full or now - datetime.fromisoformat(last_full) > FULL_INTERVAL

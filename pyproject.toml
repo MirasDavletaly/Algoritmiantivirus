@@ -16,6 +16,7 @@ dependencies = [
     "psutil>=5.9",             # процессы: путь к файлу и пользователь
     "dissect.cim>=3.13,<4",    # офлайн: WMI-подписки из файлов репозитория. Лицензия AGPL-3.0 — см. README
     "cryptography>=43,<47",    # карантин: AES-256-GCM
+    "PySide6-Essentials>=6.8,<7",   # окно (GUI). Лицензия LGPL-3.0
 ]
 
 [project.optional-dependencies]
@@ -24,8 +25,11 @@ dev = ["pytest>=8"]
 [project.scripts]
 avscan = "cli:main"
 
+[project.gui-scripts]
+avgui = "gui:main"
+
 [tool.setuptools]
-py-modules = ["cli"]
+py-modules = ["cli", "gui"]
 packages = ["avcore"]
 
 [tool.pytest.ini_options]
