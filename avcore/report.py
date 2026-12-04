@@ -24,6 +24,8 @@ STAT_RU = {
     "drivers": "Загруженных драйверов", "drivers_lol": "Из них в списке LOLDrivers",
     "crossview_hidden": "Скрытых объектов (cross-view)", "hooks_legit": "Перехватов из подписанных модулей (норма)",
     "boot_areas": "Загрузочных областей и записей загрузки", "esp_files": "Файлов в разделе EFI",
+    "net_conns": "Сетевых соединений и портов", "net_listen": "Портов, открытых в сеть (не только для себя)",
+    "dns_names": "Имён в кэше DNS", "net_ioc": "Записей в сетевых блок-листах",
 }
 SEV_RANK = {v: k for k, v in SEVERITY_RU.items()}
 SKIPPED_SHOWN = 300
@@ -114,6 +116,21 @@ def hooks_table(rows: list[dict]) -> str:
         out.append(f"<tr><td><b>{e(i['process'])}</b><br><span class='meta'>PID {e(pids)}</span></td>"
                    f"<td class='path'>{e(i['function'])}</td><td class='path'>{e(i['target'])}</td>"
                    f"<td>{e(i['verdict'])}<br><span class='meta'>{e(i['note'])}</span></td></tr>")
+    out.append("</table>")
+    return "\n".join(out)
+
+
+def conns_table(rows: list[dict]) -> str:
+    e = escape
+    out = ["<table class='inv'><tr><th>Протокол</th><th>Локальный адрес</th><th>Удалённый адрес</th>"
+           "<th>Состояние</th><th>Процесс</th><th>Подпись</th><th>Блок-лист</th></tr>"]
+    for i in rows:
+        names = f"<br><span class='meta'>{e(i['names'])}</span>" if i["names"] else ""
+        path = f"<br><span class='meta path'>{e(i['path'])}</span>" if i["path"] else ""
+        listed = "<b>да</b>" if i["listed"] else ""
+        out.append(f"<tr><td>{e(i['proto'])}</td><td class='path'>{e(i['local'])}</td>"
+                   f"<td class='path'>{e(i['remote'] or '—')}{names}</td><td>{e(i['state'] or '—')}</td>"
+                   f"<td><b>{e(i['process'])}</b>{path}</td><td>{e(i['signature'] or '—')}</td><td>{listed}</td></tr>")
     out.append("</table>")
     return "\n".join(out)
 
@@ -210,6 +227,24 @@ def render_html(r: ScanResult) -> str:
             out.append(f"<details><summary>Файлы раздела EFI — {len(esp)}</summary>" + plain_table(
                 ["Файл", "Тип", "Подпись", "Запись загрузки", "Вердикт"],
                 ["path", "kind", "signature", "boot", "verdict"], esp) + "</details>")
+
+    rows = r.inventory.get("net_config")
+    if rows is not None:
+        out.append("<h2>Сеть</h2><p class='meta'>Настройки, через которые вредоносы перенаправляют трафик: файл hosts, "
+                   "DNS-серверы, прокси, правила NRPT. Адреса и домены сверяются с блок-листами ThreatFox и Spamhaus "
+                   "DROP. Соединения и порты получены из таблиц Windows (как у netstat): руткит в ядре может скрыть "
+                   "их от любой программы на этом компьютере.</p>")
+        out.append(plain_table(["Что", "Значение", "Состояние", "Вердикт"], ["area", "details", "state", "verdict"], rows))
+        conns = r.inventory.get("net_conns")
+        if conns is not None:
+            key = lambda c: (not c["listed"], not c["exposed"], c["process"].lower(), c["local"])
+            main = sorted((c for c in conns if c["listed"] or c["public"] or c["exposed"]), key=key)
+            rest = sorted((c for c in conns if not (c["listed"] or c["public"] or c["exposed"])), key=key)
+            out.append(f"<p class='meta'>Соединения с интернетом и порты, открытые в сеть ({len(main)}); соединения "
+                       f"внутри компьютера и локальной сети ({len(rest)}) свёрнуты ниже.</p>")
+            out.append(conns_table(main))
+            out.append(f"<details><summary>Внутри компьютера и локальной сети — {len(rest)}</summary>"
+                       f"{conns_table(rest)}</details>")
 
     rows = r.inventory.get("crossview")
     if rows is not None:

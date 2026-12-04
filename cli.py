@@ -10,7 +10,8 @@ import sys
 from collections import Counter
 from pathlib import Path
 
-from avcore import boot, config, crossview, drivers, files, offline, persistence, processes, rawdisk, report, updater, vss
+from avcore import (boot, config, crossview, drivers, files, network, offline, persistence, processes, rawdisk, report,
+                    updater, vss)
 from avcore.db import Database
 from avcore.models import SEVERITY_RU
 from avcore.signatures import YaraEngine
@@ -53,6 +54,8 @@ def prepare(data: Path, db: Database) -> tuple[YaraEngine, list[str], bool]:
         warnings.append("База хешей MalwareBazaar не загружена — выполните: avscan update --key КЛЮЧ")
     if not db.driver_count():
         warnings.append("Список уязвимых и вредоносных драйверов LOLDrivers не загружен — выполните: avscan update")
+    if not db.net_count():
+        warnings.append("Сетевые блок-листы (ThreatFox, Spamhaus DROP) не загружены — выполните: avscan update")
     if not any(f.startswith("yara-forge") for f in engine.files):
         warnings.append("Правила YARA Forge не загружены — выполните: avscan update")
     for ns, err in engine.broken:
@@ -64,12 +67,14 @@ def prepare(data: Path, db: Database) -> tuple[YaraEngine, list[str], bool]:
 
 def db_info(db: Database, engine: YaraEngine) -> dict:
     return {"Хешей в базе": db.hash_count(), "Сертификатов в блок-листе": db.cert_count(),
-            "Хешей драйверов LOLDrivers": db.driver_count(),
+            "Хешей драйверов LOLDrivers": db.driver_count(), "Записей в сетевых блок-листах": db.net_count(),
             "Версия правил YARA": engine.version, "Файлы правил": ", ".join(engine.files) or "нет",
             "Обновление MalwareBazaar (полное)": db.get_meta("mb_full_at", "никогда"),
             "Обновление MalwareBazaar (свежее)": db.get_meta("mb_recent_at", "никогда"),
             "Обновление YARA Forge": db.get_meta("yara_at", "никогда"),
-            "Обновление LOLDrivers": db.get_meta("loldrivers_at", "никогда")}
+            "Обновление LOLDrivers": db.get_meta("loldrivers_at", "никогда"),
+            "Обновление ThreatFox": db.get_meta("threatfox_at", "никогда"),
+            "Обновление Spamhaus DROP": db.get_meta("drop_at", "никогда")}
 
 
 def run_autoruns(db: Database, engine: YaraEngine, args, settings: config.Settings, locked=None):
@@ -88,6 +93,12 @@ def run_processes(db: Database, engine: YaraEngine, args, settings: config.Setti
 def run_drivers(db: Database, engine: YaraEngine, args, settings: config.Settings):
     sys.stderr.write("Проверка драйверов ядра…\n")
     return drivers.scan(db, engine, max_size=(args.max_size or settings.max_file_size_mb) * 2**20,
+                        workers=args.workers or settings.worker_count(), use_cache=not args.no_cache)
+
+
+def run_network(db: Database, engine: YaraEngine, args, settings: config.Settings):
+    sys.stderr.write("Проверка сети: соединения, открытые порты, hosts, DNS, прокси…\n")
+    return network.scan(db, engine, max_size=(args.max_size or settings.max_file_size_mb) * 2**20,
                         workers=args.workers or settings.worker_count(), use_cache=not args.no_cache)
 
 
@@ -149,6 +160,14 @@ def drivers_summary(result) -> str:
     inv = result.inventory.get("drivers", [])
     return (f"Драйверы: загружено {len(inv)} (не Microsoft: {sum(1 for i in inv if not i['ms'])}), "
             f"из списка LOLDrivers: {result.stats.get('drivers_lol', 0)}")
+
+
+def network_summary(result) -> str:
+    s = result.stats
+    listed = sum(1 for c in result.inventory.get("net_conns", []) if c["listed"])
+    return (f"Сеть: соединений и портов {s.get('net_conns', 0)} (с адресами из блок-листов {listed}), открытых в сеть "
+            f"портов {s.get('net_listen', 0)}, имён в кэше DNS {s.get('dns_names', 0)}, записей в блок-листах "
+            f"{s.get('net_ioc', 0)}")
 
 
 def rootkit_summary(result) -> str:
@@ -219,6 +238,9 @@ def cmd_offline(args, data: Path, settings: config.Settings, db: Database) -> in
                                                reg=t.reg, cls=offline.OfflineCollector))
                 sys.stderr.write("Драйверы целевой системы…\n")
                 merge(result, offline.drivers_scan(db, engine, t.reg, max_size=max_size, workers=workers))
+                sys.stderr.write("Сетевые настройки целевой системы (hosts, DNS, прокси, NRPT)…\n")
+                merge(result, network.scan(db, engine, max_size=max_size, workers=workers, use_cache=False,
+                                           reg=t.reg, live=False))
                 if offline.is_winpe():      # загружены с флешки: диски компьютера — это диски проверяемой системы
                     merge(result, run_boot(db, engine, args, settings))
             result.skipped += t.skipped + t.reg.problems
@@ -265,6 +287,19 @@ def cmd_drivers(args, data: Path, settings: config.Settings, db: Database) -> in
                    **result.info, "warnings": warnings}
     dur = (result.finished - result.started).total_seconds()
     print(f"Готово за {dur:.0f} с. {drivers_summary(result)}, не удалось проверить {len(result.skipped)}")
+    return output(result, data)
+
+
+def cmd_network(args, data: Path, settings: config.Settings, db: Database) -> int:
+    engine, warnings, admin = prepare(data, db)
+    if not admin:
+        warnings.append("Без прав администратора не читается кэш DNS: домены, к которым обращался компьютер, не "
+                        "сверяются с блок-листами (адреса соединений сверяются).")
+        print("! " + warnings[-1], file=sys.stderr)
+    result = run_network(db, engine, args, settings)
+    result.info = {"Доступ": "администратор" if admin else "обычный пользователь", **db_info(db, engine),
+                   **result.info, "warnings": warnings}
+    print(f"{network_summary(result)}, не удалось проверить {len(result.skipped)}")
     return output(result, data)
 
 
@@ -329,6 +364,7 @@ def cmd_scan(args, data: Path, settings: config.Settings, db: Database) -> int:
             merge(result, run_processes(db, engine, args, settings))
             merge(result, run_drivers(db, engine, args, settings))
             merge(result, run_boot(db, engine, args, settings))
+            merge(result, run_network(db, engine, args, settings))
             if args.cmd == "full":
                 merge(result, run_rootkit(db, engine, args, settings))
     finally:
@@ -354,6 +390,8 @@ def cmd_scan(args, data: Path, settings: config.Settings, db: Database) -> int:
         print(drivers_summary(result))
     if "boot" in result.inventory:
         print(boot_summary(result))
+    if "net_conns" in result.inventory:
+        print(network_summary(result))
     if "crossview" in result.inventory:
         print(rootkit_summary(result))
     return output(result, data)
@@ -385,6 +423,13 @@ def cmd_update(args, data: Path, settings: config.Settings, db: Database) -> int
             print(f"Блок-лист сертификатов abuse.ch: {updater.update_certs(db, key, data)} отпечатков")
         except updater.UpdateError as e:
             print(f"MalwareBazaar: {e}", file=sys.stderr)
+            failed = True
+    if args.only in (None, "network"):
+        try:
+            got = updater.update_network(db, key, data)
+            print("Сетевые блок-листы: " + "; ".join(f"{k} — {v}" for k, v in got.items()))
+        except updater.UpdateError as e:
+            print(f"Сетевые блок-листы: {e}", file=sys.stderr)
             failed = True
     if args.only in (None, "loldrivers"):
         try:
@@ -490,6 +535,11 @@ def main(argv: list[str] | None = None) -> int:
                                     "Secure Boot (буткиты)")
     p.add_argument("--max-size", type=int, help="лимит размера файла, МБ")
     p.add_argument("--no-cache", action="store_true", help="перепроверить файлы, игнорируя кэш")
+    p = sub.add_parser("network", help="проверить сеть: соединения и открытые порты (с процессами), адреса и домены "
+                                       "по блок-листам, файл hosts, DNS-серверы, прокси, правила NRPT")
+    p.add_argument("--workers", type=int, help="число потоков")
+    p.add_argument("--max-size", type=int, help="лимит размера файла, МБ")
+    p.add_argument("--no-cache", action="store_true", help="перепроверить файлы, игнорируя кэш")
     p = sub.add_parser("offline", help="офлайн-проверка Windows, которая не запущена (с флешки WinPE или диск, "
                                        "подключённый к этому компьютеру): файлы, автозапуск, драйверы, загрузка")
     p.add_argument("--target", help="корень диска проверяемой Windows, например E:\\ (по умолчанию — найти самому)")
@@ -502,7 +552,7 @@ def main(argv: list[str] | None = None) -> int:
     u.add_argument("--key", help="Auth-Key abuse.ch (сохраняется в настройках)")
     u.add_argument("--full", action="store_true", help="принудительно скачать полный дамп MalwareBazaar")
     u.add_argument("--yara-package", choices=updater.YARA_PACKAGES, help="пакет YARA Forge")
-    u.add_argument("--only", choices=("hashes", "yara", "loldrivers"))
+    u.add_argument("--only", choices=("hashes", "yara", "loldrivers", "network"))
     a = sub.add_parser("allow", help="разрешённые файлы (ложные срабатывания)")
     a.add_argument("action", choices=("add", "remove", "list"))
     a.add_argument("target", nargs="?", help="путь к файлу или SHA-256")
@@ -518,7 +568,7 @@ def main(argv: list[str] | None = None) -> int:
     settings = config.load_settings(data)
     db = Database(data / "av.db")
     handler = {"quick": cmd_scan, "full": cmd_scan, "scan": cmd_scan, "autoruns": cmd_autoruns, "memory": cmd_memory,
-               "drivers": cmd_drivers, "rootkit": cmd_rootkit, "boot": cmd_boot, "offline": cmd_offline, "update": cmd_update, "allow": cmd_allow, "info": cmd_info}[args.cmd]
+               "drivers": cmd_drivers, "rootkit": cmd_rootkit, "boot": cmd_boot, "network": cmd_network, "offline": cmd_offline, "update": cmd_update, "allow": cmd_allow, "info": cmd_info}[args.cmd]
     try:
         return handler(args, data, settings, db)
     except Exception:

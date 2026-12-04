@@ -1,4 +1,4 @@
-"""Обновление баз: хеши MalwareBazaar (abuse.ch), правила YARA Forge, список драйверов LOLDrivers."""
+"""Обновление баз: хеши MalwareBazaar (abuse.ch), правила YARA Forge, список драйверов LOLDrivers, сетевые блок-листы."""
 import csv
 import io
 import json
@@ -247,3 +247,85 @@ def update_yara(rules_dir: Path, package: str) -> Path:
         if old != dest:
             old.unlink()
     return dest
+
+
+# --- сетевые блок-листы (этап 10)
+THREATFOX_EXPORT = "https://threatfox-api.abuse.ch/v2/files/exports/{key}/full.csv.zip"   # IOC за 6 месяцев
+SPAMHAUS_DROP = ("https://www.spamhaus.org/drop/drop_v4.json", "https://www.spamhaus.org/drop/drop_v6.json")
+DROP_INTERVAL = timedelta(hours=20)      # Spamhaus просит качать DROP не чаще раза в сутки
+TF_COLUMNS = ["first_seen_utc", "ioc_id", "ioc_value", "ioc_type", "threat_type", "fk_malware", "malware_alias",
+              "malware_printable", "last_seen_utc", "confidence_level", "reference", "tags", "anonymous", "reporter"]
+
+
+def _ip(text: str) -> str:
+    import ipaddress
+    a = ipaddress.ip_address(text.strip().strip("[]"))
+    return str(a.ipv4_mapped or a) if a.version == 6 else str(a)
+
+
+def parse_threatfox(lines: Iterable[str]) -> Iterator[tuple[str, str, str]]:
+    """CSV-экспорт ThreatFox → (значение, kind, угроза): ip:port → ipport и ip, domain → domain. URL не берутся:
+    среди их адресов много взломанных законных сайтов и хостингов (github, discord) — ложные находки."""
+    cols, data = TF_COLUMNS, []
+    for line in lines:
+        s = line.strip()
+        if s.startswith("#"):
+            if '"ioc_value"' in s:
+                cols = next(csv.reader([s.lstrip("# ")], skipinitialspace=True))
+            continue
+        if s:
+            data.append(s)
+    for rec in csv.reader(data, skipinitialspace=True):
+        r = dict(zip(cols, rec))
+        value, kind = r.get("ioc_value", "").strip(), r.get("ioc_type", "").strip()
+        threat = f"{r.get('malware_printable') or r.get('fk_malware') or '?'} ({r.get('threat_type', '?')}" + \
+                 (f", достоверность {r['confidence_level']}%" if r.get("confidence_level") else "") + ")"
+        try:
+            if kind == "ip:port":
+                host, _, port = value.rpartition(":")
+                ip = _ip(host)
+                yield f"{ip}:{int(port)}", "ipport", threat
+                yield ip, "ip", threat
+            elif kind == "domain" and "." in value:
+                yield value.lower().rstrip("."), "domain", threat
+        except ValueError:
+            continue
+
+
+def parse_drop(lines: Iterable[str]) -> Iterator[tuple[str, str, str]]:
+    """Spamhaus DROP (JSON по строке на запись) → (сеть CIDR, "net", номер SBL)."""
+    import ipaddress
+    for line in lines:
+        try:
+            obj = json.loads(line)
+            yield str(ipaddress.ip_network(obj["cidr"], strict=False)), "net", f"Spamhaus DROP {obj.get('sblid', '')}".strip()
+        except (ValueError, KeyError, TypeError):
+            continue                                  # строка метаданных или мусор
+
+
+def update_network(db: Database, key: str, work_dir: Path, force: bool = False) -> dict:
+    """ThreatFox (нужен ключ abuse.ch) и Spamhaus DROP (без ключа, не чаще раза в сутки) → {источник: записей | текст}."""
+    out = {}
+    with tempfile.TemporaryDirectory(dir=work_dir) as tmp:
+        if key:
+            path = download(THREATFOX_EXPORT.format(key=urllib.parse.quote(key, safe="")), Path(tmp) / "threatfox.zip",
+                            "ThreatFox")
+            rows = list(parse_threatfox(_lines(path)))
+            if not rows:
+                raise UpdateError("ThreatFox: в экспорте нет ни одного адреса или домена (формат изменился?)")
+            out["ThreatFox"] = db.replace_net("threatfox", rows)
+            db.set_meta("threatfox_at", datetime.now(timezone.utc).isoformat(timespec="seconds"))
+        else:
+            out["ThreatFox"] = "пропущен — нужен Auth-Key abuse.ch (avscan update --key КЛЮЧ)"
+        last = db.get_meta("drop_at")
+        if not force and last and datetime.now(timezone.utc) - datetime.fromisoformat(last) < DROP_INTERVAL:
+            out["Spamhaus DROP"] = "обновлён меньше суток назад — Spamhaus просит не качать чаще"
+        else:
+            rows = []
+            for i, url in enumerate(SPAMHAUS_DROP):
+                rows += parse_drop(_lines(download(url, Path(tmp) / f"drop{i}.json", "Spamhaus DROP")))
+            if not rows:
+                raise UpdateError("Spamhaus DROP: в списке нет ни одной сети (формат изменился?)")
+            out["Spamhaus DROP"] = db.replace_net("spamhaus-drop", rows)
+            db.set_meta("drop_at", datetime.now(timezone.utc).isoformat(timespec="seconds"))
+    return out

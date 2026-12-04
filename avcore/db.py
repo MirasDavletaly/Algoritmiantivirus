@@ -39,6 +39,12 @@ CREATE TABLE IF NOT EXISTS baddriver(  -- LOLDrivers: уязвимые и вре
     ref TEXT NOT NULL,                -- Id записи LOLDrivers
     verified INTEGER NOT NULL         -- запись подтверждена мейнтейнерами
 ) WITHOUT ROWID;
+CREATE TABLE IF NOT EXISTS badnet(  -- сетевые IOC: ThreatFox (abuse.ch), Spamhaus DROP
+    value TEXT PRIMARY KEY,           -- «1.2.3.4:443» | «1.2.3.4» | «evil.example» | «1.2.3.0/24»
+    kind TEXT NOT NULL,               -- ipport | ip | domain | net
+    threat TEXT NOT NULL,             -- семейство ВПО и тип угрозы / номер записи SBL
+    source TEXT NOT NULL              -- threatfox | spamhaus-drop
+) WITHOUT ROWID;
 CREATE TABLE IF NOT EXISTS allowhash(  -- разрешённые пользователем файлы (ложные срабатывания)
     sha256 BLOB PRIMARY KEY,
     note TEXT NOT NULL,
@@ -173,6 +179,29 @@ class Database:
 
     def driver_count(self) -> int:
         return self._conn().execute("SELECT COUNT(*) FROM baddriver").fetchone()[0]
+
+    # --- сетевые блок-листы
+    def replace_net(self, source: str, rows: Iterable[tuple[str, str, str]]) -> int:
+        """(value, kind, threat) одного источника; при повторе значения остаётся первая строка."""
+        with self._conn() as c:
+            c.execute("DELETE FROM badnet WHERE source = ?", (source,))
+            c.executemany("INSERT OR IGNORE INTO badnet VALUES(?, ?, ?, ?)", ((v, k, t, source) for v, k, t in rows))
+            return c.execute("SELECT COUNT(*) FROM badnet WHERE source = ?", (source,)).fetchone()[0]
+
+    def lookup_net(self, values: list[str]) -> dict[str, tuple[str, str, str]]:
+        """{значение: (kind, threat, source)} для найденных в блок-листах."""
+        if not values:
+            return {}
+        rows = self._conn().execute(f"SELECT value, kind, threat, source FROM badnet WHERE value IN "
+                                    f"({','.join('?' * len(values))})", values).fetchall()
+        return {v: (k, t, s) for v, k, t, s in rows}
+
+    def net_blocks(self) -> list[tuple[str, str, str]]:
+        """Сети CIDR: [(сеть, threat, source)]."""
+        return self._conn().execute("SELECT value, threat, source FROM badnet WHERE kind = 'net'").fetchall()
+
+    def net_count(self) -> int:
+        return self._conn().execute("SELECT COUNT(*) FROM badnet").fetchone()[0]
 
     # --- разрешённые файлы: по точному содержимому, изменённый файл проверяется заново
     def allow_add(self, sha256: bytes, note: str) -> None:
