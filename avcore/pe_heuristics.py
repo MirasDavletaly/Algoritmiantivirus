@@ -222,7 +222,9 @@ def path_rules(path: str, is_pe: bool, windir: str | None = None) -> list[tuple[
         return rules
 
     ext = os.path.splitext(low)[1]
-    if ext in DECEPTIVE_EXT:
+    # В кэш логотипов плиток Windows копирует источник значка ярлыка — бывает и .exe с ресурсами значков
+    # (например _IsIcoRes.exe от InstallShield), сохранённый как .png. Это делает сама система.
+    if ext in DECEPTIVE_EXT and "\\placeholdertilelogofolder\\" not in folder:
         rules.append((30, f"исполняемый файл с расширением {ext} — маскировка под документ/картинку"))
 
     system_dirs = [f"{windir}\\system32\\", f"{windir}\\syswow64\\", f"{windir}\\winsxs\\", f"{windir}\\servicing\\"]

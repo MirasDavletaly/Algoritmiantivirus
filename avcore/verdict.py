@@ -27,8 +27,14 @@ def heuristic_severity(score: int) -> Severity | None:
 
 
 def file_verdict(path: str, sha256: bytes, md5: bytes, hash_hit: tuple[str, str] | None,
-                 analysis: dict, cert_hit: str | None = None) -> Finding | None:
-    """analysis = {"yara": [...], "pe": {"valid", "rules", "features", "trust"} | None}."""
+                 analysis: dict, cert_hit: str | None = None, extra=(), forced=()) -> Finding | None:
+    """analysis = {"yara": [...], "pe": {"valid", "rules", "features", "trust"} | None}.
+
+    extra  — признаки контекста, относящиеся к файлу (например, «неподписанный файл в автозапуске»):
+             как и признаки содержимого, снижаются подписью и не учитываются для кода Microsoft;
+    forced — признаки настройки, которая запускает файл (Debugger у sethc.exe, -EncodedCommand): учитываются
+             всегда — подписанный Microsoft powershell.exe безопасен, а команда, которую ему дали, может быть нет.
+    """
     hits = analysis.get("yara") or []
     pe = analysis.get("pe")
     trust = pe.get("trust") if pe else None
@@ -72,27 +78,28 @@ def file_verdict(path: str, sha256: bytes, md5: bytes, hash_hit: tuple[str, str]
     if shown:
         evidence["yara"] = [f"{h['ns']}:{h['rule']}" for h in shown]
 
-    # 3. Эвристика: содержимое PE + имя/расположение + подпись
-    score = 0
+    # 3. Эвристика: содержимое PE + имя/расположение + подпись (+ контекст и настройка запуска)
+    points = []
     if not ms:
         is_pe = pe is not None
         # У потока ADS имя/расположение файла-носителя ничего не говорят («notes.txt:x» — не «.txt с кодом»)
         where = peh.stream_rules(stream, is_pe) if stream else peh.path_rules(path, is_pe)
-        signs = [tuple(r) for r in (pe["rules"] if pe else [])] + where
+        signs = [tuple(r) for r in (pe["rules"] if pe else [])] + where + list(extra)
         if signed_ok:
             signs = [(max(1, round(p * SIGNED_FACTOR)), r) for p, r in signs]
         points = signs + (peh.trust_rules(trust) if trust else [])
         if cert_hit:
             points.append((BLOCKED_CERT_POINTS, f"сертификат подписи в блок-листе abuse.ch (им подписывали ВПО): {cert_hit}"))
-        score = sum(p for p, _ in points)
-        hsev = heuristic_severity(score)
-        if hsev is not None:
-            severity = max(severity, hsev)
-            confidence = max(confidence, min(90, score))
-            note = " — баллы признаков снижены, т.к. подпись действительна" if signed_ok else ""
-            reasons.append(f"Эвристика: {score} баллов (порог {HEURISTIC_MIN}){note}")
-            reasons += [f"+{p}: {r}" for p, r in sorted(points, key=lambda x: -x[0])]
-            evidence["score"] = score
+    points += list(forced)
+    score = sum(p for p, _ in points)
+    hsev = heuristic_severity(score)
+    if hsev is not None:
+        severity = max(severity, hsev)
+        confidence = max(confidence, min(90, score))
+        note = " — баллы признаков файла снижены, т.к. подпись действительна" if signed_ok and not ms else ""
+        reasons.append(f"Эвристика: {score} баллов (порог {HEURISTIC_MIN}){note}")
+        reasons += [f"+{p}: {r}" for p, r in sorted(points, key=lambda x: -x[0])]
+        evidence["score"] = score
 
     if not reasons:
         return None

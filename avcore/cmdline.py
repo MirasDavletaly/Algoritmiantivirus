@@ -1,0 +1,182 @@
+"""Разбор командных строк (автозапуск; на этапе 5 — процессы).
+
+parse() возвращает исполняемый файл, «настоящую нагрузку» и признаки. Для системных посредников
+(rundll32, regsvr32, mshta, wscript/cscript, powershell, cmd) подписанный бинарник Microsoft ничего не говорит —
+оценивается аргумент: какую DLL/скрипт он запускает и что написано в команде.
+"""
+import base64
+import binascii
+import ctypes
+import os
+import re
+from dataclasses import dataclass, field
+
+WINDIR = os.environ.get("SystemRoot", r"C:\Windows")
+SYSTEM32 = os.path.join(WINDIR, "System32")
+SEARCH_DIRS = [SYSTEM32, WINDIR, os.path.join(SYSTEM32, "Wbem"), os.path.join(SYSTEM32, r"WindowsPowerShell\v1.0")]
+LOLBINS_NET = frozenset({"mshta.exe", "regsvr32.exe", "rundll32.exe", "msiexec.exe", "wscript.exe", "cscript.exe"})
+CMD_BUILTINS = frozenset("""assoc break cd chdir cls color copy date del dir echo endlocal erase exit for ftype goto
+if md mkdir mklink move path pause popd prompt pushd rd rem ren rename rmdir set setlocal shift time title type ver
+verify vol""".split())
+SCRIPT_EXT = frozenset({".ps1", ".vbs", ".vbe", ".js", ".jse", ".wsf", ".bat", ".cmd", ".hta"})
+
+# Признаки в тексте команды: (регулярное выражение, баллы, объяснение). Баллы не снижаются подписью —
+# речь о том, ЧТО запускается, а не о файле.
+RULES = [
+    (r"(^|\s)-(e|ec|en|enc|enco|encodedcommand)\s+[a-z0-9+/=]{16,}", 40,
+     "PowerShell с закодированной командой (-EncodedCommand) — так прячут содержимое"),
+    (r"downloadstring|downloadfile|downloaddata|invoke-webrequest|\biwr\b|invoke-restmethod|\birm\b|net\.webclient"
+     r"|start-bitstransfer|\bwget\b|\bcurl\b", 35, "команда скачивает данные из интернета"),
+    (r"\biex\b|invoke-expression", 30, "строка выполняется как код (Invoke-Expression)"),
+    (r"frombase64string", 20, "в команде декодируется base64"),
+    (r"(^|\s)-w(i|in|ind|indo|indow|indows|indowst|indowsty|indowstyl|indowstyle)?\s+(hidden|1)\b", 15,
+     "окно PowerShell скрыто"),
+    (r"(^|\s)-(ep|exec|executionpolicy)\s+bypass", 10, "отключена политика выполнения PowerShell"),
+    (r"https?://|\\\\[^\\\s]+@ssl\\|\\\\[^\\\s]+\\davwwwroot", 25, "в команде — адрес в интернете (загрузка при запуске)"),
+    (r"javascript:|vbscript:", 50, "скрипт записан прямо в командной строке (javascript:/vbscript:)"),
+    (r"scrobj\.dll|/i:\s*https?:", 50, "regsvr32 загружает скриптлет — техника Squiblydoo, обход контроля приложений"),
+    (r"mshtml,\s*#?runhtmlapplication", 50, "rundll32 выполняет HTML-приложение (скрипт) через mshtml"),
+    (r"certutil[^|&]*(-urlcache|-decode|-decodehex)", 40, "certutil скачивает или декодирует файл — частый приём загрузчиков"),
+    (r"bitsadmin[^|&]*/(transfer|addfile)", 30, "bitsadmin скачивает файл"),
+    (r"--headless", 20, "conhost --headless — запуск без окна"),
+]
+RULES = [(re.compile(r, re.I), p, t) for r, p, t in RULES]
+
+kernel32 = ctypes.WinDLL("kernel32", use_last_error=True)
+kernel32.ExpandEnvironmentStringsW.argtypes = [ctypes.c_wchar_p, ctypes.c_wchar_p, ctypes.c_uint]
+
+
+@dataclass
+class Parsed:
+    image: str = ""          # исполняемый файл (полный путь, если найден)
+    args: str = ""
+    target: str = ""         # файл, который реально выполняется: image, а для посредников — DLL/скрипт
+    rules: list = field(default_factory=list)    # [(баллы, объяснение)]
+    decoded: str = ""        # раскодированный -EncodedCommand PowerShell
+
+
+def expand(s: str, profile: str = "") -> str:
+    """Раскрыть %ПЕРЕМЕННЫЕ%. profile — папка профиля другого пользователя (для его HKCU)."""
+    if profile:
+        for var, sub in (("USERPROFILE", ""), ("APPDATA", r"\AppData\Roaming"), ("LOCALAPPDATA", r"\AppData\Local"),
+                         ("TEMP", r"\AppData\Local\Temp"), ("TMP", r"\AppData\Local\Temp")):
+            s = re.sub(f"%{var}%", lambda _: profile + sub, s, flags=re.I)
+    buf = ctypes.create_unicode_buffer(32768)
+    return buf.value if kernel32.ExpandEnvironmentStringsW(s, buf, len(buf)) else s
+
+
+def normalize(path: str) -> str:
+    """Пути из реестра служб и драйверов → обычный путь Win32."""
+    p = path.strip().strip('"')
+    low = p.lower()
+    if low.startswith("\\systemroot\\"):
+        p = WINDIR + p[11:]
+    elif low.startswith("\\??\\") or low.startswith("\\\\?\\"):
+        p = p[4:]
+    elif low.startswith(("system32\\", "syswow64\\")):
+        p = os.path.join(WINDIR, p)
+    return p
+
+
+def find_file(name: str, extra_dirs: tuple = ()) -> str:
+    """Полный путь к файлу: как есть (если путь), иначе поиск как у Windows. Не найден — исходное имя."""
+    name = normalize(name)
+    cands = [name] if os.path.splitext(name)[1] else [name + ".exe", name]
+    if os.path.isabs(name):
+        return next((c for c in cands if os.path.isfile(c)), name)
+    for d in (*extra_dirs, *SEARCH_DIRS, *os.environ.get("PATH", "").split(os.pathsep)):
+        for c in cands:
+            full = os.path.join(d, c)
+            if d and os.path.isfile(full):
+                return full
+    return name
+
+
+def split(cmd: str) -> tuple[str, str]:
+    """(исполняемый файл, аргументы). Путь без кавычек с пробелами разбирается как в CreateProcess:
+    'C:\\Program Files\\A\\a.exe -x' — пробуется по одному слову, пока не найдётся существующий файл."""
+    cmd = cmd.strip()
+    if cmd.startswith('"'):
+        end = cmd.find('"', 1)
+        if end < 0:
+            return cmd[1:], ""
+        return cmd[1:end], cmd[end + 1:].strip()
+    words = cmd.split(" ")
+    if re.match(r"[a-z]:\\|\\\\|\\systemroot\\|\\\?\?\\", cmd, re.I):
+        for i in range(1, len(words) + 1):
+            cand = normalize(" ".join(words[:i]))
+            if os.path.isfile(cand) or (not os.path.splitext(cand)[1] and os.path.isfile(cand + ".exe")):
+                return " ".join(words[:i]), " ".join(words[i:]).strip()
+        for i, w in enumerate(words):   # файла нет: путь — до первого слова с расширением исполняемого файла
+            if re.search(r"\.(exe|com|bat|cmd|dll|sys|scr|cpl|ps1|vbs|js|hta)$", w, re.I):
+                return " ".join(words[:i + 1]), " ".join(words[i + 1:]).strip()
+    return words[0], " ".join(words[1:]).strip()
+
+
+def tokens(args: str) -> list[str]:
+    """Аргументы с учётом кавычек (упрощённо, без экранирования \\")."""
+    return [a or b for a, b in re.findall(r'"([^"]*)"|(\S+)', args)]
+
+
+def _first_plain(toks: list[str]) -> str:
+    return next((t for t in toks if not t.startswith(("/", "-"))), "")
+
+
+def _decode_ps(b64: str) -> str:
+    try:
+        return base64.b64decode(b64 + "=" * (-len(b64) % 4)).decode("utf-16-le", "replace")
+    except (binascii.Error, ValueError):
+        return ""
+
+
+def parse(cmd: str, profile: str = "", depth: int = 0) -> Parsed:
+    text = expand(cmd, profile)
+    image, args = split(text)
+    p = Parsed(image=find_file(image), args=args)
+    p.target = p.image
+    name = os.path.basename(p.image).lower()
+    toks = tokens(args)
+    low = [t.lower() for t in toks]
+
+    if name == "rundll32.exe" and toks:
+        dll = _first_plain(toks).split(",")[0]          # «rundll32 /d acproxy.dll,Функция»
+        if dll and not dll.lower().startswith(("javascript:", "vbscript:")):
+            p.target = find_file(dll if os.path.splitext(dll)[1] else dll + ".dll")
+    elif name == "regsvr32.exe":
+        dll = _first_plain(toks)
+        if dll:
+            p.target = find_file(dll)
+    elif name in ("mshta.exe", "wscript.exe", "cscript.exe"):
+        script = _first_plain(toks)
+        if script and not re.match(r"(https?|javascript|vbscript|about):", script, re.I):
+            p.target = find_file(script)
+    elif name in ("powershell.exe", "pwsh.exe"):
+        for i, t in enumerate(low[:-1]):
+            if t in ("-file", "-f"):
+                p.target = find_file(toks[i + 1])
+            elif re.fullmatch(r"-(e|ec|en|enc|enco|encodedcommand)", t):
+                p.decoded = _decode_ps(toks[i + 1])
+    elif name in ("cmd.exe", "conhost.exe") and depth == 0:
+        m = re.search(r"(?:^|\s)(?:/c|/k|--headless)\s+(.*)", args, re.I)
+        if m:   # cmd /c "скрипт или программа" — оцениваем внутреннюю команду
+            inner_cmd = m.group(1).strip()
+            # start ["заголовок"] [/ключи] программа, call скрипт — запускают следующий аргумент
+            inner_cmd = re.sub(r'^(?:start\s+(?:"[^"]*"\s+)?(?:/\w+\s+)*|call\s+)', "", inner_cmd, flags=re.I)
+            inner = parse(inner_cmd, profile, depth + 1)
+            p.decoded, p.rules = inner.decoded, inner.rules
+            first = split(inner_cmd)[0].lower() if inner_cmd else ""
+            # «cmd /c echo …» — встроенная команда cmd (важнее одноимённых exe в PATH): остаётся cmd.exe
+            if first not in CMD_BUILTINS and os.path.isabs(inner.target):
+                p.target = inner.target
+
+    if name in LOLBINS_NET and re.search(r'https?://|(^|\s|")\\\\[^\\]', args):   # URL или UNC \\сервер\
+        p.rules.append((50, f"{name} загружает и выполняет код по сети (адрес в аргументах) — системная программа "
+                            "используется как загрузчик"))
+    seen = {r for _, r in p.rules}
+    p.rules += [r for r in text_rules(text, p.decoded) if r[1] not in seen]
+    return p
+
+
+def text_rules(*texts: str) -> list[tuple[int, str]]:
+    """Признаки RULES в тексте команды/скрипта (каждое правило — не больше одного раза)."""
+    return [(points, reason) for rx, points, reason in RULES if any(t and rx.search(t) for t in texts)]

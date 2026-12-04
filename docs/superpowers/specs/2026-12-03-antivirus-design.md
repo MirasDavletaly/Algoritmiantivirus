@@ -37,7 +37,7 @@ Cross-view = одна проверка, два бэкенда данных:
 
 ```
 avcore/  models, winapi (+привилегии, ADS), db, hashing, signatures, updater, trust, pe_heuristics, vss,
-         rawdisk, registry, files, persistence, processes, memory, drivers, boot, network,
+         rawdisk, registry, cmdline (разбор команд), files, persistence (автозапуск), processes, memory, drivers, boot, network,
          etw, realtime, quarantine, offline, report, config
 cli.py   gui/   rules/   testkit/   tests/   winpe/   driver/ (необязательно)
 ```

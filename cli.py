@@ -10,7 +10,7 @@ import sys
 from collections import Counter
 from pathlib import Path
 
-from avcore import config, files, rawdisk, report, updater, vss
+from avcore import config, files, persistence, rawdisk, report, updater, vss
 from avcore.db import Database
 from avcore.models import SEVERITY_RU
 from avcore.signatures import YaraEngine
@@ -39,13 +39,14 @@ def print_progress(stats: Counter, current: str) -> None:
     sys.stderr.flush()
 
 
-def cmd_scan(args, data: Path, settings: config.Settings, db: Database) -> int:
+def prepare(data: Path, db: Database) -> tuple[YaraEngine, list[str], bool]:
+    """Движок YARA, предупреждения о неполной проверке, признак администратора."""
     engine = YaraEngine([config.BUNDLED_RULES, data / "rules"], data / "rules.compiled")
     warnings = []
     admin = is_admin()
     if not admin:
-        warnings.append("Запуск без прав администратора: системные папки, чужие профили и занятые файлы "
-                        "будут в «не удалось проверить».")
+        warnings.append("Запуск без прав администратора: системные папки, чужие профили, занятые файлы, "
+                        "кусты реестра других пользователей и задания BITS будут в «не удалось проверить».")
     elif not enable_privilege("SeBackupPrivilege"):
         warnings.append("Не удалось включить SeBackupPrivilege: папки с запрещающими правами не будут прочитаны.")
     if not db.get_meta("mb_full_at"):
@@ -56,6 +57,68 @@ def cmd_scan(args, data: Path, settings: config.Settings, db: Database) -> int:
         warnings.append(f"Файл правил {ns} пропущен из-за ошибки: {err}")
     for w in warnings:
         print("! " + w, file=sys.stderr)
+    return engine, warnings, admin
+
+
+def db_info(db: Database, engine: YaraEngine) -> dict:
+    return {"Хешей в базе": db.hash_count(), "Сертификатов в блок-листе": db.cert_count(),
+            "Версия правил YARA": engine.version, "Файлы правил": ", ".join(engine.files) or "нет",
+            "Обновление MalwareBazaar (полное)": db.get_meta("mb_full_at", "никогда"),
+            "Обновление MalwareBazaar (свежее)": db.get_meta("mb_recent_at", "никогда"),
+            "Обновление YARA Forge": db.get_meta("yara_at", "никогда")}
+
+
+def run_autoruns(db: Database, engine: YaraEngine, args, settings: config.Settings, locked=None):
+    sys.stderr.write("Проверка автозапуска…\n")
+    return persistence.scan(db, engine, max_size=(args.max_size or settings.max_file_size_mb) * 2**20,
+                            workers=args.workers or settings.worker_count(), use_cache=not args.no_cache, locked=locked)
+
+
+def output(result, data: Path) -> int:
+    """Итоги в консоль + отчёты HTML/JSON. Код выхода: 1 — есть находки."""
+    ordered = sorted(result.findings, key=lambda f: (-f.severity, -f.confidence, f.path))
+    for f in ordered[:CONSOLE_FINDINGS]:
+        print(f"\n[{SEVERITY_RU[f.severity]} {f.confidence}%] {f.title}\n  {f.path}")
+        for r in f.reasons:
+            print(f"  - {r}")
+    if len(ordered) > CONSOLE_FINDINGS:
+        print(f"\n… и ещё {len(ordered) - CONSOLE_FINDINGS} находок — см. отчёт")
+    if not ordered:
+        print("Угроз не найдено.")
+    html_path, json_path = report.write_reports(result, data / "reports")
+    print(f"\nОтчёт: {html_path}\nJSON:  {json_path}")
+    return 1 if result.findings else 0
+
+
+def merge(result, extra) -> None:
+    """Добавить результат проверки автозапуска к результату сканера файлов."""
+    result.findings += extra.findings
+    result.skipped += extra.skipped
+    result.inventory.update(extra.inventory)
+    result.stats.update({k: v for k, v in extra.stats.items() if k.startswith("autoruns")})
+    result.stats["findings"], result.stats["skipped"] = len(result.findings), len(result.skipped)
+    result.finished = extra.finished
+
+
+def autoruns_summary(result) -> str:
+    inv = result.inventory.get("autoruns", [])
+    other = sum(1 for i in inv if not i["ms"])
+    return (f"Автозапуск: записей {len(inv)} (не Microsoft: {other}), файлов проверено "
+            f"{result.stats.get('autoruns_files', 0)}")
+
+
+def cmd_autoruns(args, data: Path, settings: config.Settings, db: Database) -> int:
+    engine, warnings, admin = prepare(data, db)
+    result = run_autoruns(db, engine, args, settings)
+    result.info = {"Доступ": "администратор" if admin else "обычный пользователь", **db_info(db, engine),
+                   "warnings": warnings}
+    dur = (result.finished - result.started).total_seconds()
+    print(f"Готово за {dur:.0f} с. {autoruns_summary(result)}, не удалось проверить {len(result.skipped)}")
+    return output(result, data)
+
+
+def cmd_scan(args, data: Path, settings: config.Settings, db: Database) -> int:
+    engine, warnings, admin = prepare(data, db)
 
     if args.cmd == "quick":
         targets, quick = files.quick_targets(), True
@@ -85,40 +148,27 @@ def cmd_scan(args, data: Path, settings: config.Settings, db: Database) -> int:
         result = files.scan(targets, db=db, yara_engine=engine, profile=args.cmd, quick_filter=quick,
                             max_size=max_size, workers=workers, use_cache=not args.no_cache,
                             exclude=[str(data)], progress=print_progress, locked=locked)
+        sys.stderr.write("\n")
+        if args.cmd != "scan" and not result.interrupted:   # быстрая и полная проверки включают автозапуск
+            merge(result, run_autoruns(db, engine, args, settings, locked))
     finally:
         if snapshots:
             snapshots.close()
         if raw:
             raw.close()
-    sys.stderr.write("\n")
     for e in snapshots.errors if snapshots else []:
         warnings.append(f"Теневая копия не создана ({e}) — занятые файлы прочитаны напрямую через MFT.")
         print("! " + warnings[-1], file=sys.stderr)
-    result.info = {"Доступ": access, "Хешей в базе": db.hash_count(), "Сертификатов в блок-листе": db.cert_count(),
-                   "Версия правил YARA": engine.version,
-                   "Файлы правил": ", ".join(engine.files) or "нет",
-                   "Обновление MalwareBazaar (полное)": db.get_meta("mb_full_at", "никогда"),
-                   "Обновление MalwareBazaar (свежее)": db.get_meta("mb_recent_at", "никогда"),
-                   "Обновление YARA Forge": db.get_meta("yara_at", "никогда"),
-                   "warnings": warnings}
+    result.info = {"Доступ": access, **db_info(db, engine), "warnings": warnings}
 
     s = result.stats
     dur = (result.finished - result.started).total_seconds()
     print(f"Готово за {dur:.0f} с: файлов {s.get('files', 0)}, проверено {s.get('scanned', 0)}, "
           f"из кэша {s.get('cached', 0)}, не удалось проверить {s.get('skipped', 0)}"
           + (" — ПРЕРВАНО" if result.interrupted else ""))
-    ordered = sorted(result.findings, key=lambda f: (-f.severity, -f.confidence, f.path))
-    for f in ordered[:CONSOLE_FINDINGS]:
-        print(f"\n[{SEVERITY_RU[f.severity]} {f.confidence}%] {f.title}\n  {f.path}")
-        for r in f.reasons:
-            print(f"  - {r}")
-    if len(ordered) > CONSOLE_FINDINGS:
-        print(f"\n… и ещё {len(ordered) - CONSOLE_FINDINGS} находок — см. отчёт")
-    if not ordered:
-        print("Угроз не найдено.")
-    html_path, json_path = report.write_reports(result, data / "reports")
-    print(f"\nОтчёт: {html_path}\nJSON:  {json_path}")
-    return 1 if result.findings else 0
+    if "autoruns" in result.inventory:
+        print(autoruns_summary(result))
+    return output(result, data)
 
 
 def cmd_update(args, data: Path, settings: config.Settings, db: Database) -> int:
@@ -220,6 +270,10 @@ def main(argv: list[str] | None = None) -> int:
     p = sub.add_parser("scan", help="проверить указанные файлы/папки (все типы файлов)")
     p.add_argument("paths", nargs="+")
     scan_opts(p)
+    p = sub.add_parser("autoruns", help="проверить автозапуск: Run, службы, драйверы, задачи, WMI, IFEO, LSA…")
+    p.add_argument("--workers", type=int, help="число потоков")
+    p.add_argument("--max-size", type=int, help="лимит размера файла, МБ")
+    p.add_argument("--no-cache", action="store_true", help="перепроверить файлы, игнорируя кэш")
     u = sub.add_parser("update", help="обновить базы")
     u.add_argument("--key", help="Auth-Key abuse.ch (сохраняется в настройках)")
     u.add_argument("--full", action="store_true", help="принудительно скачать полный дамп MalwareBazaar")
@@ -239,7 +293,7 @@ def main(argv: list[str] | None = None) -> int:
     setup_logging(data, args.verbose)
     settings = config.load_settings(data)
     db = Database(data / "av.db")
-    handler = {"quick": cmd_scan, "full": cmd_scan, "scan": cmd_scan,
+    handler = {"quick": cmd_scan, "full": cmd_scan, "scan": cmd_scan, "autoruns": cmd_autoruns,
                "update": cmd_update, "allow": cmd_allow, "info": cmd_info}[args.cmd]
     try:
         return handler(args, data, settings, db)

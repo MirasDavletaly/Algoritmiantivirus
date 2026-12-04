@@ -198,6 +198,9 @@ class Outcome:
     size: int = 0
     stream: bool = False                                  # результат по потоку ADS, а не по файлу
     streams: list = field(default_factory=list)           # ADS, найденные у открытого файла
+    sha256: bytes = b""                                   # заполнены, если файл прочитан (для автозапуска и отчёта)
+    md5: bytes = b""
+    analysis: dict | None = None
 
 
 def file_key(st: os.stat_result) -> bytes | None:
@@ -234,8 +237,9 @@ class FileScanner:
     """Проверка одного файла или папки. Потокобезопасна; никогда не бросает исключений наружу."""
 
     def __init__(self, db: Database, yara_engine: YaraEngine, *, quick_filter: bool,
-                 max_size: int, use_cache: bool, locked: LockedReader | None = None):
+                 max_size: int, use_cache: bool, locked: LockedReader | None = None, dedup_links: bool = True):
         self.db, self.yara = db, yara_engine
+        self.dedup_links = dedup_links   # False — жёсткие ссылки не пропускаются (автозапуск проверяет файлы поштучно)
         self.quick_filter, self.max_size, self.use_cache = quick_filter, max_size, use_cache
         self.locked = locked
         self.ver = f"{yara_engine.version}-{ANALYZER_VERSION}"
@@ -284,7 +288,7 @@ class FileScanner:
             with open_shared(path) as f:
                 fst = os.fstat(f.fileno())
                 fkey = file_key(fst)
-                if fkey and fst.st_nlink > 1:            # жёсткие ссылки (WinSxS ↔ System32) — один раз
+                if fkey and fst.st_nlink > 1 and self.dedup_links:            # жёсткие ссылки (WinSxS ↔ System32) — один раз
                     with self._lock:
                         if fkey in self._links_seen:
                             return Outcome("duplicate")
@@ -384,7 +388,7 @@ class FileScanner:
         c = self.db.cache_get(fkey)
         if not (c and c.size == size and c.mtime == mtime and c.ver == self.ver):
             return None
-        out = self._verdict(shown, c.sha256, c.md5, json.loads(c.analysis))
+        out = self.verdict(shown, c.sha256, c.md5, json.loads(c.analysis))
         if out.kind == "scanned":
             out.kind = "cached"
         return out
@@ -405,7 +409,7 @@ class FileScanner:
 
     def _finish(self, shown: str, res: tuple, fkey: bytes | None, size: int, mtime: int) -> Outcome:
         sha256, md5, analysis, partial = res
-        out = self._verdict(shown, sha256, md5, analysis)
+        out = self.verdict(shown, sha256, md5, analysis)
         out.size = size
         if partial:
             out.skipped = Skipped(shown, partial)
@@ -435,12 +439,14 @@ class FileScanner:
             pe["trust"] = trust.verify(path, handle) if handle is not None else dict(trust.UNCHECKED)
         return sha256, md5, {"yara": hits, "pe": pe}, partial
 
-    def _verdict(self, shown: str, sha256: bytes, md5: bytes, analysis: dict) -> Outcome:
+    def verdict(self, shown: str, sha256: bytes, md5: bytes, analysis: dict, extra=(), forced=()) -> Outcome:
+        """Вердикт по уже посчитанному анализу (extra/forced — см. verdict.file_verdict)."""
         if sha256 in self.allowed:
-            return Outcome("allowed")
+            return Outcome("allowed", sha256=sha256, md5=md5, analysis=analysis)
         t = (analysis.get("pe") or {}).get("trust")
         cert = self.db.lookup_cert(t["leaf_sha1"], t["leaf_sha256"]) if t and t["leaf_sha1"] else None
-        return Outcome(finding=file_verdict(shown, sha256, md5, self.db.lookup_hash(sha256, md5), analysis, cert))
+        finding = file_verdict(shown, sha256, md5, self.db.lookup_hash(sha256, md5), analysis, cert, extra, forced)
+        return Outcome(finding=finding, sha256=sha256, md5=md5, analysis=analysis)
 
 
 def hash_file(path: str) -> tuple[bytes, bytes]:

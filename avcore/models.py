@@ -55,6 +55,7 @@ class ScanResult:
     skipped: list[Skipped] = field(default_factory=list)
     stats: dict = field(default_factory=dict)
     info: dict = field(default_factory=dict)   # версии баз и т.п.
+    inventory: dict = field(default_factory=dict)   # перечни объектов без находок, например {"autoruns": [...]}
     interrupted: bool = False
 
     def to_dict(self) -> dict:

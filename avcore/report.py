@@ -17,7 +17,9 @@ STAT_RU = {
     "skipped": "Не удалось проверить", "findings": "Находок", "bytes": "Прочитано байт",
     "dirs": "Папок", "streams": "Альтернативных потоков NTFS (ADS)",
     "locked": "Занятых файлов прочитано (теневая копия / MFT)",
+    "autoruns": "Записей автозапуска", "autoruns_files": "Файлов автозапуска проверено",
 }
+SEV_RANK = {v: k for k, v in SEVERITY_RU.items()}
 SKIPPED_SHOWN = 300
 
 CSS = """
@@ -32,7 +34,26 @@ td,th{padding:6px 12px;border-bottom:1px solid #e3e6ea;text-align:left;vertical-
 ul{margin:6px 0 6px 18px;padding:0} .ok{color:#2b8a3e;font-weight:600}
 details{background:#fff;border:1px solid #e3e6ea;border-radius:6px;padding:6px 12px;margin:6px 0}
 .warn{background:#fff4e6;border:1px solid #ffc078;border-radius:6px;padding:8px 12px}
+table.inv{width:100%;font-size:13px} table.inv td{max-width:380px}
 """
+
+
+def autoruns_table(rows: list[dict]) -> str:
+    e = escape
+    out = ["<table class='inv'><tr><th>Категория</th><th>Где / имя</th><th>Что запускается</th>"
+           "<th>Подпись</th><th>Вердикт</th></tr>"]
+    for i in rows:
+        user = f" <span class='meta'>[{e(i['user'])}]</span>" if i["user"] else ""
+        note = f"<br><span class='meta'>{e(i['note'])}</span>" if i["note"] else ""
+        state = ", ".join(x for x in (i["status"], "" if i["enabled"] else "отключено") if x)
+        state = f"<br><span class='meta'>{e(state)}</span>" if state else ""
+        sha = f"<br><span class='meta'>SHA-256 {i['sha256'][:16]}…</span>" if i["sha256"] else ""
+        verdict = f"<b>{e(i['verdict'])}</b>" if i["verdict"] else ("ок" if i["exists"] else "—")
+        out.append(f"<tr><td>{e(i['category'])}</td><td class='path'>{e(i['location'])}<br><b>{e(i['name'])}</b>{user}</td>"
+                   f"<td class='path'>{e(i['command'])}{note}</td><td>{e(i['signature'] or '—')}{state}{sha}</td>"
+                   f"<td>{verdict}</td></tr>")
+    out.append("</table>")
+    return "\n".join(out)
 
 
 def render_html(r: ScanResult) -> str:
@@ -65,6 +86,16 @@ def render_html(r: ScanResult) -> str:
         action = {"quarantine": "рекомендуется карантин (после вашего подтверждения)",
                   "review": "проверьте вручную"}.get(f.action, f.action)
         out.append(f"<div class='meta'>Действие: {e(action)}</div></div>")
+
+    inv = r.inventory.get("autoruns")
+    if inv is not None:
+        other = sorted((i for i in inv if not i["ms"]),
+                       key=lambda i: (-SEV_RANK.get(i["verdict"], -1), i["category"], i["name"].lower()))
+        ms = [i for i in inv if i["ms"]]
+        out.append(f"<h2>Автозапуск ({len(inv)})</h2><p class='meta'>Ниже — записи, файлы которых не подписаны "
+                   f"Microsoft ({len(other)}). Записи с кодом Microsoft ({len(ms)}) свёрнуты в конце раздела.</p>")
+        out.append(autoruns_table(other))
+        out.append(f"<details><summary>Код Microsoft — {len(ms)}</summary>{autoruns_table(ms)}</details>")
 
     out.append("<h2>Статистика</h2><table>")
     for k, v in r.stats.items():
