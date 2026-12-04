@@ -32,6 +32,7 @@ Cross-view = одна проверка, два бэкенда данных:
 | Код в памяти | ntdll/kernelbase/kernel32/sechost/advapi32/amsi в процессе | файл на диске (с поправками адресов); частные страницы — QueryWorkingSetEx | — |
 | Модули | список загрузчика (PEB) | образы MEM_IMAGE в адресном пространстве | — |
 | Службы, задачи | SCM, Планировщик (COM) | разделы реестра Services, TaskCache\Tree, файлы System32\Tasks | реестр с диска |
+| Разделы диска | IOCTL_DISK_GET_DRIVE_LAYOUT_EX | MBR/GPT с `\\.\PhysicalDriveN` (основная и резервная GPT, CRC) | то же |
 | Подпись | WinVerifyTrust + каталоги | — | signify + индекс CatRoot целевой системы |
 
 Офлайн-режим = тот же движок с офлайн-бэкендами и корнем целевой системы (`E:\`). Он же сканирует диск
@@ -41,7 +42,7 @@ Cross-view = одна проверка, два бэкенда данных:
 
 ```
 avcore/  models, winapi (+привилегии, ADS), db, hashing, signatures, updater, trust, pe_heuristics, vss,
-         rawdisk, registry, hive (кусты с диска), cmdline (разбор команд), files, persistence (автозапуск), processes (процессы, модули), memory (чтение памяти), drivers (драйверы ядра, LOLDrivers), crossview (руткит-скан), boot, network,
+         rawdisk, registry, hive (кусты с диска), cmdline (разбор команд), files, persistence (автозапуск), processes (процессы, модули), memory (чтение памяти), drivers (драйверы ядра, LOLDrivers), crossview (руткит-скан), boot (MBR/GPT/VBR, ESP, UEFI), network,
          etw, realtime, quarantine, offline, report, config
 cli.py   gui/   rules/   testkit/   tests/   winpe/   driver/ (необязательно)
 ```
@@ -68,6 +69,14 @@ Stdlib: sqlite3, hashlib, ctypes, concurrent.futures, struct/zlib, urllib, html,
   (уязвимые драйверы подписаны, часто WHQL), +20, если загружен. Сверка по SHA-256/MD5 файла и SHA-256
   Authentihash (только для загруженных драйверов). Проверки внутри ядра (SSDT/IRP, callbacks, скрытые драйверы) —
   только собственным драйвером, этап 15.
+- Загрузочные области: код MBR и VBR (сектор 0 + IPL) сравнивается с эталоном из файлов этой же Windows
+  (bootsect.exe, vdsutil.dll, untfs.dll…), а не с жёстко зашитыми хешами. Чужой код MBR/VBR — +60/+50, только
+  если прошивка его выполняет (BIOS, активный раздел), иначе +30 (MBR) или запись в инвентаре. GPT: CRC и
+  совпадение с резервной копией (+40), раздел на диске, которого не показывает Windows (+60), данные перед
+  первым разделом (+30/+40). ESP: исполняемый файл без действительной подписи +60, посторонний в EFI\Microsoft
+  +40, по пути загрузчика (bootmgfw.efi, bootx64.efi) не от Microsoft +30, им началась текущая загрузка +20;
+  подписи Microsoft и стороннего центра UEFI Microsoft (shim) — норма. Secure Boot выключен — +30. Модуль
+  только читает диск.
 - Баллы эвристики: <30 чисто, 30–59 подозрительно (низкая), 60–79 подозрительно (высокая),
   ≥80 вероятно вредоносно. Хеш/YARA — отдельная шкала высокой уверенности.
 - Кэш: (серийник тома, FileID, размер, mtime) → хеши + результат YARA + версия правил.

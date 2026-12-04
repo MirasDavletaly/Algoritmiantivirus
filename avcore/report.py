@@ -23,6 +23,7 @@ STAT_RU = {
     "memory_bytes": "Байт памяти проверено YARA",
     "drivers": "Загруженных драйверов", "drivers_lol": "Из них в списке LOLDrivers",
     "crossview_hidden": "Скрытых объектов (cross-view)", "hooks_legit": "Перехватов из подписанных модулей (норма)",
+    "boot_areas": "Загрузочных областей и записей загрузки", "esp_files": "Файлов в разделе EFI",
 }
 SEV_RANK = {v: k for k, v in SEVERITY_RU.items()}
 SKIPPED_SHOWN = 300
@@ -117,6 +118,18 @@ def hooks_table(rows: list[dict]) -> str:
     return "\n".join(out)
 
 
+def plain_table(heads: list[str], keys: list[str], rows: list[dict]) -> str:
+    """Простая таблица инвентаря: первый столбец жирный, вердикт — жирный, если есть."""
+    e = escape
+    out = ["<table class='inv'><tr>" + "".join(f"<th>{e(h)}</th>" for h in heads) + "</tr>"]
+    for i in rows:
+        cells = [f"<b>{e(str(i[k]))}</b>" if n == 0 or (k == "verdict" and i[k]) else e(str(i[k]))
+                 for n, k in enumerate(keys)]
+        out.append("<tr>" + "".join(f"<td>{c}</td>" for c in cells) + "</tr>")
+    out.append("</table>")
+    return "\n".join(out)
+
+
 def render_html(r: ScanResult) -> str:
     e = escape
     out = [f"<!DOCTYPE html><html lang='ru'><head><meta charset='utf-8'><title>Отчёт: {e(r.profile)}</title>"
@@ -181,6 +194,21 @@ def render_html(r: ScanResult) -> str:
                    f"сторонних производителей, проверенные Microsoft, а не код Windows.</p>")
         out.append(drivers_table(other))
         out.append(f"<details><summary>Драйверы Windows — {len(ms)}</summary>{drivers_table(ms)}</details>")
+
+    rows = r.inventory.get("boot")
+    if rows is not None:
+        esp = r.inventory.get("esp", [])
+        out.append("<h2>Загрузочные области</h2><p class='meta'>Код, который выполняется до Windows: MBR, загрузочная "
+                   "запись тома (VBR), раздел EFI и записи загрузки UEFI. Коды MBR и VBR сравниваются с эталоном из "
+                   "файлов этой же Windows; таблица разделов на диске — с тем, что показывает Windows. Секторы "
+                   "читаются на уровне диска: буткит, перехватывающий чтение диска в ядре, может отдать чистую "
+                   "копию — против него нужна проверка с загрузочного носителя.</p>")
+        out.append(plain_table(["Область", "Что найдено", "Состояние", "Вердикт"],
+                               ["area", "details", "state", "verdict"], rows))
+        if esp:
+            out.append(f"<details><summary>Файлы раздела EFI — {len(esp)}</summary>" + plain_table(
+                ["Файл", "Тип", "Подпись", "Запись загрузки", "Вердикт"],
+                ["path", "kind", "signature", "boot", "verdict"], esp) + "</details>")
 
     rows = r.inventory.get("crossview")
     if rows is not None:

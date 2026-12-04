@@ -10,7 +10,7 @@ import sys
 from collections import Counter
 from pathlib import Path
 
-from avcore import config, crossview, drivers, files, persistence, processes, rawdisk, report, updater, vss
+from avcore import boot, config, crossview, drivers, files, persistence, processes, rawdisk, report, updater, vss
 from avcore.db import Database
 from avcore.models import SEVERITY_RU
 from avcore.signatures import YaraEngine
@@ -97,6 +97,12 @@ def run_rootkit(db: Database, engine: YaraEngine, args, settings: config.Setting
                           workers=args.workers or settings.worker_count(), use_cache=not args.no_cache)
 
 
+def run_boot(db: Database, engine: YaraEngine, args, settings: config.Settings):
+    sys.stderr.write("Проверка загрузочных областей (MBR, GPT, VBR, раздел EFI, записи загрузки UEFI)…\n")
+    return boot.scan(db, engine, max_size=(args.max_size or settings.max_file_size_mb) * 2**20,
+                     use_cache=not args.no_cache)
+
+
 def output(result, data: Path) -> int:
     """Итоги в консоль + отчёты HTML/JSON. Код выхода: 1 — есть находки."""
     ordered = sorted(result.findings, key=lambda f: (-f.severity, -f.confidence, f.path))
@@ -151,6 +157,25 @@ def rootkit_summary(result) -> str:
     skipped = [r["check"] for r in rows if r["status"].startswith(("не проверено", "ошибка"))]
     return (f"Cross-view: сравнений {len(rows) - len(skipped)}, скрытых объектов {hidden}"
             + (f"; не выполнено: {', '.join(skipped)}" if skipped else ""))
+
+
+def boot_summary(result) -> str:
+    s, info = result.stats, result.info
+    return (f"Загрузка: прошивка {info.get('Тип прошивки', '?')}, Secure Boot {info.get('Secure Boot', '?')}, "
+            f"областей проверено {s.get('boot_areas', 0)}, файлов в разделе EFI {s.get('esp_files', 0)}")
+
+
+def cmd_boot(args, data: Path, settings: config.Settings, db: Database) -> int:
+    engine, warnings, admin = prepare(data, db)
+    if not admin:
+        warnings.append("Без прав администратора проверяются только тип прошивки, Secure Boot и разметка дисков "
+                        "по данным Windows: MBR, GPT, VBR, раздел EFI и записи загрузки UEFI не читаются.")
+        print("! " + warnings[-1], file=sys.stderr)
+    result = run_boot(db, engine, args, settings)
+    result.info = {"Доступ": "администратор" if admin else "обычный пользователь", **db_info(db, engine),
+                   **result.info, "warnings": warnings}
+    print(f"{boot_summary(result)}, не удалось проверить {len(result.skipped)}")
+    return output(result, data)
 
 
 def cmd_rootkit(args, data: Path, settings: config.Settings, db: Database) -> int:
@@ -233,10 +258,11 @@ def cmd_scan(args, data: Path, settings: config.Settings, db: Database) -> int:
                             max_size=max_size, workers=workers, use_cache=not args.no_cache,
                             exclude=[str(data)], progress=print_progress, locked=locked)
         sys.stderr.write("\n")
-        if args.cmd != "scan" and not result.interrupted:   # быстрая и полная: + автозапуск, процессы, драйверы
+        if args.cmd != "scan" and not result.interrupted:   # быстрая и полная: + автозапуск, процессы, драйверы, загрузка
             merge(result, run_autoruns(db, engine, args, settings, locked))
             merge(result, run_processes(db, engine, args, settings))
             merge(result, run_drivers(db, engine, args, settings))
+            merge(result, run_boot(db, engine, args, settings))
             if args.cmd == "full":
                 merge(result, run_rootkit(db, engine, args, settings))
     finally:
@@ -260,6 +286,8 @@ def cmd_scan(args, data: Path, settings: config.Settings, db: Database) -> int:
         print(processes_summary(result))
     if "drivers" in result.inventory:
         print(drivers_summary(result))
+    if "boot" in result.inventory:
+        print(boot_summary(result))
     if "crossview" in result.inventory:
         print(rootkit_summary(result))
     return output(result, data)
@@ -392,6 +420,10 @@ def main(argv: list[str] | None = None) -> int:
     p.add_argument("--workers", type=int, help="число потоков")
     p.add_argument("--max-size", type=int, help="лимит размера файла, МБ")
     p.add_argument("--no-cache", action="store_true", help="перепроверить файлы, игнорируя кэш")
+    p = sub.add_parser("boot", help="проверить загрузочные области: MBR, GPT, VBR, раздел EFI, записи загрузки UEFI, "
+                                    "Secure Boot (буткиты)")
+    p.add_argument("--max-size", type=int, help="лимит размера файла, МБ")
+    p.add_argument("--no-cache", action="store_true", help="перепроверить файлы, игнорируя кэш")
     u = sub.add_parser("update", help="обновить базы")
     u.add_argument("--key", help="Auth-Key abuse.ch (сохраняется в настройках)")
     u.add_argument("--full", action="store_true", help="принудительно скачать полный дамп MalwareBazaar")
@@ -412,7 +444,7 @@ def main(argv: list[str] | None = None) -> int:
     settings = config.load_settings(data)
     db = Database(data / "av.db")
     handler = {"quick": cmd_scan, "full": cmd_scan, "scan": cmd_scan, "autoruns": cmd_autoruns, "memory": cmd_memory,
-               "drivers": cmd_drivers, "rootkit": cmd_rootkit, "update": cmd_update, "allow": cmd_allow, "info": cmd_info}[args.cmd]
+               "drivers": cmd_drivers, "rootkit": cmd_rootkit, "boot": cmd_boot, "update": cmd_update, "allow": cmd_allow, "info": cmd_info}[args.cmd]
     try:
         return handler(args, data, settings, db)
     except Exception:
