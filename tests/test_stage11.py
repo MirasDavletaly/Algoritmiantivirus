@@ -147,6 +147,31 @@ def test_locked_file_is_copied_not_lost(qenv):
         assert "не удалялся" in q.restore(r.id)
 
 
+@pytest.mark.skipif(not is_admin(), reason="чтение занятого файла через MFT и удаление при перезагрузке — администратор")
+def test_exclusively_locked_file_via_mft(qenv, monkeypatch):
+    """С SeBackupPrivilege занятый без общего доступа файл открывается и так; путь через MFT — для того, что не
+    открывается никак (кусты реестра, файлы, запертые драйвером), поэтому обычное открытие здесь «отказывает»."""
+    from avcore.winapi import GENERIC_READ, INVALID_HANDLE_VALUE, OPEN_EXISTING, kernel32
+
+    def busy(path):
+        raise OSError(13, "файл занят", path, 32)
+    monkeypatch.setattr(Q, "open_shared", busy)
+    q, db, tmp = qenv
+    path = tmp / "locked.bin"
+    content = os.urandom(70_000)
+    path.write_bytes(content)
+    h = kernel32.CreateFileW(str(path), GENERIC_READ, 0, None, OPEN_EXISTING, 0, None)   # без общего доступа
+    assert h != INVALID_HANDLE_VALUE
+    try:
+        r = q.add_file(str(path), "тест")
+    finally:
+        kernel32.CloseHandle(h)
+    assert r.state == "pending_reboot" and json.loads(db.q_get(r.id)["detail"])["read_via"] == "mft"
+    (tmp / "out").mkdir()
+    q.restore(r.id, to=str(tmp / "out"))
+    assert (tmp / "out" / "locked.bin").read_bytes() == content
+
+
 def test_kill_process_holding_file(qenv, monkeypatch):
     q, _, tmp = qenv
     path = tmp / "agent.exe"

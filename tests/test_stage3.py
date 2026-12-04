@@ -48,14 +48,7 @@ def lock_exclusive(path):
 
 
 def flush_volume(path):
-    """Сбросить кэш тома на диск (от администратора): сырое чтение MFT видит диск, а не кэш, — без этого
-    только что созданный файл может ещё не попасть в MFT на диске. Данные не меняются, только дописываются."""
-    import ctypes
-    h = winapi.open_handle(rf"\\.\{str(path)[:2]}", GENERIC_READ | 0x40000000)
-    try:
-        assert ctypes.WinDLL("kernel32").FlushFileBuffers(ctypes.c_void_p(h))
-    finally:
-        kernel32.CloseHandle(h)
+    assert winapi.flush_volume(str(path))
 
 
 def test_split_stream():

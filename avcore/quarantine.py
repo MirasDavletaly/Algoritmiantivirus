@@ -30,7 +30,7 @@ from cryptography.hazmat.primitives.ciphers.aead import AESGCM
 from . import cmdline, files, persistence as P, trust
 from .db import Database
 from .rawdisk import RawReader
-from .winapi import is_admin, kernel32, open_shared, split_stream
+from .winapi import flush_volume, is_admin, kernel32, open_shared, split_stream
 
 log = logging.getLogger(__name__)
 
@@ -194,6 +194,7 @@ class Quarantine:
             if getattr(e, "winerror", 0) not in (files.ERROR_SHARING_VIOLATION, files.ERROR_LOCK_VIOLATION) or not is_admin():
                 raise QuarantineError(f"файл не прочитан: {files.skip_reason(e)}") from None
             try:
+                flush_volume(path)
                 data = RawReader().read(path, RAW_LIMIT)
             except OSError as e2:
                 raise QuarantineError(f"файл занят и не прочитан через MFT: {e2}") from None

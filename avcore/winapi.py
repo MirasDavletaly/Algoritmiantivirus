@@ -56,6 +56,19 @@ def open_handle(path: str, access: int, flags: int = 0) -> int:
     return handle
 
 
+def flush_volume(path: str) -> bool:
+    """Сбросить кэш тома на диск (от администратора): сырое чтение MFT видит диск, а не кэш, — без этого недавно
+    записанный файл может ещё не попасть на диск. Данные не меняются, только дописываются."""
+    try:
+        h = open_handle("\\\\.\\" + volume_root(path).rstrip("\\"), GENERIC_READ | 0x40000000)
+    except OSError:
+        return False
+    try:
+        return bool(kernel32.FlushFileBuffers(wintypes.HANDLE(h)))
+    finally:
+        kernel32.CloseHandle(h)
+
+
 def open_shared(path: str, flags: int = FILE_FLAG_SEQUENTIAL_SCAN):
     """Открыть файл только на чтение, разрешив другим процессам писать, переименовывать и удалять его.
 
