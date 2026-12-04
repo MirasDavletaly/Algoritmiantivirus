@@ -10,10 +10,10 @@ import sys
 from collections import Counter
 from pathlib import Path
 
-from avcore import (boot, config, crossview, drivers, files, network, offline, persistence, processes, rawdisk, report,
-                    updater, vss)
+from avcore import (boot, config, crossview, drivers, files, network, offline, persistence, processes, quarantine,
+                    rawdisk, report, restorepoint, updater, vss)
 from avcore.db import Database
-from avcore.models import SEVERITY_RU
+from avcore.models import SEVERITY_RU, Severity
 from avcore.signatures import YaraEngine
 from avcore.winapi import enable_privilege, is_admin
 
@@ -125,6 +125,8 @@ def output(result, data: Path) -> int:
         print(f"\n… и ещё {len(ordered) - CONSOLE_FINDINGS} находок — см. отчёт")
     if not ordered:
         print("Угроз не найдено.")
+    else:
+        print("\nЛечение: avscan quarantine report — спросит про каждую находку; всё можно вернуть (restore).")
     html_path, json_path = report.write_reports(result, data / "reports")
     print(f"\nОтчёт: {html_path}\nJSON:  {json_path}")
     return 1 if result.findings else 0
@@ -475,6 +477,137 @@ def cmd_allow(args, data: Path, settings: config.Settings, db: Database) -> int:
     return 0
 
 
+QSTATE = {"quarantined": "в карантине", "pending_reboot": "удалится при перезагрузке",
+          "copied": "копия есть, оригинал на месте", "restored": "восстановлен", "deleted": "удалён навсегда",
+          "copying": "не завершено"}
+QKIND = {"file": "файл", "regvalue": "значение реестра", "service": "служба", "task": "задача"}
+
+
+def ask(question: str, yes: bool) -> bool:
+    """Подтверждение пользователя; --yes — согласие, данное заранее."""
+    if yes:
+        print(f"{question} — да (--yes)")
+        return True
+    try:
+        return input(f"{question} [д/н]: ").strip().lower() in ("д", "да", "y", "yes")
+    except EOFError:
+        return False
+
+
+def cure_plan(findings: list[dict]) -> tuple[list[tuple[dict, str]], list[tuple[dict, str]]]:
+    """Находки отчёта → ([(находка, «entry» | «file»)] — что можно сделать, [(находка, почему только вручную)]).
+    Сначала отключаются записи автозапуска, потом файлы — чтобы запись не запустила файл снова."""
+    rank = {s.name: s for s in Severity}
+    entries, filelist, manual = [], [], []
+    for f in sorted(findings, key=lambda f: -rank.get(f["severity"], 0)):
+        plan = quarantine.entry_plan(f["evidence"]) if f["module"] == "autoruns" else None
+        if isinstance(plan, tuple):
+            entries.append((f, "entry"))
+        exists = os.path.isfile(files.to_long(f["path"])) if os.path.isabs(f["path"]) else False
+        if f["action"] == "quarantine" and exists and not (isinstance(plan, tuple) and plan[0] == "file"):
+            filelist.append((f, "file"))
+        elif not isinstance(plan, tuple):
+            manual.append((f, plan if isinstance(plan, str) else
+                           "файла уже нет" if f["action"] == "quarantine" else
+                           "требует ручной проверки: карантин предлагается только для файлов, опасных сами по себе"))
+    return entries + filelist, manual
+
+
+def restore_point(args) -> bool:
+    """Точка восстановления перед первым изменением → продолжать ли."""
+    if args.no_restore_point:
+        print("Точка восстановления не создаётся (--no-restore-point).")
+        return True
+    print("Создание точки восстановления Windows…")
+    ok, msg = restorepoint.create("Антивирус: перед лечением")
+    print(("Точка восстановления: " if ok else "! Точка восстановления не создана: ") + msg)
+    return ok or ask("Продолжить без точки восстановления? Всё, что попадёт в карантин, можно вернуть командой "
+                     "avscan quarantine restore.", args.yes)
+
+
+def cmd_quarantine(args, data: Path, settings: config.Settings, db: Database) -> int:
+    import json
+    q = quarantine.Quarantine(data, db)
+    if args.action == "list":
+        rows = q.items()
+        for r in rows:
+            name = f" → {r['name']}" if r["name"] else ""
+            print(f"№{r['id']:<4} {QSTATE.get(r['state'], r['state']):<30} {r['added'].replace('T', ' ')}  "
+                  f"{QKIND.get(r['kind'], r['kind'])}: {r['original']}{name}\n       {r['reason'].splitlines()[0][:150]}")
+        if not rows:
+            print("Карантин пуст.")
+        return 0
+    if args.action in ("restore", "delete"):
+        try:
+            ids = [int(x.lstrip("№#")) for x in args.targets]
+        except ValueError:
+            print("Укажите номера из avscan quarantine list.", file=sys.stderr)
+            return 2
+        failed = not ids
+        for qid in ids:
+            try:
+                if args.action == "restore":
+                    print(f"№{qid}: {q.restore(qid, args.to, args.overwrite, args.allow)}")
+                elif ask(f"Удалить №{qid} из карантина навсегда? Вернуть будет нельзя.", args.yes):
+                    print(q.forget(qid))
+            except quarantine.QuarantineError as e:
+                print(f"№{qid}: {e}", file=sys.stderr)
+                failed = True
+        return 2 if failed else 0
+
+    if args.action == "add":
+        if not args.targets:
+            print("Укажите файлы.", file=sys.stderr)
+            return 2
+        todo = [({"title": "Помещён в карантин вручную", "path": os.path.abspath(p), "severity": "INFO",
+                  "reasons": ["файл выбрал пользователь"], "evidence": {}}, "file") for p in args.targets]
+        manual = []
+    else:
+        reports = sorted((data / "reports").glob("scan-*.json"), key=lambda p: p.stat().st_mtime)
+        path = Path(args.targets[0]) if args.targets else (reports[-1] if reports else None)
+        if path is None:
+            print("Отчётов нет — сначала проверка (avscan quick).", file=sys.stderr)
+            return 2
+        findings = json.loads(path.read_text(encoding="utf-8"))["findings"]
+        todo, manual = cure_plan(findings)
+        print(f"Отчёт: {path}\nНаходок: {len(findings)}; можно отключить или поместить в карантин: {len(todo)}; "
+              f"только вручную: {len(manual)}")
+
+    def kill(procs) -> bool:
+        if args.kill or args.yes:
+            return args.kill
+        return ask("Файл занят процессом: " + ", ".join(f"{n} (PID {p})" for p, n in procs) + ". Завершить его?", False)
+
+    point, done, failed = None, 0, 0
+    for f, how in todo:
+        sev = SEVERITY_RU[Severity[f["severity"]]]
+        print(f"\n[{sev}] {f['title']}\n  {f['path']}")
+        for r in f["reasons"][:5]:
+            print(f"  - {r}")
+        if not ask("Отключить запись автозапуска?" if how == "entry" else "Поместить файл в карантин?", args.yes):
+            continue
+        if point is None:
+            point = restore_point(args)
+        if not point:
+            print("Отменено: без точки восстановления ничего не меняется.")
+            return 2
+        reason = "\n".join([f["title"], *f["reasons"]])
+        try:
+            r = q.add_entry(f["evidence"], f["path"], reason, kill) if how == "entry" else q.add_file(f["path"], reason, kill)
+            print(f"  → №{r.id}: {r.message}")
+            done += 1
+        except quarantine.QuarantineError as e:
+            print(f"  ! не выполнено: {e}", file=sys.stderr)
+            failed += 1
+    if manual:
+        print("\nТолько вручную:")
+        for f, why in manual:
+            print(f"  [{SEVERITY_RU[Severity[f['severity']]]}] {f['title']} — {why}")
+    print(f"\nВыполнено: {done}, не выполнено: {failed}. Список: avscan quarantine list; вернуть: avscan quarantine "
+          f"restore №")
+    return 2 if failed else 0
+
+
 def cmd_info(args, data: Path, settings: config.Settings, db: Database) -> int:
     engine = YaraEngine([config.BUNDLED_RULES, data / "rules"], data / "rules.compiled")
     print(f"Папка данных:        {data}")
@@ -558,6 +691,17 @@ def main(argv: list[str] | None = None) -> int:
     a.add_argument("target", nargs="?", help="путь к файлу или SHA-256")
     a.add_argument("--note", help="комментарий")
     a.add_argument("--force", action="store_true", help="разрешить даже известное ВПО")
+    q = sub.add_parser("quarantine", help="карантин: поместить, вернуть, удалить; лечение по отчёту проверки")
+    q.add_argument("action", choices=("report", "add", "list", "restore", "delete"),
+                   help="report [ОТЧЁТ.json] — пройти находки отчёта (по умолчанию последнего); add ФАЙЛ… — файлы; "
+                        "list — содержимое; restore №… — вернуть; delete №… — удалить копию навсегда")
+    q.add_argument("targets", nargs="*", help="файлы, отчёт или номера")
+    q.add_argument("--yes", action="store_true", help="не спрашивать: согласие на всё предложенное")
+    q.add_argument("--kill", action="store_true", help="завершать процессы, запущенные из помещаемого файла")
+    q.add_argument("--no-restore-point", action="store_true", help="не создавать точку восстановления Windows")
+    q.add_argument("--to", help="restore: в эту папку, а не на прежнее место")
+    q.add_argument("--overwrite", action="store_true", help="restore: заменить существующий файл или значение")
+    q.add_argument("--allow", action="store_true", help="restore: добавить файл в разрешённые (ложное срабатывание)")
     sub.add_parser("info", help="состояние баз и настроек")
     args = ap.parse_args(argv)
 
@@ -568,7 +712,7 @@ def main(argv: list[str] | None = None) -> int:
     settings = config.load_settings(data)
     db = Database(data / "av.db")
     handler = {"quick": cmd_scan, "full": cmd_scan, "scan": cmd_scan, "autoruns": cmd_autoruns, "memory": cmd_memory,
-               "drivers": cmd_drivers, "rootkit": cmd_rootkit, "boot": cmd_boot, "network": cmd_network, "offline": cmd_offline, "update": cmd_update, "allow": cmd_allow, "info": cmd_info}[args.cmd]
+               "drivers": cmd_drivers, "rootkit": cmd_rootkit, "boot": cmd_boot, "network": cmd_network, "offline": cmd_offline, "update": cmd_update, "allow": cmd_allow, "quarantine": cmd_quarantine, "info": cmd_info}[args.cmd]
     try:
         return handler(args, data, settings, db)
     except Exception:

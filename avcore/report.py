@@ -174,7 +174,7 @@ def render_html(r: ScanResult) -> str:
             val = ", ".join(map(str, v)) if isinstance(v, list) else str(v)
             if val:
                 out.append(f"<div class='meta'>{e(k)}: <code>{e(val)}</code></div>")
-        action = {"quarantine": "рекомендуется карантин (после вашего подтверждения)",
+        action = {"quarantine": "рекомендуется карантин — после вашего подтверждения: avscan quarantine report",
                   "review": "проверьте вручную"}.get(f.action, f.action)
         out.append(f"<div class='meta'>Действие: {e(action)}</div></div>")
 

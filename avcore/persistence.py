@@ -808,7 +808,7 @@ def evaluate(entries: list[Entry], scanner: files.FileScanner, workers: int):
             head += [f"Файл не найден: {e.target}"] if e.target and not exists else []
             head += ["Запись отключена — сейчас не запускается; находка относится к самому файлу"] if not e.enabled else []
             finding.reasons[:0] = head
-            finding.evidence.update(location=e.location, command=e.command)
+            finding.evidence.update(location=e.location, command=e.command, category=e.category, name=e.name)
             findings.append(finding)
         inventory.append({
             "category": e.category, "location": e.location, "user": e.user, "name": e.name, "command": e.command,

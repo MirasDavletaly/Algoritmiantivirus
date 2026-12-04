@@ -15,6 +15,7 @@ dependencies = [
     "pywin32>=306",            # WMI: теневые копии (VSS)
     "psutil>=5.9",             # процессы: путь к файлу и пользователь
     "dissect.cim>=3.13,<4",    # офлайн: WMI-подписки из файлов репозитория. Лицензия AGPL-3.0 — см. README
+    "cryptography>=43,<47",    # карантин: AES-256-GCM
 ]
 
 [project.optional-dependencies]

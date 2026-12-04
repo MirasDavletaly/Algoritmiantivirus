@@ -45,6 +45,18 @@ CREATE TABLE IF NOT EXISTS badnet(  -- сетевые IOC: ThreatFox (abuse.ch),
     threat TEXT NOT NULL,             -- семейство ВПО и тип угрозы / номер записи SBL
     source TEXT NOT NULL              -- threatfox | spamhaus-drop
 ) WITHOUT ROWID;
+CREATE TABLE IF NOT EXISTS quarantine(  -- карантин: файлы (зашифрованная копия) и отключённые записи автозапуска
+    id INTEGER PRIMARY KEY,
+    kind TEXT NOT NULL,               -- file | regvalue | service | task
+    original TEXT NOT NULL,           -- путь файла | ключ реестра | имя службы | путь задачи
+    name TEXT NOT NULL,               -- имя значения реестра ('' для остальных)
+    sha256 BLOB,
+    size INTEGER,
+    detail TEXT NOT NULL,             -- JSON: атрибуты и время файла | тип и данные значения | прежний запуск службы
+    reason TEXT NOT NULL,             -- почему: заголовок находки и причины
+    added TEXT NOT NULL,
+    state TEXT NOT NULL               -- copying | quarantined | pending_reboot | copied | restored | deleted
+);
 CREATE TABLE IF NOT EXISTS allowhash(  -- разрешённые пользователем файлы (ложные срабатывания)
     sha256 BLOB PRIMARY KEY,
     note TEXT NOT NULL,
@@ -202,6 +214,33 @@ class Database:
 
     def net_count(self) -> int:
         return self._conn().execute("SELECT COUNT(*) FROM badnet").fetchone()[0]
+
+    # --- карантин
+    Q_COLS = ("id", "kind", "original", "name", "sha256", "size", "detail", "reason", "added", "state")
+
+    def q_add(self, kind: str, original: str, name: str, detail: str, reason: str, state: str,
+              sha256: bytes | None = None, size: int | None = None) -> int:
+        with self._conn() as c:
+            return c.execute("INSERT INTO quarantine(kind, original, name, sha256, size, detail, reason, added, state) "
+                             "VALUES(?, ?, ?, ?, ?, ?, ?, ?, ?)",
+                             (kind, original, name, sha256, size, detail, reason,
+                              datetime.now().isoformat(timespec="seconds"), state)).lastrowid
+
+    def q_update(self, qid: int, **fields) -> None:
+        with self._conn() as c:
+            c.execute(f"UPDATE quarantine SET {', '.join(f'{k}=?' for k in fields)} WHERE id=?", (*fields.values(), qid))
+
+    def q_get(self, qid: int) -> dict | None:
+        row = self._conn().execute(f"SELECT {', '.join(self.Q_COLS)} FROM quarantine WHERE id=?", (qid,)).fetchone()
+        return dict(zip(self.Q_COLS, row)) if row else None
+
+    def q_list(self) -> list[dict]:
+        return [dict(zip(self.Q_COLS, r)) for r in
+                self._conn().execute(f"SELECT {', '.join(self.Q_COLS)} FROM quarantine ORDER BY id").fetchall()]
+
+    def q_delete(self, qid: int) -> None:
+        with self._conn() as c:
+            c.execute("DELETE FROM quarantine WHERE id=?", (qid,))
 
     # --- разрешённые файлы: по точному содержимому, изменённый файл проверяется заново
     def allow_add(self, sha256: bytes, note: str) -> None:
