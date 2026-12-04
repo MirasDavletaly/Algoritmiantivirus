@@ -1,7 +1,8 @@
 """Папка данных программы и пользовательские настройки (settings.json)."""
 import json
 import os
-from dataclasses import asdict, dataclass, fields
+import sys
+from dataclasses import asdict, dataclass, field, fields
 from pathlib import Path
 
 # Встроенные правила лежат рядом с пакетом (в .exe путь поменяется — этап 14).
@@ -22,6 +23,8 @@ class Settings:
     yara_package: str = "core"     # core | extended | full (YARA Forge)
     max_file_size_mb: int = 128    # файлы больше — в «не проверено»
     workers: int = 0               # 0 = авто
+    monitor_folders: list = field(default_factory=list)   # монитор: свои папки (как «Документы»)
+    monitor_decoys: bool = True    # монитор: скрытые файлы-приманки для шифровальщиков в папках документов
 
     def worker_count(self) -> int:
         # libyara допускает не больше 32 одновременных сканов одним набором правил
@@ -42,3 +45,13 @@ def save_settings(directory: Path, settings: Settings) -> None:
     tmp = path.with_suffix(".tmp")
     tmp.write_text(json.dumps(asdict(settings), ensure_ascii=False, indent=2), encoding="utf-8")
     os.replace(tmp, path)
+
+
+def gui_command(*args: str) -> tuple[str, list[str]]:
+    """Как запустить окно (или монитор в трее — с --tray): (программа, аргументы). Собранный .exe — сам себя;
+    из исходников — pythonw.exe (без окна консоли) и gui.py рядом с пакетом."""
+    if getattr(sys, "frozen", False):
+        return sys.executable, list(args)
+    windowless = Path(sys.executable).with_name("pythonw.exe")
+    return (str(windowless if windowless.exists() else sys.executable),
+            [str(Path(__file__).resolve().parent.parent / "gui.py"), *args])

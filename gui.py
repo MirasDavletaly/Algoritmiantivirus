@@ -1,8 +1,12 @@
-"""Антивирус — графический интерфейс (PySide6): обзор, проверки, находки и лечение, карантин, настройки.
+"""Антивирус — графический интерфейс (PySide6): обзор, проверки, находки и лечение, карантин, монитор, настройки.
 
-Логика та же, что у avscan (cli.py): проверки — avcore.jobs, лечение — avcore.quarantine. Долгие операции
-(проверка, обновление баз, точка восстановления) идут в отдельном потоке, окно не замирает. Ничего не меняется
-без подтверждения: перед лечением — список действий и точка восстановления, всё можно вернуть из карантина.
+Логика та же, что у avscan (cli.py): проверки — avcore.jobs, лечение — avcore.quarantine, монитор —
+avcore.realtime. Долгие операции (проверка, обновление баз, точка восстановления) идут в отдельном потоке, окно не
+замирает. Ничего не меняется без подтверждения: перед лечением — список действий и точка восстановления, всё можно
+вернуть из карантина.
+
+С --tray — монитор в реальном времени со значком в трее (так его запускает задача планировщика при входе); окно
+открывается из меню значка, закрытие окна его только прячет.
 """
 import argparse
 import ctypes
@@ -13,17 +17,19 @@ import logging.handlers
 import os
 import subprocess
 import sys
+import threading
 from datetime import datetime
 from pathlib import Path
 
-from PySide6.QtCore import Qt, QThread, QUrl, Signal
-from PySide6.QtGui import QColor, QDesktopServices
+from PySide6.QtCore import QObject, QPointF, Qt, QThread, QTimer, QUrl, Signal
+from PySide6.QtGui import QAction, QColor, QDesktopServices, QIcon, QPainter, QPainterPath, QPen, QPixmap, QPolygonF
 from PySide6.QtWidgets import (QAbstractItemView, QApplication, QCheckBox, QComboBox, QFileDialog, QFormLayout,
-                               QHBoxLayout, QHeaderView, QLabel, QLineEdit, QListWidget, QMainWindow, QMessageBox,
-                               QPlainTextEdit, QProgressBar, QPushButton, QSpinBox, QSplitter, QStackedWidget,
-                               QTableWidget, QTableWidgetItem, QTextBrowser, QVBoxLayout, QWidget)
+                               QHBoxLayout, QHeaderView, QLabel, QLineEdit, QListWidget, QMainWindow, QMenu,
+                               QMessageBox, QPlainTextEdit, QProgressBar, QPushButton, QSpinBox, QSplitter,
+                               QStackedWidget, QSystemTrayIcon, QTableWidget, QTableWidgetItem, QTextBrowser,
+                               QVBoxLayout, QWidget)
 
-from avcore import config, files, jobs, quarantine, report, restorepoint, updater
+from avcore import config, files, jobs, quarantine, realtime, report, restorepoint, updater
 from avcore.db import Database
 from avcore.models import SEVERITY_RU, Severity
 from avcore.winapi import is_admin
@@ -34,6 +40,12 @@ MODULE = {"files": "Файлы", "autoruns": "Автозапуск", "processes"
           "drivers": "Драйверы", "crossview": "Скрытое", "rootkit": "Скрытое", "boot": "Загрузка", "network": "Сеть"}
 SEV_COLOR = {"CRITICAL": "#b71c1c", "HIGH": "#d32f2f", "MEDIUM": "#e65100", "LOW": "#b8860b", "INFO": "#607d8b"}
 SHOWN = 15            # сколько строк списка показывать в окне подтверждения
+TRAY = {"full": ("#2e7d32", "защита включена"),
+        "limited": ("#f9a825", "защита включена, но ограниченно: без прав администратора"),
+        "alert": ("#c62828", "есть события, которые ждут вашего решения"),
+        "off": ("#78909c", "защита в реальном времени выключена")}
+KIND_RU = {"file": "Новый файл", "ransomware": "Шифровальщик", "process": "Процесс", "autorun": "Автозапуск",
+           "status": "Монитор"}
 STYLE = """
 QListWidget#nav { background: #1f2933; color: #cbd2d9; border: none; font-size: 15px; padding-top: 16px; outline: 0; }
 QListWidget#nav::item { padding: 11px 20px; }
@@ -43,6 +55,7 @@ QLabel#headline { font-size: 16px; padding: 14px 16px; border-radius: 6px; }
 QLabel#headline[state="clean"] { background: #e3f4e8; color: #1b5e20; }
 QLabel#headline[state="threats"] { background: #fde7e7; color: #8e1b1b; }
 QLabel#headline[state="none"] { background: #eef2f7; color: #334e68; }
+QLabel#headline[state="warn"] { background: #fff4e0; color: #7a4a00; }
 QLabel#muted { color: #627d98; }
 QTableWidget { selection-background-color: #cfe0fb; selection-color: #102a43; }
 QPushButton { padding: 6px 14px; }
@@ -151,15 +164,98 @@ def detail_html(f: dict) -> str:
             f"<p><b>Что делать:</b> {e(action)}</p>" + (f"<p><b>Сведения</b></p><table>{ev}</table>" if ev else ""))
 
 
-def elevate(data: Path) -> bool:
-    """Запустить это же окно от имени администратора (запрос UAC). → запущено ли (False — отказ в окне UAC)."""
-    if getattr(sys, "frozen", False):             # собранный .exe (этап 14)
-        exe, args = sys.executable, []
-    else:
-        windowless = Path(sys.executable).with_name("pythonw.exe")
-        exe, args = str(windowless if windowless.exists() else sys.executable), [os.path.abspath(__file__)]
-    params = subprocess.list2cmdline(args + ["--data-dir", str(data)])
-    return ctypes.windll.shell32.ShellExecuteW(None, "runas", exe, params, None, 1) > 32
+def elevate(data: Path, *extra: str) -> bool:
+    """Запустить gui.py от имени администратора (запрос UAC): без extra — это же окно, с extra — одно действие
+    (--autostart on|off). → запущено ли (False — отказ в окне UAC)."""
+    exe, args = config.gui_command("--data-dir", str(data), *extra)
+    return ctypes.windll.shell32.ShellExecuteW(None, "runas", exe, subprocess.list2cmdline(args), None, 1) > 32
+
+
+def shield_icon(state: str) -> QIcon:
+    """Значок монитора: щит цвета состояния (TRAY), с галочкой, когда защита работает, с «!» — когда ждёт решения."""
+    pm = QPixmap(64, 64)
+    pm.fill(Qt.GlobalColor.transparent)
+    p = QPainter(pm)
+    p.setRenderHint(QPainter.RenderHint.Antialiasing)
+    shield = QPainterPath()
+    shield.moveTo(32, 3)
+    shield.lineTo(58, 12)
+    shield.cubicTo(58, 38, 48, 52, 32, 61)
+    shield.cubicTo(16, 52, 6, 38, 6, 12)
+    shield.closeSubpath()
+    p.fillPath(shield, QColor(TRAY[state][0]))
+    p.setPen(QPen(QColor("white"), 7, Qt.PenStyle.SolidLine, Qt.PenCapStyle.RoundCap, Qt.PenJoinStyle.RoundJoin))
+    if state == "alert":
+        p.drawLine(32, 16, 32, 36)
+        p.drawPoint(32, 48)
+    elif state != "off":
+        p.drawPolyline(QPolygonF([QPointF(19, 32), QPointF(28, 41), QPointF(45, 23)]))
+    p.end()
+    return QIcon(pm)
+
+
+def event_html(a: realtime.Alert) -> str:
+    e = html.escape
+    sev = Severity(a.severity)
+    hint = {"kill": "«Завершить процесс» — если вы его не запускали", "resume": "«Возобновить — это я» — если это вы "
+            "(например, шифруете архив или пакетно обрабатываете фото)", "suspend": "«Приостановить» — остановить "
+            "процесс, пока вы разбираетесь (обратимо)", "quarantine": "«Обезвредить…» — файл в карантин (покажет "
+            "план и спросит)", "disable": "«Обезвредить…» — отключить запись автозапуска (покажет план и спросит)",
+            "allow": "«Разрешить файл» — если это ложное срабатывание"}
+    todo = [hint[x] for x in a.actions if x in hint]
+    return (f"<h3 style='color:{SEV_COLOR.get(sev.name, '#000')}'>{e(a.title)}</h3>"
+            f"<p style='color:#627d98'>{e(a.at.replace('T', ' '))} · {e(SEVERITY_RU[sev])} · {e(a.state)}</p>"
+            + (f"<p><code>{e(a.path)}</code></p>" if a.path else "")
+            + f"<ul>{''.join(f'<li>{e(r)}</li>' for r in a.reasons)}</ul>"
+            + (f"<p><b>Что можно сделать:</b></p><ul>{''.join(f'<li>{e(t)}</li>' for t in todo)}</ul>" if todo else ""))
+
+
+def monitor_status(db: Database, own: "realtime.Monitor | None") -> tuple[str, str, str]:
+    """(состояние плашки, заголовок, подробности) — по отметке «жив», которую монитор пишет в базу."""
+    st = realtime.state(db)
+    if not st:
+        if own:
+            return "none", "Монитор запускается…", "Загрузка правил YARA и баз — обычно несколько секунд."
+        return "none", "Защита в реальном времени выключена", ""
+    where = "" if st["pid"] == os.getpid() else f" (процесс PID {st['pid']}, значок в трее)"
+    lines = [f"Режим: {st['mode']}", "Папки документов (шифрование и новые файлы): " + (", ".join(st["docs"]) or "нет"),
+             "Папки новых исполняемых файлов: " + (", ".join(st["drops"]) or "нет"), f"Приманок: {st['decoys']}"]
+    lost = st.get("lost", 0) + st.get("dropped", 0) + st.get("overflow", 0)
+    if lost:
+        lines.append(f"Пропущено событий из-за нагрузки: {lost}")
+    lines += [f"! {p}" for p in st.get("problems", [])]
+    return ("clean" if st["etw"] else "warn"), f"Защита в реальном времени работает{where}", "\n".join(lines)
+
+
+def set_autostart(data: Path, db: Database, on: bool) -> str:
+    """Включить/отключить запуск монитора при входе (задача планировщика; нужны права администратора)."""
+    if not on:
+        return "Автозапуск монитора отключён." if realtime.remove_autostart() else "Автозапуска монитора и не было."
+    exe, args = config.gui_command("--tray", "--data-dir", str(data))
+    realtime.install_autostart(exe, args)
+    started = ""
+    if not realtime.state(db):
+        realtime.run_autostart()
+        started = " Монитор запущен."
+    return ("Монитор будет запускаться при входе в Windows с наивысшими правами (без окна UAC): задача планировщика "
+            f"«{realtime.TASK_NAME}»." + started)
+
+
+def decide_dialog(a: realtime.Alert) -> str | None:
+    """Окно решения по опасному процессу → kill | resume | None (решить позже)."""
+    box = QMessageBox(QMessageBox.Icon.Warning, "Антивирус — монитор", a.title)
+    box.setInformativeText("\n".join(a.reasons[:14] + ([f"… и ещё {len(a.reasons) - 14}"] if len(a.reasons) > 14
+                                                         else [])))
+    box.setWindowFlag(Qt.WindowType.WindowStaysOnTopHint)
+    choice = {}
+    if "kill" in a.actions:
+        choice[box.addButton("Завершить и обезвредить…" if a.finding else "Завершить процесс",
+                             QMessageBox.ButtonRole.DestructiveRole)] = "kill"
+    if "resume" in a.actions:
+        choice[box.addButton("Возобновить — это я", QMessageBox.ButtonRole.AcceptRole)] = "resume"
+    box.addButton("Решить позже" if choice else "Понятно", QMessageBox.ButtonRole.RejectRole)
+    box.exec()
+    return choice.get(box.clickedButton())
 
 
 class Task(QThread):
@@ -197,11 +293,14 @@ class Overview(QWidget):
         self.actions = [button("Быстрая проверка", lambda: win.scan_page.start("quick"), primary=True),
                         button("Полная проверка", lambda: win.scan_page.start("full")),
                         button("Обновить базы", win.settings_page.update)]
+        self.monitor = QLabel()
         lay = QVBoxLayout(self)
         lay.addWidget(title("Обзор"))
         lay.addWidget(self.headline)
         lay.addLayout(row(*self.actions))
         lay.addSpacing(10)
+        lay.addLayout(row(self.monitor, button("Монитор…", lambda: win.go(win.monitor_page))))
+        lay.addSpacing(6)
         lay.addWidget(self.access)
         lay.addLayout(row(self.elevate))
         lay.addSpacing(10)
@@ -222,6 +321,7 @@ class Overview(QWidget):
         self.headline.setText(text)
         self.headline.setProperty("state", state)
         self.headline.style().polish(self.headline)
+        self.refresh_monitor()
         self.access.setText("Запущено от имени администратора: проверяются системные папки, память всех процессов, "
                             "загрузочные области и кэш DNS." if self.win.admin else
                             "Запущено без прав администратора: системные папки, занятые файлы, память служб, "
@@ -235,15 +335,34 @@ class Overview(QWidget):
                 value.setStyleSheet("color: #b71c1c")
             self.bases.addRow(k + ":", value)
 
+    def refresh_monitor(self) -> None:
+        state, head, _ = monitor_status(self.win.db, self.win.monitor)
+        color = {"clean": "#1b5e20", "warn": "#7a4a00"}.get(state, "#627d98")
+        self.monitor.setText(f"<span style='color:{color}'>●</span> {html.escape(head)}")
+
 
 class ScanPage(QWidget):
     def __init__(self, win: "MainWindow"):
         super().__init__()
         self.win = win
         self.kind = QComboBox()
-        for k, name in jobs.KINDS.items():
+        for k, name in PROFILE.items():
             self.kind.addItem(name, k)
         self.kind.currentIndexChanged.connect(self.kind_changed)
+        self.target = QComboBox()
+        self.target.setMinimumWidth(460)
+        self.targets_found = False
+        offline_hint = QLabel("Проверка Windows, которая сейчас не запущена: диск другого компьютера, подключённый к "
+                              "этому, или вторая установленная система. Её руткит не работает и ничего не скроет. "
+                              "С загрузочной флешки WinPE эта проверка запускается из консольного меню.")
+        offline_hint.setWordWrap(True)
+        offline_hint.setObjectName("muted")
+        self.offline_box = QWidget()
+        box = QVBoxLayout(self.offline_box)
+        box.setContentsMargins(0, 0, 0, 0)
+        box.addWidget(offline_hint)
+        box.addLayout(row(QLabel("Система:"), self.target, button("Найти установки Windows", self.find_targets),
+                          button("Выбрать диск или папку…", self.pick_target)))
         self.paths = QListWidget()
         self.paths.setMaximumHeight(110)
         self.path_buttons = [button("Добавить папку…", self.add_folder), button("Добавить файл…", self.add_file),
@@ -268,6 +387,7 @@ class ScanPage(QWidget):
         lay = QVBoxLayout(self)
         lay.addWidget(title("Проверка"))
         lay.addLayout(form)
+        lay.addWidget(self.offline_box)
         lay.addWidget(self.paths)
         lay.addLayout(row(*self.path_buttons))
         lay.addWidget(self.no_cache)
@@ -279,10 +399,45 @@ class ScanPage(QWidget):
         self.kind_changed()
 
     def kind_changed(self) -> None:
-        own = self.kind.currentData() == "scan"
+        kind = self.kind.currentData()
         for w in [self.paths, *self.path_buttons]:
-            w.setVisible(own)
-        self.deep.setVisible(self.kind.currentData() in ("quick", "full", "memory"))
+            w.setVisible(kind == "scan")
+        self.deep.setVisible(kind in ("quick", "full", "memory"))
+        self.no_cache.setVisible(kind != "offline")          # офлайн кэш не используется никогда
+        self.offline_box.setVisible(kind == "offline")
+        if kind == "offline" and not self.targets_found:
+            self.find_targets()
+
+    def find_targets(self) -> None:
+        self.targets_found = True
+        QApplication.setOverrideCursor(Qt.CursorShape.WaitCursor)
+        try:
+            roots, problems = jobs.offline_targets()
+            self.target.clear()
+            for root in roots:
+                self.target.addItem(jobs.offline_label(root), root)
+        finally:
+            QApplication.restoreOverrideCursor()
+        for p in problems:
+            self.log.appendPlainText("! " + p)
+        if not roots:
+            self.log.appendPlainText("Установок Windows, кроме работающей, не найдено — подключите диск или выберите "
+                                     "папку вручную.")
+
+    def pick_target(self) -> None:
+        if d := QFileDialog.getExistingDirectory(self, "Корень проверяемой системы (папка, в которой лежит Windows)"):
+            root = os.path.join(os.path.normpath(d), "")
+            windir = os.path.join(root, "Windows")
+            if not os.path.isfile(os.path.join(windir, "System32", "config", "SYSTEM")):
+                inform(self, f"В {root} нет куста реестра Windows\\System32\\config\\SYSTEM — это не корень установки "
+                             f"Windows.")
+                return
+            if os.path.normcase(windir) == os.path.normcase(os.environ.get("SystemRoot", "")):
+                inform(self, "Это работающая Windows — её проверяют быстрая и полная проверки. Офлайн-проверка — для "
+                             "системы, которая сейчас не запущена.")
+                return
+            self.target.insertItem(0, jobs.offline_label(root), root)
+            self.target.setCurrentIndex(0)
 
     def add_folder(self) -> None:
         if d := QFileDialog.getExistingDirectory(self, "Папка для проверки"):
@@ -300,14 +455,19 @@ class ScanPage(QWidget):
         if kind == "scan" and not paths:
             inform(self, "Добавьте файлы или папки для проверки.")
             return
+        root = self.target.currentData()
+        if kind == "offline" and not root:
+            inform(self, "Выберите систему: «Найти установки Windows» или «Выбрать диск или папку…».")
+            return
         opts = jobs.Options(use_cache=not self.no_cache.isChecked(), deep=self.deep.isChecked(), paths=paths)
         win = self.win
 
         def work(task: Task):
+            hooks = {"progress": lambda s, current: task.progress.emit(dict(s), current), "stage": task.line.emit,
+                     "warn": lambda w: task.line.emit("! " + w), "cancelled": lambda: task.cancel}
             try:
-                r = jobs.run(kind, win.data, win.settings, win.db, opts,
-                             progress=lambda s, current: task.progress.emit(dict(s), current), stage=task.line.emit,
-                             warn=lambda w: task.line.emit("! " + w), cancelled=lambda: task.cancel)
+                r = (jobs.run_offline(root, win.data, win.settings, win.db, **hooks) if kind == "offline" else
+                     jobs.run(kind, win.data, win.settings, win.db, opts, **hooks))
                 return r, report.write_reports(r, win.data / "reports")[1]
             finally:
                 win.db.close()          # соединение этого потока
@@ -317,7 +477,7 @@ class ScanPage(QWidget):
             win.go(self)
             self.log.clear()
             self.state.setText("")
-            self.log.appendPlainText(f"{jobs.KINDS[kind]} — начало {datetime.now():%H:%M:%S}")
+            self.log.appendPlainText(f"{PROFILE[kind]} — начало {datetime.now():%H:%M:%S}")
 
     def progress(self, s: dict, current: str) -> None:
         self.state.setText(f"Файлов {s.get('files', 0)} · проверено {s.get('scanned', 0)} · из кэша "
@@ -427,80 +587,13 @@ class FindingsPage(QWidget):
                 inform(self, f"Файла нет: {f['path']}")
 
     def allow(self) -> None:
-        sel = [f for f in self.selected() if os.path.isabs(f["path"]) and os.path.isfile(files.to_long(f["path"]))]
-        if not sel:
-            inform(self, "Выберите находку с файлом, который есть на диске.")
-            return
-        if not confirm(self, "Добавить в разрешённые (ложное срабатывание)?\n\n" + listing([f["path"] for f in sel])
-                       + "\n\nРазрешение — по SHA-256 содержимого: если файл изменится, он будет проверен заново."):
-            return
-        out = []
-        for f in sel:
-            try:
-                sha256, md5 = files.hash_file(f["path"])
-            except OSError as e:
-                out.append(f"✘ {f['path']} — не прочитан: {files.skip_reason(e)}")
-                continue
-            if known := self.win.db.lookup_hash(sha256, md5):
-                out.append(f"✘ {f['path']} — совпадает с известным ВПО ({known[1]}: {known[0] or 'без имени'}), "
-                           f"не разрешён")
-                continue
-            self.win.db.allow_add(sha256, os.path.basename(f["path"]))
-            out.append(f"✔ {f['path']}")
-        self.win.settings_page.refresh_allowed()
-        inform(self, "\n".join(out))
+        self.win.allow_files(self.selected())
 
     def cure(self) -> None:
-        sel = self.selected()
-        if not sel:
+        if not self.selected():
             inform(self, "Выберите находки в таблице (Ctrl или Shift — несколько).")
             return
-        todo, manual = quarantine.cure_plan(sel)
-        manual_lines = [f"• {f['title']} — {why}" for f, why in manual]
-        if not todo:
-            inform(self, "Автоматически здесь делать нечего:\n\n" + listing(manual_lines))
-            return
-        lines = [("• отключить запись автозапуска: " if how == "entry" else "• в карантин: ") + f["path"]
-                 for f, how in todo]
-        if not confirm(self, "Будет сделано:\n" + listing(lines)
-                       + (f"\n\nТолько вручную ({len(manual)}):\n" + listing(manual_lines) if manual else "")
-                       + "\n\nПеред этим будет создана точка восстановления Windows. Всё можно вернуть на странице "
-                         "«Карантин». Продолжить?"):
-            return
-        self.win.run_task(lambda task: restorepoint.create("Антивирус: перед лечением"),
-                          lambda point: self.apply(todo, point))
-
-    def apply(self, todo: list[tuple[dict, str]], point: tuple[bool, str]) -> None:
-        ok, msg = point
-        if not ok and not confirm(self, f"Точка восстановления не создана: {msg}\n\nПродолжить без неё? Всё, что "
-                                        f"попадёт в карантин, можно вернуть на странице «Карантин»."):
-            return
-
-        def kill(procs) -> bool:
-            QApplication.restoreOverrideCursor()
-            try:
-                return confirm(self, "Файл занят процессом: " + ", ".join(f"{n} (PID {p})" for p, n in procs)
-                               + ".\n\nЗавершить процесс? Иначе файл будет удалён при перезагрузке.")
-            finally:
-                QApplication.setOverrideCursor(Qt.CursorShape.WaitCursor)
-
-        out = []
-        QApplication.setOverrideCursor(Qt.CursorShape.WaitCursor)
-        # ponytail: карантин идёт в основном потоке — окно ждёт шифрования файла (секунды для файлов в сотни МБ);
-        # в поток — если появятся гигабайтные файлы (вопрос «завершить процесс?» тогда через сигнал)
-        try:
-            for f, how in todo:
-                reason = "\n".join([f["title"], *f["reasons"]])
-                try:
-                    r = (self.win.quarantine.add_entry(f["evidence"], f["path"], reason, kill) if how == "entry"
-                         else self.win.quarantine.add_file(f["path"], reason, kill))
-                    out.append(f"✔ №{r.id}: {f['path']} — {r.message}")
-                except quarantine.QuarantineError as e:
-                    out.append(f"✘ {f['path']} — {e}")
-        finally:
-            QApplication.restoreOverrideCursor()
-        self.win.quarantine_page.refresh()
-        inform(self, ("Точка восстановления: " + msg + "\n\n" if ok else "") + listing(out))
+        self.win.cure(self.selected())
 
     def set_busy(self, busy: bool) -> None:
         self.cure_button.setEnabled(not busy)
@@ -577,6 +670,153 @@ class QuarantinePage(QWidget):
         inform(self, listing(out))
 
 
+class Bridge(QObject):
+    """События монитора приходят из его потоков — в окно их передаёт сигнал (Qt доставит в основной поток)."""
+    alert = Signal(object)
+    failed = Signal(str)
+
+
+class MonitorPage(QWidget):
+    def __init__(self, win: "MainWindow"):
+        super().__init__()
+        self.win = win
+        self.alerts: list[realtime.Alert] = []
+        self.top = -1                     # id самого нового события в таблице: новое — перечитать
+        self.headline = QLabel()
+        self.headline.setObjectName("headline")
+        self.headline.setWordWrap(True)
+        self.details = QLabel()
+        self.details.setObjectName("muted")
+        self.details.setWordWrap(True)
+        self.details.setTextInteractionFlags(Qt.TextInteractionFlag.TextSelectableByMouse)
+        self.on_button = button("Включить защиту", win.start_monitor, primary=True)
+        self.off_button = button("Выключить защиту", win.stop_monitor)
+        self.auto = QLabel()
+        self.auto.setWordWrap(True)
+        self.auto_on = button("Запускать при входе в Windows", lambda: self.autostart(True))
+        self.auto_off = button("Не запускать при входе", lambda: self.autostart(False))
+        self.table = table(["Время", "Уровень", "Событие", "Объект", "Состояние"])
+        self.table.itemSelectionChanged.connect(self.show_detail)
+        self.detail = QTextBrowser()
+        self.detail.setOpenLinks(False)
+        split = QSplitter(Qt.Orientation.Vertical)
+        split.addWidget(self.table)
+        split.addWidget(self.detail)
+        split.setSizes([260, 200])
+        self.acts = {"kill": button("Завершить процесс", lambda: self.act("kill")),
+                     "resume": button("Возобновить — это я", lambda: self.act("resume")),
+                     "suspend": button("Приостановить", lambda: self.act("suspend")),
+                     "cure": button("Обезвредить…", self.cure),
+                     "allow": button("Разрешить файл", self.allow),
+                     "seen": button("Просмотрено", self.seen)}
+        lay = QVBoxLayout(self)
+        lay.addWidget(title("Монитор в реальном времени"))
+        lay.addWidget(self.headline)
+        lay.addWidget(self.details)
+        lay.addLayout(row(self.on_button, self.off_button))
+        lay.addLayout(row(self.auto, self.auto_on, self.auto_off))
+        lay.addWidget(split, 1)
+        lay.addLayout(row(*self.acts.values(), button("Обновить", lambda: self.refresh(force=True))))
+        self.show_detail()
+
+    def refresh(self, force: bool = False) -> None:
+        state, head, details = monitor_status(self.win.db, self.win.monitor)
+        self.headline.setText(head)
+        self.headline.setProperty("state", state)
+        self.headline.style().polish(self.headline)
+        self.details.setText(details)
+        self.details.setVisible(bool(details))
+        running = bool(self.win.monitor or realtime.state(self.win.db))
+        self.on_button.setEnabled(not running)
+        self.off_button.setEnabled(bool(self.win.monitor))
+        self.off_button.setToolTip("" if self.win.monitor or not running else
+                                   "Монитор работает в другом процессе: выключите его в меню значка в трее")
+        rows = self.win.db.ev_list(300)
+        top = rows[0]["id"] if rows else 0
+        if not force and top == self.top:
+            return
+        self.top = top
+        keep = self.current().id if self.current() else None
+        self.alerts = [realtime.Alert.from_row(r) for r in rows]
+        fill(self.table, [[a.at.replace("T", " ")[5:16], SEVERITY_RU[Severity(a.severity)], a.title, a.path, a.state]
+                          for a in self.alerts], [SEV_COLOR.get(Severity(a.severity).name) for a in self.alerts])
+        for i, a in enumerate(self.alerts):
+            if a.id == keep:
+                self.table.selectRow(i)
+        self.show_detail()
+
+    def refresh_autostart(self) -> None:
+        info = realtime.autostart_info()
+        if info:
+            self.auto.setText("Запуск при входе в Windows: да" + (", с наивысшими правами" if info["highest"] else "")
+                              + ("" if info["enabled"] else " — задача ОТКЛЮЧЕНА в планировщике"))
+            self.auto.setToolTip(f"Задача планировщика «{realtime.TASK_NAME}»: {info['command']}")
+        else:
+            self.auto.setText("Запуск при входе в Windows: нет")
+            self.auto.setToolTip("Монитор работает, пока вы его не выключите или не выйдете из Windows. Запуск при "
+                                 "входе — с наивысшими правами (полный режим, события ETW) и без окна UAC.")
+        self.auto_on.setEnabled(not info)
+        self.auto_off.setEnabled(bool(info))
+
+    def autostart(self, on: bool) -> None:
+        if self.win.admin:
+            try:
+                inform(self, set_autostart(self.win.data, self.win.db, on))
+            except OSError as e:
+                inform(self, f"Не выполнено: {e}", error=True)
+        elif not elevate(self.win.data, "--autostart", "on" if on else "off"):
+            inform(self, "Нужны права администратора: запуск отменён в окне UAC.", error=True)
+            return
+        QTimer.singleShot(2500, self.refresh_autostart)
+        QTimer.singleShot(2500, self.refresh)
+        self.refresh_autostart()
+
+    def current(self) -> realtime.Alert | None:
+        rows = selected_rows(self.table)
+        return self.alerts[rows[0]] if rows and rows[0] < len(self.alerts) else None
+
+    def show_detail(self) -> None:
+        a = self.current()
+        self.detail.setHtml(event_html(a) if a else
+                            "<p style='color:#627d98'>Здесь — события монитора: новые опасные файлы, похожие на "
+                            "шифровальщик изменения документов, запуск подозрительных процессов, новые записи "
+                            "автозапуска. Выберите событие — будет объяснение и что можно сделать.</p>")
+        acts = set(a.actions) if a else set()
+        for key in ("kill", "resume", "suspend", "allow"):
+            self.acts[key].setEnabled(key in acts)
+        self.acts["cure"].setEnabled(bool(a and a.finding and acts & {"quarantine", "disable"}) and
+                                     not (self.win.task and self.win.task.isRunning()))
+        self.acts["seen"].setEnabled(bool(a and a.kind != "status" and a.state == "новое"))
+
+    def act(self, action: str) -> None:
+        a = self.current()
+        if not a or (action == "kill" and not confirm(self, f"Завершить процесс PID {a.pid}? Несохранённые данные в "
+                                                            f"нём пропадут.")):
+            return
+        try:
+            self.win.statusBar().showMessage(realtime.act(self.win.db, a, action), 8000)
+        except (OSError, ValueError) as e:
+            inform(self, f"Не выполнено: {e}", error=True)
+            return
+        self.win.resolved(a)
+
+    def cure(self) -> None:
+        if a := self.current():
+            self.win.cure([a.finding], then=lambda done: done and self.win.resolved(a, "обезврежено"))
+
+    def allow(self) -> None:
+        a = self.current()
+        if a and a.finding and self.win.allow_files([a.finding]):
+            self.win.resolved(a, "разрешён")
+
+    def seen(self) -> None:
+        if a := self.current():
+            self.win.resolved(a, "просмотрено")
+
+    def set_busy(self, busy: bool) -> None:
+        self.show_detail()
+
+
 class SettingsPage(QWidget):
     def __init__(self, win: "MainWindow"):
         super().__init__()
@@ -599,6 +839,12 @@ class SettingsPage(QWidget):
         self.workers.setRange(0, 32)
         self.workers.setSpecialValueText("авто")
         self.workers.setValue(s.workers)
+        self.folders = QListWidget()
+        self.folders.addItems(s.monitor_folders)
+        self.folders.setMaximumHeight(70)
+        self.decoys = QCheckBox("Файлы-приманки в папках документов (скрытые «!avdecoy-do-not-touch.docx»: шифровальщик "
+                                "трогает их первыми)")
+        self.decoys.setChecked(s.monitor_decoys)
         self.full = QCheckBox("Скачать полный дамп MalwareBazaar заново (сотни МБ)")
         self.update_button = button("Обновить базы", self.update, primary=True)
         self.log = QPlainTextEdit()
@@ -615,6 +861,13 @@ class SettingsPage(QWidget):
         form.addRow("Пакет правил YARA Forge:", self.yara)
         form.addRow("Файлы больше этого не проверять:", self.max_size)
         form.addRow("Потоков проверки:", self.workers)
+        folders = QVBoxLayout()
+        folders.addWidget(self.folders)
+        folders.addLayout(row(button("Добавить папку…", self.add_folder), button(
+            "Убрать", lambda: [self.folders.takeItem(self.folders.row(i)) for i in self.folders.selectedItems()])))
+        form.addRow("Монитор: ещё папки с документами\n(кроме «Документов», Рабочего стола,\nЗагрузок, Изображений, "
+                    "Видео, Музыки):", folders)
+        form.addRow("", self.decoys)
         lay = QVBoxLayout(self)
         lay.addWidget(title("Настройки"))
         lay.addLayout(form)
@@ -633,8 +886,20 @@ class SettingsPage(QWidget):
         s = self.win.settings
         s.abusech_key, s.yara_package = self.key.text().strip(), self.yara.currentText()
         s.max_file_size_mb, s.workers = self.max_size.value(), self.workers.value()
+        monitor = ([self.folders.item(i).text() for i in range(self.folders.count())], self.decoys.isChecked())
+        changed = monitor != (s.monitor_folders, s.monitor_decoys)
+        decoys_off = s.monitor_decoys and not monitor[1]
+        s.monitor_folders, s.monitor_decoys = monitor
         config.save_settings(self.win.data, s)
-        self.win.statusBar().showMessage(f"Настройки сохранены в {self.win.data / 'settings.json'}", 5000)
+        if decoys_off:
+            realtime.remove_decoys(realtime.watch_roots(s)[0])
+        self.win.statusBar().showMessage(f"Настройки сохранены в {self.win.data / 'settings.json'}" + (
+            "; папки и приманки монитора — после его перезапуска" if changed and realtime.state(self.win.db) else ""),
+            8000)
+
+    def add_folder(self) -> None:
+        if d := QFileDialog.getExistingDirectory(self, "Папка с документами для монитора"):
+            self.folders.addItem(os.path.normpath(d))
 
     def update(self) -> None:
         self.save()
@@ -674,22 +939,35 @@ class SettingsPage(QWidget):
 # ---------- окно
 
 class MainWindow(QMainWindow):
-    def __init__(self, data: Path):
+    def __init__(self, data: Path, host: bool = False):
+        """host — монитор работает в этом процессе, со значком в трее (если трей есть): окно скрыто, закрытие его
+        прячет, выход — из меню значка. Без трея монитор живёт, пока открыто окно."""
         super().__init__()
         self.data, self.settings = data, config.load_settings(data)
         self.db = Database(data / "av.db")
         self.quarantine = quarantine.Quarantine(data, self.db)
         self.admin = is_admin()
         self.task: Task | None = None
+        self.monitor: realtime.Monitor | None = None
+        self.monitor_boot: threading.Thread | None = None
+        self.attention: set[int] = set()        # id событий, ждущих решения (значок красный)
+        self.quitting = self.hidden_once = False
+        self.bridge = Bridge()
+        self.bridge.alert.connect(self.on_alert)
+        self.bridge.failed.connect(self.monitor_failed)
+        self.tray: QSystemTrayIcon | None = None
+        self.host = host
         self.setWindowTitle("Антивирус" + (" — администратор" if self.admin else ""))
         self.resize(1120, 740)
         self.settings_page = SettingsPage(self)
         self.scan_page = ScanPage(self)
         self.findings_page = FindingsPage(self)
         self.quarantine_page = QuarantinePage(self)
+        self.monitor_page = MonitorPage(self)
         self.overview = Overview(self)
         self.pages = [("Обзор", self.overview), ("Проверка", self.scan_page), ("Находки", self.findings_page),
-                      ("Карантин", self.quarantine_page), ("Настройки", self.settings_page)]
+                      ("Карантин", self.quarantine_page), ("Монитор", self.monitor_page),
+                      ("Настройки", self.settings_page)]
         self.nav = QListWidget()
         self.nav.setObjectName("nav")
         self.nav.setFixedWidth(190)
@@ -710,7 +988,41 @@ class MainWindow(QMainWindow):
         self.overview.refresh()
         self.findings_page.reload()
         self.quarantine_page.refresh()
+        self.monitor_page.refresh(force=True)
+        self.monitor_page.refresh_autostart()
         self.nav.setCurrentRow(0)
+        self.timer = QTimer(self)
+        self.timer.timeout.connect(self.tick)
+        self.timer.start(3000)
+        if host and QSystemTrayIcon.isSystemTrayAvailable():
+            self.make_tray()
+
+    def make_tray(self) -> None:
+        self.tray = QSystemTrayIcon(self)
+        menu = QMenu(self)
+        menu.addAction("Открыть антивирус", lambda: self.show_page(self.overview))
+        menu.addAction("События монитора", lambda: self.show_page(self.monitor_page))
+        menu.addSeparator()
+        self.toggle_action = QAction("Включить защиту", self)
+        self.toggle_action.triggered.connect(lambda: self.stop_monitor() if self.monitor else self.start_monitor())
+        menu.addAction(self.toggle_action)
+        menu.addSeparator()
+        menu.addAction("Выход", self.quit_tray)
+        self.tray.setContextMenu(menu)
+        self.tray.activated.connect(lambda reason: self.show_page(self.monitor_page) if reason in (
+            QSystemTrayIcon.ActivationReason.Trigger, QSystemTrayIcon.ActivationReason.DoubleClick) else None)
+        self.tray.messageClicked.connect(lambda: self.show_page(self.monitor_page))
+        self.update_tray()
+        self.tray.show()
+
+    def tick(self) -> None:
+        """Раз в 3 с: состояние монитора (он может работать в другом процессе) и новые события."""
+        if self.isVisible():
+            page = self.stack.currentWidget()
+            if page is self.monitor_page:
+                self.monitor_page.refresh()
+            elif page is self.overview:
+                self.overview.refresh_monitor()
 
     def go(self, page: QWidget) -> None:
         self.nav.setCurrentRow(self.stack.indexOf(page))
@@ -734,7 +1046,7 @@ class MainWindow(QMainWindow):
         return task
 
     def set_busy(self, busy: bool) -> None:
-        for page in (self.scan_page, self.findings_page, self.settings_page):
+        for page in (self.scan_page, self.findings_page, self.settings_page, self.monitor_page):
             page.set_busy(busy)
         for b in self.overview.actions:
             b.setEnabled(not busy)
@@ -745,6 +1057,198 @@ class MainWindow(QMainWindow):
         if threats:
             self.go(self.findings_page)
 
+    # --- лечение (страницы «Находки» и «Монитор», окно решения из трея)
+    def allow_files(self, sel: list[dict]) -> bool:
+        """Добавить файлы находок в разрешённые → добавлен ли хоть один."""
+        sel = [f for f in sel if os.path.isabs(f["path"]) and os.path.isfile(files.to_long(f["path"]))]
+        if not sel:
+            inform(self, "Выберите находку с файлом, который есть на диске.")
+            return False
+        if not confirm(self, "Добавить в разрешённые (ложное срабатывание)?\n\n" + listing([f["path"] for f in sel])
+                       + "\n\nРазрешение — по SHA-256 содержимого: если файл изменится, он будет проверен заново."):
+            return False
+        out = []
+        for f in sel:
+            try:
+                sha256, md5 = files.hash_file(f["path"])
+            except OSError as e:
+                out.append(f"✘ {f['path']} — не прочитан: {files.skip_reason(e)}")
+                continue
+            if known := self.db.lookup_hash(sha256, md5):
+                out.append(f"✘ {f['path']} — совпадает с известным ВПО ({known[1]}: {known[0] or 'без имени'}), "
+                           f"не разрешён")
+                continue
+            self.db.allow_add(sha256, os.path.basename(f["path"]))
+            out.append(f"✔ {f['path']}")
+        self.settings_page.refresh_allowed()
+        inform(self, "\n".join(out))
+        return any(line.startswith("✔") for line in out)
+
+    def cure(self, sel: list[dict], then=None) -> None:
+        """Обезвредить находки: план, подтверждение, точка восстановления, карантин. then(сделано ли хоть что-то)."""
+        todo, manual = quarantine.cure_plan(sel)
+        manual_lines = [f"• {f['title']} — {why}" for f, why in manual]
+        if not todo:
+            inform(self, "Автоматически здесь делать нечего:\n\n" + listing(manual_lines))
+            return
+        lines = [("• отключить запись автозапуска: " if how == "entry" else "• в карантин: ") + f["path"]
+                 for f, how in todo]
+        if not confirm(self, "Будет сделано:\n" + listing(lines)
+                       + (f"\n\nТолько вручную ({len(manual)}):\n" + listing(manual_lines) if manual else "")
+                       + "\n\nПеред этим будет создана точка восстановления Windows. Всё можно вернуть на странице "
+                         "«Карантин». Продолжить?"):
+            return
+        self.run_task(lambda task: restorepoint.create("Антивирус: перед лечением"),
+                      lambda point: self.apply_cure(todo, point, then))
+
+    def apply_cure(self, todo: list[tuple[dict, str]], point: tuple[bool, str], then=None) -> None:
+        ok, msg = point
+        if not ok and not confirm(self, f"Точка восстановления не создана: {msg}\n\nПродолжить без неё? Всё, что "
+                                        f"попадёт в карантин, можно вернуть на странице «Карантин»."):
+            return
+
+        def kill(procs) -> bool:
+            QApplication.restoreOverrideCursor()
+            try:
+                return confirm(self, "Файл занят процессом: " + ", ".join(f"{n} (PID {p})" for p, n in procs)
+                               + ".\n\nЗавершить процесс? Иначе файл будет удалён при перезагрузке.")
+            finally:
+                QApplication.setOverrideCursor(Qt.CursorShape.WaitCursor)
+
+        out = []
+        QApplication.setOverrideCursor(Qt.CursorShape.WaitCursor)
+        # ponytail: карантин идёт в основном потоке — окно ждёт шифрования файла (секунды для файлов в сотни МБ);
+        # в поток — если появятся гигабайтные файлы (вопрос «завершить процесс?» тогда через сигнал)
+        try:
+            for f, how in todo:
+                reason = "\n".join([f["title"], *f["reasons"]])
+                try:
+                    r = (self.quarantine.add_entry(f["evidence"], f["path"], reason, kill) if how == "entry"
+                         else self.quarantine.add_file(f["path"], reason, kill))
+                    out.append(f"✔ №{r.id}: {f['path']} — {r.message}")
+                except quarantine.QuarantineError as e:
+                    out.append(f"✘ {f['path']} — {e}")
+        finally:
+            QApplication.restoreOverrideCursor()
+        self.quarantine_page.refresh()
+        inform(self, ("Точка восстановления: " + msg + "\n\n" if ok else "") + listing(out))
+        if then:
+            then(any(line.startswith("✔") for line in out))
+
+    # --- монитор в реальном времени
+    def start_monitor(self) -> None:
+        st = realtime.state(self.db)
+        if self.monitor or st:
+            if st and st["pid"] != os.getpid():
+                inform(self, f"Монитор уже работает в другом процессе (PID {st['pid']}) — его значок в трее.")
+            return
+        if not self.host:            # обычное окно: монитор живёт в своём процессе со значком в трее
+            try:
+                if realtime.autostart_info():
+                    realtime.run_autostart()        # с правами задачи (наивысшими), без окна UAC
+                else:
+                    exe, args = config.gui_command("--tray", "--data-dir", str(self.data))
+                    subprocess.Popen([exe, *args])
+            except OSError as e:
+                inform(self, f"Монитор не запущен: {e}", error=True)
+                return
+            self.statusBar().showMessage("Монитор запускается — значок появится в трее", 8000)
+            return
+        m = self.monitor = realtime.Monitor(self.data, self.settings, self.db, self.bridge.alert.emit)
+
+        def boot() -> None:
+            try:
+                m.start()
+            except Exception as e:      # noqa: BLE001 — сообщить в окно, а не потерять в потоке
+                log.exception("Монитор не запущен")
+                self.bridge.failed.emit(str(e) or type(e).__name__)
+            finally:
+                self.db.close()
+
+        self.monitor_boot = threading.Thread(target=boot, name="monitor: запуск", daemon=True)
+        self.monitor_boot.start()
+        self.update_tray()
+
+    def monitor_failed(self, msg: str) -> None:
+        self.monitor = None
+        self.update_tray()
+        inform(self, f"Монитор не запущен: {msg}", error=True)
+
+    def stop_monitor(self, ask: bool = True) -> None:
+        if not self.monitor or (ask and not confirm(
+                self, "Выключить защиту в реальном времени? Новые файлы, шифрование документов, запуск процессов и "
+                      "новые записи автозапуска перестанут отслеживаться.")):
+            return
+        m, self.monitor = self.monitor, None
+        self.monitor_boot.join()
+        m.stop()
+        self.attention.clear()
+        self.update_tray()
+        self.monitor_page.refresh(force=True)
+
+    def on_alert(self, a: realtime.Alert) -> None:
+        """Событие монитора (из его потоков через сигнал — здесь уже основной поток)."""
+        self.monitor_page.refresh(force=True)
+        if a.kind != "status" and a.severity >= Severity.HIGH:
+            self.attention.add(a.id)
+        self.update_tray()
+        if not self.host or (a.kind == "status" and a.severity < Severity.MEDIUM):
+            return
+        if a.kind == "ransomware" or "resume" in a.actions:
+            if self.tray:
+                self.tray.showMessage("Антивирус", a.title, QSystemTrayIcon.MessageIcon.Critical, 10000)
+            self.decide(a)
+        elif a.notify and self.tray:
+            self.tray.showMessage(a.title, a.reasons[0] if a.reasons else a.path,
+                                  QSystemTrayIcon.MessageIcon.Warning if a.severity >= Severity.MEDIUM else
+                                  QSystemTrayIcon.MessageIcon.Information, 10000)
+
+    def decide(self, a: realtime.Alert) -> None:
+        choice = decide_dialog(a)
+        if not choice:
+            return
+        try:
+            self.statusBar().showMessage(realtime.act(self.db, a, choice), 8000)
+        except (OSError, ValueError) as e:
+            inform(None, f"Не выполнено: {e}", error=True)
+            return
+        self.resolved(a)
+        if choice == "kill" and a.finding:
+            self.cure([a.finding], then=lambda done: done and self.resolved(a, "обезврежено"))
+
+    def resolved(self, a: realtime.Alert, state: str = "") -> None:
+        if state:
+            a.state = state
+            self.db.ev_update(a.id, state)
+        self.attention.discard(a.id)
+        self.update_tray()
+        self.monitor_page.refresh(force=True)
+
+    def update_tray(self) -> None:
+        if not self.tray:
+            return
+        m = self.monitor
+        state = "off" if not m or not m.mode else "alert" if self.attention else "full" if m.etw else "limited"
+        self.tray.setIcon(shield_icon(state))
+        self.tray.setToolTip("Антивирус — " + TRAY[state][1])
+        self.toggle_action.setText("Выключить защиту" if m else "Включить защиту")
+
+    def show_page(self, page: QWidget) -> None:
+        self.go(page)
+        self.showNormal()
+        self.raise_()
+        self.activateWindow()
+
+    def quit_tray(self) -> None:
+        if self.monitor and not confirm(None, "Выйти из антивируса? Защита в реальном времени выключится до "
+                                              "следующего входа в Windows или до запуска из окна."):
+            return
+        self.stop_monitor(ask=False)
+        self.quitting = True
+        self.tray.hide()
+        self.close()
+        QApplication.quit()
+
     def relaunch_admin(self) -> None:
         if self.task and self.task.isRunning():
             inform(self, "Дождитесь окончания текущей операции.")
@@ -754,6 +1258,14 @@ class MainWindow(QMainWindow):
             inform(self, "Запуск от имени администратора отменён.", error=True)
 
     def closeEvent(self, event) -> None:
+        if self.tray and not self.quitting:         # окно монитора: закрытие прячет, монитор работает дальше
+            event.ignore()
+            self.hide()
+            if not self.hidden_once:
+                self.hidden_once = True
+                self.tray.showMessage("Антивирус", "Монитор продолжает работать — значок в трее. Выход — в его меню.",
+                                      QSystemTrayIcon.MessageIcon.Information, 5000)
+            return
         if self.task and self.task.isRunning():
             if not confirm(self, "Идёт операция. Остановить и закрыть окно?\n\nПроверка остановится с пометкой "
                                  "«прервано»; обновление баз и точка восстановления доделаются."):
@@ -761,6 +1273,7 @@ class MainWindow(QMainWindow):
                 return
             self.task.cancel = True
             self.task.wait()
+        self.stop_monitor(ask=False)
         self.db.close()
         event.accept()
 
@@ -768,6 +1281,9 @@ class MainWindow(QMainWindow):
 def main(argv: list[str] | None = None) -> int:
     ap = argparse.ArgumentParser(prog="avgui", description="Антивирус — графический интерфейс")
     ap.add_argument("--data-dir", help="папка данных (по умолчанию %%ProgramData%%\\Antivirus)")
+    ap.add_argument("--tray", action="store_true", help="монитор в реальном времени со значком в трее, окно скрыто")
+    ap.add_argument("--autostart", choices=("on", "off"),
+                    help="включить/отключить запуск монитора при входе в Windows (нужны права администратора)")
     args = ap.parse_args(argv)
     if args.data_dir:
         os.environ["AV_DATA_DIR"] = args.data_dir
@@ -787,8 +1303,32 @@ def main(argv: list[str] | None = None) -> int:
         inform(None, f"Ошибка: {value}\n\nПодробности — в {data / 'logs' / 'gui.log'}", error=True)
 
     sys.excepthook = excepthook
-    win = MainWindow(data)
-    win.show()
+    if args.autostart:                      # одно действие от администратора (кнопка на странице «Монитор»)
+        db = Database(data / "av.db")
+        try:
+            inform(None, set_autostart(data, db, args.autostart == "on"))
+            return 0
+        except OSError as e:
+            inform(None, f"Автозапуск монитора не изменён: {e}", error=True)
+            return 2
+        finally:
+            db.close()
+    if args.tray:
+        db = Database(data / "av.db")
+        st = realtime.state(db)
+        db.close()
+        if st:                              # второй монитор не нужен (задача при входе + запуск вручную)
+            log.info("Монитор уже работает (PID %s) — выход", st["pid"])
+            return 0
+        if QSystemTrayIcon.isSystemTrayAvailable():
+            app.setQuitOnLastWindowClosed(False)
+        else:
+            log.warning("Трей недоступен — монитор работает, пока открыто окно")
+    win = MainWindow(data, host=args.tray)
+    if args.tray:
+        win.start_monitor()
+    if not win.tray:
+        win.show()
     return app.exec()
 
 

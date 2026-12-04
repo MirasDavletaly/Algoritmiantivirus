@@ -177,9 +177,9 @@ def system_processes() -> dict[int, tuple[int, int, str, list[int]]]:
     """Все процессы одним запросом к ядру: {pid: (pid родителя, время создания FILETIME, имя образа, [TID])}.
     Работает и без прав (имена и потоки чужих процессов тоже видны). Раскладка структур — x64."""
     buf = system_info(SystemProcessInformation, 1 << 20)
-    raw, out, off = buf.raw, {}, 0
-    while True:
-        nxt, nthreads = struct.unpack_from("<II", raw, off)                # SYSTEM_PROCESS_INFORMATION
+    raw, out = buf.raw, {}
+    for off in _entries(raw):
+        nthreads = struct.unpack_from("<I", raw, off + 4)[0]                 # SYSTEM_PROCESS_INFORMATION
         created = struct.unpack_from("<q", raw, off + 0x20)[0]
         name_len, name_ptr = struct.unpack_from("<H6xQ", raw, off + 0x38)          # UNICODE_STRING ImageName
         pid, ppid = struct.unpack_from("<QQ", raw, off + 0x50)
@@ -187,9 +187,28 @@ def system_processes() -> dict[int, tuple[int, int, str, list[int]]]:
         tids = [struct.unpack_from("<Q", raw, off + 0x100 + 0x50 * i + 0x30)[0]   # SYSTEM_THREAD_INFORMATION.ClientId
                 for i in range(nthreads)]
         out[pid] = (ppid, created, name, tids)
+    return out
+
+
+def _entries(raw: bytes):
+    """Смещения записей SYSTEM_PROCESS_INFORMATION в буфере."""
+    off = 0
+    while True:
+        yield off
+        nxt = struct.unpack_from("<I", raw, off)[0]
         if not nxt:
-            return out
+            return
         off += nxt
+
+
+def write_counters() -> dict[int, tuple[int, int]]:
+    """{pid: (операций записи, байт записано)} у всех процессов — тем же запросом к ядру и без прав (psutil тратит на
+    это секунды: открывает каждый процесс). Считаются вызовы записи (WriteFile и т.п.), не запись через отображение
+    файла в память."""
+    raw = system_info(SystemProcessInformation, 1 << 20).raw
+    return {struct.unpack_from("<Q", raw, off + 0x50)[0]:
+            (struct.unpack_from("<q", raw, off + 0xD8)[0], struct.unpack_from("<q", raw, off + 0xF0)[0])
+            for off in _entries(raw)}
 
 
 def thread_start(tid: int) -> int:

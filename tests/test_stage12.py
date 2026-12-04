@@ -49,8 +49,8 @@ def victim(tmp_path, win):
 
 
 def test_window_pages(win):
-    assert [n for n, _ in win.pages] == ["Обзор", "Проверка", "Находки", "Карантин", "Настройки"]
-    assert win.nav.count() == win.stack.count() == 5
+    assert [n for n, _ in win.pages] == ["Обзор", "Проверка", "Находки", "Карантин", "Монитор", "Настройки"]
+    assert win.nav.count() == win.stack.count() == 6
     assert "Проверок ещё не было" in win.overview.headline.text()
     labels = [win.overview.bases.itemAt(i, gui.QFormLayout.ItemRole.LabelRole).widget().text()
               for i in range(win.overview.bases.rowCount())]

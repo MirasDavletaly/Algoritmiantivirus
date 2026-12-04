@@ -62,6 +62,17 @@ CREATE TABLE IF NOT EXISTS allowhash(  -- разрешённые пользов�
     note TEXT NOT NULL,
     added TEXT NOT NULL
 ) WITHOUT ROWID;
+CREATE TABLE IF NOT EXISTS events(  -- события монитора реального времени
+    id INTEGER PRIMARY KEY,
+    at TEXT NOT NULL,
+    kind TEXT NOT NULL,               -- file | ransomware | process | autorun | status
+    severity INTEGER NOT NULL,
+    title TEXT NOT NULL,
+    path TEXT NOT NULL,
+    pid INTEGER NOT NULL,
+    detail TEXT NOT NULL,             -- JSON: причины, возможные действия, находка (для карантина)
+    state TEXT NOT NULL               -- что с ним сделано
+);
 """
 
 
@@ -241,6 +252,28 @@ class Database:
     def q_delete(self, qid: int) -> None:
         with self._conn() as c:
             c.execute("DELETE FROM quarantine WHERE id=?", (qid,))
+
+    # --- события монитора
+    E_COLS = ("id", "at", "kind", "severity", "title", "path", "pid", "detail", "state")
+    EVENTS_KEEP = 5000
+
+    def ev_add(self, kind: str, severity: int, title: str, path: str, pid: int, detail: str, state: str) -> int:
+        with self._conn() as c:
+            eid = c.execute("INSERT INTO events(at, kind, severity, title, path, pid, detail, state) "
+                            "VALUES(?, ?, ?, ?, ?, ?, ?, ?)",
+                            (datetime.now().isoformat(timespec="seconds"), kind, severity, title, path, pid, detail,
+                             state)).lastrowid
+            c.execute("DELETE FROM events WHERE id <= ?", (eid - self.EVENTS_KEEP,))
+            return eid
+
+    def ev_update(self, eid: int, state: str) -> None:
+        with self._conn() as c:
+            c.execute("UPDATE events SET state=? WHERE id=?", (state, eid))
+
+    def ev_list(self, limit: int = 500) -> list[dict]:
+        rows = self._conn().execute(f"SELECT {', '.join(self.E_COLS)} FROM events ORDER BY id DESC LIMIT ?",
+                                    (limit,)).fetchall()
+        return [dict(zip(self.E_COLS, r)) for r in rows]
 
     # --- разрешённые файлы: по точному содержимому, изменённый файл проверяется заново
     def allow_add(self, sha256: bytes, note: str) -> None:

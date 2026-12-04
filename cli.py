@@ -10,7 +10,7 @@ import sys
 from collections import Counter
 from pathlib import Path
 
-from avcore import boot, config, files, jobs, network, offline, persistence, quarantine, report, restorepoint, updater
+from avcore import config, files, jobs, quarantine, report, restorepoint, updater
 from avcore.db import Database
 from avcore.models import SEVERITY_RU, Severity
 from avcore.signatures import YaraEngine
@@ -58,16 +58,12 @@ def output(result, data: Path) -> int:
 
 def cmd_offline(args, data: Path, settings: config.Settings, db: Database) -> int:
     """Офлайн-проверка Windows, которая не запущена: с флешки WinPE или диск, подключённый к этому компьютеру."""
-    roots, problems = offline.find_targets()
+    roots, problems = jobs.offline_targets()
     for p in problems:
-        print(f"! {p.path}: {p.reason}", file=sys.stderr)
+        print(f"! {p}", file=sys.stderr)
     if args.list:
         for root in roots:
-            try:
-                info = offline.describe(offline.OfflineRegistry(os.path.join(root, "Windows")))
-                print(f"{root}  {info['Система']}, компьютер {info['Имя компьютера']}")
-            except (OSError, ValueError) as e:
-                print(f"{root}  реестр не прочитан: {getattr(e, 'strerror', None) or e}")
+            print(jobs.offline_label(root))
         if not roots:
             print("Установок Windows (кроме работающей) не найдено.")
         return 0
@@ -77,43 +73,28 @@ def cmd_offline(args, data: Path, settings: config.Settings, db: Database) -> in
               if not roots else f"Найдено несколько установок Windows: {', '.join(roots)} — укажите --target.",
               file=sys.stderr)
         return 2
-    engine, warnings, admin = jobs.prepare(data, db)
-    for w in warnings:
-        print("! " + w, file=sys.stderr)
-    warnings.append("Офлайн-проверка: процессы, память, перехваты функций и сетевые соединения не проверяются — "
-                    "система не запущена. Кэш проверенных файлов не используется: его могли заполнить, пока в "
-                    "системе работал руткит.")
-    max_size = (args.max_size or settings.max_file_size_mb) * 2**20
-    workers = args.workers or settings.worker_count()
+    line_open = False
+
+    def progress(stats: Counter, current: str) -> None:
+        nonlocal line_open
+        line_open = True
+        print_progress(stats, current)
+
+    def stage(text: str) -> None:
+        nonlocal line_open
+        sys.stderr.write(("\n" if line_open else "") + text + "\n")
+        line_open = False
+
     try:
-        with offline.open_target(root, workers) as t:
-            print(f"Цель: {t.root} — {t.info['Система']}, компьютер {t.info['Имя компьютера']}", file=sys.stderr)
-            targets = files.quick_targets() if args.quick else [files.Target(t.root)]
-            result = files.scan(targets, db=db, yara_engine=engine, profile="offline", quick_filter=args.quick,
-                                max_size=max_size, workers=workers, use_cache=False, exclude=[str(data)],
-                                progress=print_progress)
-            sys.stderr.write("\n")
-            if not result.interrupted:
-                sys.stderr.write("Автозапуск целевой системы (реестр из файлов кустов, задачи, WMI)…\n")
-                jobs.merge(result, persistence.scan(db, engine, max_size=max_size, workers=workers, use_cache=False,
-                                               reg=t.reg, cls=offline.OfflineCollector))
-                sys.stderr.write("Драйверы целевой системы…\n")
-                jobs.merge(result, offline.drivers_scan(db, engine, t.reg, max_size=max_size, workers=workers))
-                sys.stderr.write("Сетевые настройки целевой системы (hosts, DNS, прокси, NRPT)…\n")
-                jobs.merge(result, network.scan(db, engine, max_size=max_size, workers=workers, use_cache=False,
-                                           reg=t.reg, live=False))
-                if offline.is_winpe():      # загружены с флешки: диски компьютера — это диски проверяемой системы
-                    sys.stderr.write("Загрузочные области…\n")
-                    jobs.merge(result, boot.scan(db, engine, max_size=max_size, use_cache=False))
-            result.skipped += t.skipped + t.reg.problems
-            info = t.info
+        result = jobs.run_offline(root, data, settings, db, quick=args.quick, max_size_mb=args.max_size or 0,
+                                  workers=args.workers or 0, progress=progress, stage=stage,
+                                  warn=lambda w: print("! " + w, file=sys.stderr))
     except (OSError, ValueError) as e:
         print(f"Цель {root} не открыта: {getattr(e, 'strerror', None) or e}"
-              + ("" if admin else " (запустите от имени администратора)"), file=sys.stderr)
+              + ("" if is_admin() else " (запустите от имени администратора)"), file=sys.stderr)
         return 2
-    result.info = {"Доступ": "администратор" if admin else "обычный пользователь",
-                   "Загрузка": "WinPE (флешка)" if offline.is_winpe() else "работающая Windows, целевой диск подключён",
-                   **info, **jobs.db_info(db, engine), **result.info, "warnings": warnings}
+    if line_open:
+        sys.stderr.write("\n")
     print(jobs.headline(result))
     for line in jobs.summaries(result):
         print(line)
@@ -310,6 +291,87 @@ def cmd_quarantine(args, data: Path, settings: config.Settings, db: Database) ->
     return 2 if failed else 0
 
 
+def print_alert(a) -> None:
+    print(f"\n#{a.id} {a.at.replace('T', ' ')} [{SEVERITY_RU[Severity(a.severity)]}] {a.title}"
+          + (f" — {a.state}" if a.state != "новое" else ""))
+    if a.path:
+        print(f"  {a.path}")
+    for r in a.reasons[:14]:
+        print(f"  - {r}")
+
+
+def cmd_monitor(args, data: Path, settings: config.Settings, db: Database) -> int:
+    """Монитор в реальном времени: в этой консоли (run), состояние, события, автозапуск при входе (со значком в трее)."""
+    import queue
+    from avcore import realtime
+    if args.action == "status":
+        st = realtime.state(db)
+        print(f"Монитор: работает, PID {st['pid']} — {st['mode']}" if st else "Монитор: не запущен")
+        for p in (st or {}).get("problems", []):
+            print(f"! {p}")
+        info = realtime.autostart_info()
+        print("Автозапуск: " + (f"при входе в Windows{', с наивысшими правами' if info['highest'] else ''}"
+                                f"{'' if info['enabled'] else ' (задача отключена)'} — {info['command']}" if info else "нет"))
+        return 0
+    if args.action == "events":
+        for r in reversed(db.ev_list(args.limit)):
+            print_alert(realtime.Alert.from_row(r))
+        return 0
+    if args.action in ("install", "uninstall"):
+        try:
+            if args.action == "uninstall":
+                print("Автозапуск монитора отключён." if realtime.remove_autostart() else "Автозапуска монитора и не было.")
+            else:
+                exe, a = config.gui_command("--tray", "--data-dir", str(data))
+                realtime.install_autostart(exe, a)
+                print(f"Монитор будет запускаться при входе в Windows с наивысшими правами (значок в трее): задача "
+                      f"«{realtime.TASK_NAME}». Запустить сейчас: schtasks /run /tn \"{realtime.TASK_NAME}\"")
+        except OSError as e:
+            print(f"Не выполнено: {e}" + ("" if is_admin() else " — запустите консоль от имени администратора"),
+                  file=sys.stderr)
+            return 2
+        return 0
+    if st := realtime.state(db):
+        print(f"Монитор уже работает (PID {st['pid']}) — второй не запускается.", file=sys.stderr)
+        return 2
+    alerts: queue.Queue = queue.Queue()
+    m = realtime.Monitor(data, settings, db, alerts.put)
+    print("Запуск монитора…", file=sys.stderr)
+    m.start()
+    print("Ctrl+C — остановить.", file=sys.stderr)
+    try:
+        while True:
+            try:
+                a = alerts.get(timeout=1)
+            except queue.Empty:
+                continue
+            print_alert(a)
+            urgent = a.kind == "ransomware" or "resume" in a.actions       # процесс приостановлен — ждёт решения
+            choices = [x for x in ("kill", "resume") if x in a.actions] if urgent else []
+            if not choices:
+                continue
+            names = {"kill": "[з]авершить процесс", "resume": "[в]озобновить — это я"}
+            try:
+                answer = input("Решение: " + ", ".join(names[c] for c in choices) + "; Enter — позже: ").strip().lower()
+            except EOFError:
+                answer = ""
+            action = {"з": "kill", "в": "resume"}.get(answer[:1])
+            if action not in choices:
+                continue
+            try:
+                print(realtime.act(db, a, action))
+            except (OSError, ValueError) as e:
+                print(f"Не выполнено: {e}", file=sys.stderr)
+                continue
+            if action == "kill" and a.finding and a.finding.get("path"):
+                print(f"Файл процесса — в карантин: avscan quarantine add \"{a.finding['path']}\"")
+    except KeyboardInterrupt:
+        pass
+    finally:
+        m.stop()
+    return 0
+
+
 def cmd_info(args, data: Path, settings: config.Settings, db: Database) -> int:
     engine = YaraEngine([config.BUNDLED_RULES, data / "rules"], data / "rules.compiled")
     print(f"Папка данных:        {data}")
@@ -404,6 +466,11 @@ def main(argv: list[str] | None = None) -> int:
     q.add_argument("--to", help="restore: в эту папку, а не на прежнее место")
     q.add_argument("--overwrite", action="store_true", help="restore: заменить существующий файл или значение")
     q.add_argument("--allow", action="store_true", help="restore: добавить файл в разрешённые (ложное срабатывание)")
+    m = sub.add_parser("monitor", help="монитор в реальном времени: новые файлы, шифровальщики, процессы, автозапуск")
+    m.add_argument("action", nargs="?", default="run", choices=("run", "status", "events", "install", "uninstall"),
+                   help="run — работать в этой консоли (по умолчанию); status — работает ли; events — последние события; "
+                        "install/uninstall — запуск при входе в Windows со значком в трее (нужны права администратора)")
+    m.add_argument("--limit", type=int, default=30, help="events: сколько событий показать")
     sub.add_parser("info", help="состояние баз и настроек")
     args = ap.parse_args(argv)
 
@@ -413,7 +480,7 @@ def main(argv: list[str] | None = None) -> int:
     setup_logging(data, args.verbose)
     settings = config.load_settings(data)
     db = Database(data / "av.db")
-    handler = {**dict.fromkeys(jobs.KINDS, cmd_job), "offline": cmd_offline, "update": cmd_update, "allow": cmd_allow, "quarantine": cmd_quarantine, "info": cmd_info}[args.cmd]
+    handler = {**dict.fromkeys(jobs.KINDS, cmd_job), "offline": cmd_offline, "update": cmd_update, "allow": cmd_allow, "quarantine": cmd_quarantine, "monitor": cmd_monitor, "info": cmd_info}[args.cmd]
     try:
         return handler(args, data, settings, db)
     except Exception:

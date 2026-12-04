@@ -1,0 +1,481 @@
+"""Тесты этапа 13: монитор в реальном времени, значок в трее, офлайн-проверка из окна.
+
+Монитор работает на временных папках (roots=…): приманки и «шифрование» — только там. Шифровальщик —
+безвредный testkit/ransomsim.py; опасный процесс — копия лаунчера venv, чей хеш временная база считает «известным
+ВПО». Без прав администратора проверяется режим без ETW (опрос процессов, счётчики записи); от администратора —
+ещё ETW и задача автозапуска. Окно — без экрана (QT_QPA_PLATFORM=offscreen), диалоги подменены.
+"""
+import ctypes
+import hashlib
+import os
+import shutil
+import struct
+import subprocess
+import sys
+import time
+import winreg
+from pathlib import Path
+
+import psutil
+import pytest
+import win32api
+import win32con
+
+os.environ.setdefault("QT_QPA_PLATFORM", "offscreen")
+from PySide6.QtWidgets import QApplication  # noqa: E402
+
+import cli  # noqa: E402
+import gui  # noqa: E402
+from avcore import config, etw, files, jobs, persistence, realtime  # noqa: E402
+from avcore.db import Database  # noqa: E402
+from avcore.models import Severity  # noqa: E402
+from avcore.winapi import is_admin  # noqa: E402
+from test_stage9 import target  # noqa: E402,F401 — фикстура «выключенной Windows» во временной папке
+
+ROOT = Path(__file__).resolve().parent.parent
+ADMIN = is_admin()
+CRITICAL_ACTIONS = {"kill", "resume"}
+
+
+def wait_for(pred, timeout: float):
+    end = time.monotonic() + timeout
+    while time.monotonic() < end:
+        if r := pred():
+            return r
+        time.sleep(0.2)
+    return None
+
+
+def sha(data: bytes) -> bytes:
+    return hashlib.sha256(data).digest()
+
+
+@pytest.fixture
+def mon(tmp_path):
+    """Фабрика мониторов на временных папках: docs — сколько папок документов."""
+    made = []
+
+    def make(docs: int = 1, **settings) -> realtime.Monitor:
+        data = tmp_path / "data"
+        data.mkdir(exist_ok=True)
+        roots = [tmp_path / f"docs{i}" for i in range(docs)]
+        drop = tmp_path / "drop"
+        for d in roots + [drop]:
+            d.mkdir(exist_ok=True)
+        alerts = []
+        m = realtime.Monitor(data, config.Settings(**settings), Database(data / "av.db"), alerts.append,
+                             roots=([str(d) for d in roots], [str(drop)]))
+        m.alerts, m.doc_dirs, m.drop_dir = alerts, roots, drop
+        made.append(m)
+        return m
+
+    yield make
+    for m in made:
+        if m.threads:
+            m.stop()
+        m.db.close()
+
+
+# ---------- разбор ETW
+
+def test_etw_structs_and_decode():
+    assert (ctypes.sizeof(etw.EVENT_TRACE_PROPERTIES), ctypes.sizeof(etw.EVENT_RECORD),
+            ctypes.sizeof(etw.EVENT_TRACE_LOGFILEW)) == (120, 112, 448)
+    specs = [("FileObject", 0, etw.IN_POINTER), ("IssuingThreadId", 0, 8), ("FilePath", 0, etw.IN_UNICODE),
+             ("Extra", etw.P_STRUCT, 0)]
+    head = bytearray(112)
+    struct.pack_into("<I", head, 104, len(specs))
+    props, names = b"", b""
+    for name, flags, intype in specs:              # EVENT_PROPERTY_INFO по 24 байта, имена — после них
+        props += struct.pack("<IIHHIHH", flags, 112 + 24 * len(specs) + len(names), intype, 0, 0, 1, 0) + bytes(4)
+        names += name.encode("utf-16-le") + b"\0\0"
+    layout = etw.parse_layout(bytes(head) + props + names)
+    assert layout == [("FileObject", etw.IN_POINTER, 0), ("IssuingThreadId", 8, 0), ("FilePath", etw.IN_UNICODE, 0),
+                      ("Extra", etw.UNPARSED, 0)]
+    path = r"\Device\HarddiskVolume3\Users\bob\Documents\отчёт.docx"
+    data = struct.pack("<QI", 0xFFFF8000DEAD, 1234) + path.encode("utf-16-le") + b"\0\0"
+    assert etw.decode(layout, data) == {"FileObject": 0xFFFF8000DEAD, "IssuingThreadId": 1234, "FilePath": path}
+    assert etw.decode(layout, data[:10]) == {"FileObject": 0xFFFF8000DEAD}         # обрезанное событие — до обрыва
+
+
+@pytest.mark.skipif(ADMIN, reason="проверка отказа без прав")
+def test_etw_needs_admin():
+    with pytest.raises(PermissionError):
+        etw.Session("AntivirusMonitorTest", {"process": (etw.KERNEL_PROCESS, etw.PROCESS_KEYWORD,
+                                                         {etw.PROCESS_START})}, lambda ev: None).start()
+
+
+@pytest.mark.skipif(not ADMIN, reason="ETW принимает только администратор")
+def test_etw_process_start_event():
+    seen = []
+    s = etw.Session("AntivirusMonitorTest", {"process": (etw.KERNEL_PROCESS, etw.PROCESS_KEYWORD,
+                                                         {etw.PROCESS_START})}, seen.append)
+    s.start()
+    try:
+        p = subprocess.Popen(["cmd.exe", "/c", "exit"], creationflags=0x08000000)
+        p.wait(10)
+        ev = wait_for(lambda: next((e for e in seen if e.props.get("ProcessID") == p.pid), None), 10)
+        assert ev and ev.props["ParentProcessID"] == os.getpid() and ev.props["ImageName"].lower().endswith("cmd.exe")
+    finally:
+        s.stop()
+
+
+# ---------- признаки шифрования
+
+def test_looks_encrypted(tmp_path):
+    rnd = os.urandom(8192)
+    text = ("обычный текст документа " * 400).encode("utf-8")
+    le = realtime.looks_encrypted
+    assert le("a.docx", data=rnd)[1] == 1.0                                       # нет заголовка ZIP
+    assert le("a.docx", data=b"PK\x03\x04" + rnd) is None                          # настоящий формат — норма
+    assert le("a.jpg", data=b"\xff\xd8\xff\xe0" + rnd) is None
+    assert le("clip.mp4", data=b"\0\0\0\x18ftypmp42" + rnd) is None
+    assert le("a.txt", data=rnd)[1] == 1.0
+    assert le("a.txt", data=text) is None                                          # низкая энтропия
+    hit = le("a.pdf.avlocked", "a.pdf", data=rnd)
+    assert hit[1] == 1.0 and "переименован" in hit[0]
+    assert le("cache.bin7", data=rnd)[1] == realtime.WEAK_WEIGHT                   # неизвестное — слабый признак
+    assert le("setup.tmp", data=rnd) is None and le("disk.vhdx", data=rnd) is None
+    assert le("a.txt", data=rnd[:200]) is None                                     # слишком мало байт
+    f = tmp_path / "doc.xlsx"
+    f.write_bytes(rnd)
+    assert le(str(f))[1] == 1.0
+
+
+# ---------- кто виноват
+
+def test_culprit_by_write_counters(mon, tmp_path, monkeypatch):
+    """Без ETW: выбирается единственный процесс, записавший примерно столько, сколько весят испорченные файлы, и
+    только внезапно; большой посторонний писатель (как VS Code в первой пробе) не выбирается никогда."""
+    m = mon()
+    f = tmp_path / "docs0" / "a.docx"
+    f.write_bytes(os.urandom(300_000))
+    now = time.monotonic()
+    prior = {101: (0, 0), 102: (0, 0), 104: (0, 0), 105: (0, 0)}
+    base = {101: (0, 0), 102: (5, 2_000_000), 104: (0, 0), 105: (30, 3_000_000)}
+    m.samples.extend([(now - 40, prior), (now - 10, base)])                       # since − 2 ≥ now − 10 > now − 40
+    cur = {}
+    monkeypatch.setattr(realtime.memory, "write_counters", lambda: cur)
+    monkeypatch.setattr(realtime, "proc_info", lambda pid: (f"p{pid}.exe", ""))
+    since, paths = now - 3, [str(f)]
+
+    cur.update({101: (40, 700_000), 102: (900, 2_000_000 + 30_000_000)})          # виновник + 30 МБ постороннего
+    pid, how, auto = m.culprit(paths, since)
+    assert (pid, auto) == (101, True) and "0.3 МБ" in how
+
+    cur.clear()
+    cur.update({102: (900, 32_000_000)})                                           # только посторонний
+    pid, how, auto = m.culprit(paths, since)
+    assert pid is None and not auto and "не определён однозначно" in how and "p102.exe" in how
+
+    cur.update({101: (40, 700_000), 104: (60, 2_000_000)})                         # двое подходящих
+    assert m.culprit(paths, since)[0] is None
+
+    cur.clear()
+    cur.update({105: (80, 3_000_000 + 1_000_000)})                                 # писал так же и до атаки
+    pid, how, auto = m.culprit(paths, since)
+    assert (pid, auto) == (105, False) and "до атаки" in how
+
+    cur.clear()
+    cur.update({101: (40, 700_000)})
+    monkeypatch.setattr(realtime, "proc_info", lambda pid: ("code.exe", r"C:\Program Files\VS Code\Code.exe"))
+    monkeypatch.setattr(m, "_look", lambda path: (None, {"ms": True}))
+    pid, how, auto = m.culprit(paths, since)
+    assert (pid, auto) == (101, False) and "Microsoft" in how
+
+    tiny = tmp_path / "docs0" / "b.txt"
+    tiny.write_bytes(os.urandom(3000))
+    assert m.culprit([str(tiny)], since)[0] is None                               # мало данных — не угадываем
+
+    m.file_ops.extend([(now - 2, 777, etw.FILE_RENAME, "x")] * 5)                 # события ETW — точно
+    pid, how, auto = m.culprit(paths, since)
+    assert (pid, auto) == (777, True) and "ETW" in how
+
+
+def test_act_refuses_reused_pid(tmp_path):
+    db = Database(tmp_path / "av.db")
+    try:
+        for created in (1.0, 0.0):            # время запуска не совпало / неизвестно — PID мог достаться другому
+            with pytest.raises(ProcessLookupError):
+                realtime.act(db, realtime.Alert("process", 3, "t", pid=os.getpid(), created=created), "kill")
+        assert psutil.pid_exists(os.getpid())
+    finally:
+        db.close()
+
+
+# ---------- монитор целиком
+
+@pytest.mark.parametrize("mode", ["rename", "inplace", "copy"])
+def test_ransomsim_detected(mon, mode):
+    m = mon()
+    assert m.start()
+    sim = subprocess.Popen([sys.executable, str(ROOT / "testkit" / "ransomsim.py"),
+                            str(m.doc_dirs[0] / "AvRansomTest"), "--mode", mode, "--hold", "25"],
+                           stdout=subprocess.PIPE, text=True, encoding="utf-8")
+    pid = int(sim.stdout.readline().split()[1])          # PID настоящего интерпретатора (лаунчер venv — родитель)
+    try:
+        a = wait_for(lambda: next((a for a in m.alerts if a.kind == "ransomware"), None), 25)
+        assert a, [x.title for x in m.alerts]
+        assert a.severity == Severity.HIGH and any("шифровальщики" in r for r in a.reasons)
+        assert a.pid in (0, pid), f"чужой процесс назван виновником: {a.title}"
+        if a.pid and m.etw:
+            assert "resume" in a.actions
+        if "resume" in a.actions:
+            assert psutil.Process(pid).status() == psutil.STATUS_STOPPED
+            assert realtime.act(m.db, a, "kill") == f"PID {pid}: процесс завершён"
+            assert wait_for(lambda: not psutil.pid_exists(pid), 10)
+        rows = m.db.ev_list()
+        assert any(r["kind"] == "ransomware" for r in rows)
+    finally:
+        sim.kill()
+        subprocess.run(["taskkill", "/F", "/PID", str(pid)], capture_output=True)
+
+
+def test_decoys_trigger_incident(mon):
+    m = mon(docs=2)
+    m.start()
+    decoys = [d / realtime.DECOY_NAME for d in m.doc_dirs]
+    for d in decoys:
+        assert d.read_bytes() == realtime.DECOY_DATA
+        assert win32api.GetFileAttributes(str(d)) & win32con.FILE_ATTRIBUTE_HIDDEN
+    for d in decoys:
+        d.rename(d.with_suffix(".locked"))
+    a = wait_for(lambda: next((a for a in m.alerts if a.kind == "ransomware"), None), 10)
+    assert a and sum("приманка" in r for r in a.reasons) == 2
+    assert a.pid == 0 and "мало данных" in "\n".join(a.reasons)          # переименовал pytest — виновник не угадан
+
+
+def test_remove_decoys_only_intact(tmp_path):
+    a, b = tmp_path / "a", tmp_path / "b"
+    a.mkdir()
+    b.mkdir()
+    assert len(realtime.plant_decoys([str(a), str(b)])) == 2
+    win32api.SetFileAttributes(str(b / realtime.DECOY_NAME), win32con.FILE_ATTRIBUTE_NORMAL)
+    (b / realtime.DECOY_NAME).write_bytes(b"user data")
+    assert realtime.remove_decoys([str(a), str(b)]) == 1
+    assert not (a / realtime.DECOY_NAME).exists() and (b / realtime.DECOY_NAME).exists()
+
+
+def test_new_executable_scanned(mon):
+    m = mon()
+    m.start()
+    data = b"MZ" + os.urandom(4096)
+    m.db.add_hashes([(sha(data), "Test.Harmless (тест)", "test")])
+    bad = m.drop_dir / "invoice.exe"
+    bad.write_bytes(data)
+    a = wait_for(lambda: next((a for a in m.alerts if a.kind == "file"), None), 15)
+    assert a and a.path == str(bad) and a.finding["severity"] == "CRITICAL"
+    assert {"quarantine", "allow"} <= set(a.actions) and "Test.Harmless" in "\n".join(a.reasons)
+
+
+def test_known_bad_process_suspended(mon, tmp_path):
+    """Запуск «известного ВПО» (копия лаунчера venv): процесс приостановлен; «Возобновить — это я» — работает
+    дальше, и монитор его больше не трогает."""
+    d = tmp_path / "victim"
+    d.mkdir()
+    exe = d / "victim.exe"
+    shutil.copy(sys.executable, exe)
+    shutil.copy(Path(sys.prefix) / "pyvenv.cfg", d)
+    m = mon()
+    m.db.add_hashes([(sha(exe.read_bytes()), "Test.Harmless (тест)", "test")])
+    m.start()
+    p = subprocess.Popen([str(exe), "-c", "import os, time; print(os.getpid(), flush=True); time.sleep(40)"],
+                         stdout=subprocess.PIPE, text=True)
+    child = int(p.stdout.readline())
+    try:
+        a = wait_for(lambda: next((a for a in m.alerts if a.kind == "process" and a.pid == p.pid), None), 15)
+        assert a, [x.title for x in m.alerts]
+        assert a.severity == Severity.CRITICAL and CRITICAL_ACTIONS <= set(a.actions)
+        assert psutil.Process(p.pid).status() == psutil.STATUS_STOPPED
+        assert realtime.act(m.db, a, "resume") == f"PID {p.pid}: возобновлён — это вы"
+        assert psutil.Process(p.pid).status() == psutil.STATUS_RUNNING
+        again = m.check_process(p.pid, os.getpid(), str(exe), realtime.memory.system_processes())
+        assert again and "resume" not in again.actions and any("уже возобновили" in r for r in again.reasons)
+        assert psutil.Process(p.pid).status() == psutil.STATUS_RUNNING
+    finally:
+        p.kill()
+        subprocess.run(["taskkill", "/F", "/PID", str(child)], capture_output=True)
+
+
+def test_autorun_diff_reports_new_run_value(mon, tmp_path):
+    m = mon()
+    m.engine = jobs.prepare(m.data, m.db)[0]
+    m.proc_scanner = files.FileScanner(m.db, m.engine, quick_filter=False, max_size=50 * 2**20, use_cache=True,
+                                       dedup_links=False)
+    m.autorun_base = {realtime.entry_key(e) for e in persistence.collect()[0]}
+    exe = tmp_path / "updater.exe"
+    shutil.copy(Path(sys.executable).parent / "pytest.exe", exe)              # безвредный неподписанный PE
+    name = "AvStage13Test"
+    key = winreg.OpenKey(winreg.HKEY_CURRENT_USER, r"Software\Microsoft\Windows\CurrentVersion\Run", 0,
+                         winreg.KEY_SET_VALUE)
+    winreg.SetValueEx(key, name, 0, winreg.REG_SZ, f'"{exe}" --silent')
+    try:
+        alerts = m.autorun_diff()
+    finally:
+        winreg.DeleteValue(key, name)
+        key.Close()
+    (a,) = [a for a in alerts if name in a.title]
+    assert a.kind == "autorun" and "disable" in a.actions and a.finding["evidence"]["name"] == name
+    assert any(r["id"] == a.id for r in m.db.ev_list())
+    assert not [x for x in m.autorun_diff() if name in x.title]                  # удалённая запись — не новая
+
+
+def test_cli_monitor_status_and_events(tmp_path, capsys):
+    data = str(tmp_path / "data")
+    assert cli.main(["--data-dir", data, "monitor", "status"]) == 0
+    assert "не запущен" in capsys.readouterr().out
+    db = Database(tmp_path / "data" / "av.db")
+    db.ev_add("file", 3, "Угроза в новом файле: x.exe", r"C:\x.exe", 0, '{"reasons": ["причина"]}', "новое")
+    db.close()
+    assert cli.main(["--data-dir", data, "monitor", "events"]) == 0
+    out = capsys.readouterr().out
+    assert "Угроза в новом файле: x.exe" in out and "причина" in out
+
+
+@pytest.mark.skipif(ADMIN, reason="проверка отказа без прав")
+def test_autostart_needs_admin(monkeypatch):
+    monkeypatch.setattr(realtime, "TASK_NAME", "Antivirus Monitor Test")
+    with pytest.raises(PermissionError):
+        realtime.install_autostart(sys.executable, ["-c", "pass"])
+    assert realtime.autostart_info() is None
+
+
+@pytest.mark.skipif(not ADMIN, reason="задачу с наивысшими правами создаёт только администратор")
+def test_autostart_task(monkeypatch, tmp_path):
+    monkeypatch.setattr(realtime, "TASK_NAME", "Antivirus Monitor Test")
+    exe, args = config.gui_command("--tray", "--data-dir", str(tmp_path))
+    realtime.install_autostart(exe, args)
+    try:
+        info = realtime.autostart_info()
+        assert info["highest"] and info["enabled"] and "--tray" in info["command"]
+    finally:
+        assert realtime.remove_autostart()
+    assert not realtime.remove_autostart() and realtime.autostart_info() is None
+
+
+# ---------- окно
+
+@pytest.fixture(scope="module")
+def app():
+    return QApplication.instance() or QApplication([])
+
+
+@pytest.fixture
+def win(app, tmp_path, monkeypatch):
+    said = []
+    monkeypatch.setattr(gui, "confirm", lambda parent, text, title="": said.append(text) or True)
+    monkeypatch.setattr(gui, "inform", lambda parent, text, error=False: said.append(text))
+    monkeypatch.setattr(gui.restorepoint, "create", lambda desc: (False, "тест: точка не создаётся"))
+    data = tmp_path / "data"
+    data.mkdir()
+    made = []
+
+    def make(host: bool = False) -> gui.MainWindow:
+        w = gui.MainWindow(data, host=host)
+        w.said = said
+        made.append(w)
+        return w
+
+    yield make
+    for w in made:
+        w.close()
+
+
+def wait(w) -> None:
+    assert w.task.wait(180_000)
+    for _ in range(5):
+        QApplication.processEvents()
+
+
+def test_monitor_page_events_and_cure(win, tmp_path):
+    w = win()
+    bad = tmp_path / "drop" / "invoice.exe"
+    bad.parent.mkdir()
+    bad.write_bytes(b"MZ" + os.urandom(2048))
+    finding = {"module": "files", "title": "Известное ВПО: Test.Harmless", "path": str(bad), "severity": "CRITICAL",
+               "confidence": 100, "reasons": ["хеш совпал с базой (тест)"], "evidence": {}, "action": "quarantine"}
+    m = realtime.Monitor(w.data, w.settings, w.db, roots=([], []))
+    m._emit(realtime.Alert("file", Severity.CRITICAL, "Угроза в новом файле: invoice.exe", str(bad),
+                           finding["reasons"], 0, ["quarantine", "allow"], finding))
+    m._emit(realtime.Alert("status", Severity.INFO, "Монитор запущен (тест)", notify=False))
+    page = w.monitor_page
+    page.refresh(force=True)
+    assert page.table.rowCount() == 2 and page.table.item(1, 2).text() == "Угроза в новом файле: invoice.exe"
+    assert "выключена" in page.headline.text() and page.on_button.isEnabled() and not page.off_button.isEnabled()
+    page.table.selectRow(1)
+    text = page.detail.toPlainText()
+    assert "хеш совпал с базой" in text and "Что можно сделать" in text
+    assert page.acts["cure"].isEnabled() and page.acts["allow"].isEnabled()
+    assert not page.acts["kill"].isEnabled() and not page.acts["resume"].isEnabled()
+    page.cure()
+    assert "в карантин: " + str(bad) in w.said[-1]
+    wait(w)
+    assert not bad.exists() and "✔ №1" in w.said[-1]
+    assert w.db.ev_list()[1]["state"] == "обезврежено"
+    page.table.selectRow(0)
+    assert not page.acts["seen"].isEnabled()                              # служебное событие
+    assert "Монитор" in [n for n, _ in w.pages]
+
+
+def test_host_window_decision_resumes_process(win, monkeypatch):
+    """Монитор в этом процессе (без трея в offscreen): опасный процесс приостановлен → окно решения → «это я»."""
+    w = win(host=True)
+    p = subprocess.Popen([sys.executable, "-c", "import time; time.sleep(40)"])
+    try:
+        realtime.suspend(p.pid)
+        asked = []
+        monkeypatch.setattr(gui, "decide_dialog", lambda a: asked.append(a) or "resume")
+        m = realtime.Monitor(w.data, w.settings, w.db, w.bridge.alert.emit, roots=([], []))
+        m._emit(realtime.Alert("process", Severity.CRITICAL, f"Запущен подозрительный процесс: python.exe (PID {p.pid})",
+                               "", ["известное ВПО (тест)"], p.pid, ["kill", "resume"]))
+        QApplication.processEvents()
+        assert asked and asked[0].pid == p.pid
+        assert psutil.Process(p.pid).status() == psutil.STATUS_RUNNING
+        assert w.db.ev_list()[0]["state"] == "возобновлён — это вы" and not w.attention
+        assert realtime._trusted(w.db, p.pid)
+    finally:
+        p.kill()
+
+
+def test_tray_icons_and_status(win):
+    for state in gui.TRAY:
+        assert not gui.shield_icon(state).isNull()
+    w = win()
+    db = w.db
+    db.set_meta("monitor", '{"pid": %d, "at": "%s", "mode": "ограниченный: без прав администратора", "etw": false, '
+                           '"lost": 0, "dropped": 0, "overflow": 3, "docs": ["D:\\\\Docs"], "drops": [], "decoys": 1, '
+                           '"problems": ["тест"]}' % (os.getpid(), realtime.datetime.now().isoformat(timespec="seconds")))
+    state, head, details = gui.monitor_status(db, None)
+    assert state == "warn" and "работает" in head and "D:\\Docs" in details and "! тест" in details
+    assert "Пропущено событий из-за нагрузки: 3" in details
+    w.monitor_page.refresh()
+    assert not w.monitor_page.on_button.isEnabled() and not w.monitor_page.off_button.isEnabled()
+    w.overview.refresh_monitor()
+    assert "работает" in w.overview.monitor.text()
+
+
+def test_settings_monitor_folders(win, tmp_path):
+    w = win()
+    sp = w.settings_page
+    sp.folders.addItem(str(tmp_path))
+    sp.decoys.setChecked(False)
+    sp.save()
+    s = config.load_settings(w.data)
+    assert s.monitor_folders == [str(tmp_path)] and s.monitor_decoys is False
+
+
+def test_gui_offline_scan(win, target):  # noqa: F811
+    w = win()
+    sp = w.scan_page
+    sp.kind.setCurrentIndex(sp.kind.findData("offline"))
+    assert not sp.offline_box.isHidden() and sp.no_cache.isHidden() and sp.paths.isHidden()
+    sp.target.clear()
+    sp.start()
+    assert "Выберите систему" in w.said[-1] and w.task is None
+    sp.target.addItem("тест", str(target))
+    sp.start()
+    wait(w)
+    log = sp.log.toPlainText()
+    assert "Офлайн-проверка — начало" in log and "VICTIM-PC" in log and "Отчёт:" in log
+    assert any("evil.exe" in f["path"].lower() for f in w.findings_page.findings)
+    assert w.findings_page.report.currentText().split(" — ")[1] == "Офлайн-проверка"

@@ -363,6 +363,43 @@ def _module_signs(path: str, t: dict | None, hosts: list[Proc]) -> list[tuple[in
     return extra
 
 
+def judge(p: Proc, par: Proc | None, scanner: files.FileScanner, look, parsed=None, forced=()):
+    """Вердикт процесса по файлу, команде и родителю (без памяти: её признаки приходят в forced).
+    look(путь) → (Outcome или None, подпись или None) — проверка файла (scan берёт готовую, монитор проверяет сразу).
+    parsed — разбор команды (cmdline.parse) или None — разобрать здесь. → (находка, разрешён, подпись образа, Microsoft)."""
+    if parsed is None and p.command and p.name.lower() in INTERPRETERS:
+        parsed = cmdline.parse(p.command)
+    target = parsed.target if parsed and os.path.isfile(parsed.target) else ""
+    img_out, img_trust = look(p.exe) if p.exe and os.path.isabs(p.exe) else (None, None)
+    img_ms = bool(img_trust and img_trust["status"] == "valid" and img_trust.get("ms"))
+    subject = p.exe
+    if img_ms and target and os.path.normcase(target) != os.path.normcase(p.exe) and look(target)[0]:
+        subject = target                     # интерпретатор Microsoft: оценивается скрипт или DLL из команды
+    out = (look(subject)[0] if subject != p.exe else img_out) if subject else None
+    forced = (list(parsed.rules) if parsed else []) + list(forced)
+    if p.exe and not img_ms and cmdline.system_twin(p.exe):
+        forced.append((35, f"имя системного файла Windows «{os.path.basename(p.exe)}», а запущен не из папки Windows "
+                           "— маскировка под системный процесс"))
+    exe_missing = bool(p.exe) and os.path.isabs(p.exe) and files.missing(p.exe)
+    if exe_missing:
+        forced.append((40, "файла процесса нет на диске — удалён после запуска (так ВПО заметает следы; "
+                           "бывает и у программ, обновившихся на ходу)"))
+    finding, allowed = files.context_verdict(scanner, subject or p.name, out, [], forced)
+    if finding:
+        finding.module = "processes"
+        finding.title = f"Процесс {p.name} (PID {p.pid})"
+        finding.path = subject or p.exe or p.name
+        head = [f"Файл: {p.exe or 'неизвестен'}" + (" (не найден на диске)" if exe_missing else ""),
+                f"Командная строка: {p.command or '—'}",
+                f"Родитель: {par.name} (PID {par.pid})" if par else f"Родитель: PID {p.ppid} (уже завершён)",
+                f"Пользователь: {p.user or '?'}"]
+        head += [f"Проверяемый файл — аргумент команды: {subject}"] if subject != p.exe else []
+        head += [f"Раскодированная команда PowerShell: {parsed.decoded[:300]}"] if parsed and parsed.decoded else []
+        finding.reasons[:0] = head
+        finding.evidence.update(pid=p.pid, command=p.command)
+    return finding, allowed, img_trust, img_ms
+
+
 def scan(db, yara_engine, *, max_size: int, workers: int, use_cache: bool = True, deep: bool = False,
          pids: list[int] | None = None) -> ScanResult:
     result = ScanResult(profile="memory", started=datetime.now())
@@ -421,6 +458,10 @@ def scan(db, yara_engine, *, max_size: int, workers: int, use_cache: bool = True
     trusts = {k: trust_of(k) for k in inspected}
     system = {p.pid for p in targets if _system_proc(p, trusts)}
 
+    def look(path):
+        key = os.path.normcase(path)
+        return (inspected[key][0], trusts.get(key)) if key in inspected else (None, None)
+
     hosts: dict[str, list[Proc]] = {}
     module_path = {}
     for p in targets:
@@ -443,40 +484,12 @@ def scan(db, yara_engine, *, max_size: int, workers: int, use_cache: bool = True
             result.skipped.append(Skipped(f"{p.name} (PID {p.pid})", why))
         if p.pid == me:
             continue
-        pr = parsed.get(p.pid)
-        target = pr.target if pr and os.path.isfile(pr.target) else ""
-        img_trust = trusts.get(os.path.normcase(p.exe)) if p.exe else None
-        img_ms = bool(img_trust and img_trust["status"] == "valid" and img_trust.get("ms"))
-        subject = target if img_ms and target and os.path.normcase(target) != os.path.normcase(p.exe) and \
-            os.path.normcase(target) in inspected and inspected[os.path.normcase(target)][0] else p.exe
-        out = inspected.get(os.path.normcase(subject), (None, None))[0] if subject else None
-
-        forced = list(pr.rules) if pr else []
-        forced += parents.get(p.pid, [])
-        forced += (m or {}).get("reasons", [])
-        if p.exe and not img_ms and cmdline.system_twin(p.exe):
-            forced.append((35, f"имя системного файла Windows «{os.path.basename(p.exe)}», а запущен не из папки Windows "
-                               "— маскировка под системный процесс"))
-        exe_missing = bool(p.exe) and os.path.isabs(p.exe) and files.missing(p.exe)
-        if exe_missing:
-            forced.append((40, "файла процесса нет на диске — удалён после запуска (так ВПО заметает следы; "
-                               "бывает и у программ, обновившихся на ходу)"))
-        finding, allowed = files.context_verdict(scanner, subject or p.name, out, [], forced)
         if m and m["partial"]:
             result.skipped.append(Skipped(f"{p.name} (PID {p.pid})", m["partial"]))
         par = procs.get(p.ppid)
+        finding, allowed, img_trust, img_ms = judge(p, par, scanner, look, parsed.get(p.pid),
+                                                    parents.get(p.pid, []) + (m or {}).get("reasons", []))
         if finding:
-            finding.module = "processes"
-            finding.title = f"Процесс {p.name} (PID {p.pid})"
-            finding.path = subject or p.exe or p.name
-            head = [f"Файл: {p.exe or 'неизвестен'}" + (" (не найден на диске)" if exe_missing else ""),
-                    f"Командная строка: {p.command or '—'}",
-                    f"Родитель: {par.name} (PID {par.pid})" if par else f"Родитель: PID {p.ppid} (уже завершён)",
-                    f"Пользователь: {p.user or '?'}"]
-            head += [f"Проверяемый файл — аргумент команды: {subject}"] if subject != p.exe else []
-            head += [f"Раскодированная команда PowerShell: {pr.decoded[:300]}"] if pr and pr.decoded else []
-            finding.reasons[:0] = head
-            finding.evidence.update(pid=p.pid, command=p.command)
             findings.append(finding)
         inventory.append({
             "pid": p.pid, "ppid": p.ppid, "parent": par.name if par else "", "name": p.name, "exe": p.exe,

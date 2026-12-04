@@ -181,6 +181,76 @@ def run(kind: str, data: Path, settings: config.Settings, db: Database, opts: Op
     return result
 
 
+def offline_targets() -> tuple[list[str], list[str]]:
+    """Установки Windows, кроме работающей → (корни вида D:\\, строки о том, что не удалось осмотреть)."""
+    from . import offline           # dissect.* — только для офлайн-проверки, монитору и окну при запуске не нужен
+    roots, problems = offline.find_targets()
+    return roots, [f"{p.path}: {p.reason}" for p in problems]
+
+
+def offline_label(root: str) -> str:
+    from . import offline
+    try:
+        info = offline.describe(offline.OfflineRegistry(os.path.join(root, "Windows")))
+        return f"{root}  {info['Система']}, компьютер {info['Имя компьютера']}"
+    except (OSError, ValueError) as e:
+        return f"{root}  реестр не прочитан: {getattr(e, 'strerror', None) or e}"
+
+
+def run_offline(root: str, data: Path, settings: config.Settings, db: Database, *, quick: bool = False,
+                max_size_mb: int = 0, workers: int = 0, progress: Callable[[Counter, str], None] | None = None,
+                stage: Callable[[str], None] = lambda text: None, warn: Callable[[str], None] = lambda text: None,
+                cancelled: Callable[[], bool] = lambda: False) -> ScanResult:
+    """Офлайн-проверка Windows, которая не запущена (с флешки WinPE или диск, подключённый к этому компьютеру).
+    Цель не открылась → OSError/ValueError."""
+    from . import offline
+    engine, warnings, admin = prepare(data, db)
+    for w in warnings:
+        warn(w)
+    warnings.append("Офлайн-проверка: процессы, память, перехваты функций и сетевые соединения не проверяются — "
+                    "система не запущена. Кэш проверенных файлов не используется: его могли заполнить, пока в "
+                    "системе работал руткит.")
+    max_size = (max_size_mb or settings.max_file_size_mb) * 2**20
+    workers = workers or settings.worker_count()
+    stopping = False
+
+    def tick(stats: Counter, current: str) -> None:
+        nonlocal stopping
+        if cancelled() and not stopping:
+            stopping = True
+            raise Cancelled
+        if progress:
+            progress(stats, current)
+
+    with offline.open_target(root, workers) as t:
+        stage(f"Цель: {t.root} — {t.info['Система']}, компьютер {t.info['Имя компьютера']}")
+        targets = files.quick_targets() if quick else [files.Target(t.root)]
+        result = files.scan(targets, db=db, yara_engine=engine, profile="offline", quick_filter=quick,
+                            max_size=max_size, workers=workers, use_cache=False, exclude=[str(data)], progress=tick)
+        steps = [("Автозапуск целевой системы (реестр из файлов кустов, задачи, WMI)…",
+                  lambda: persistence.scan(db, engine, max_size=max_size, workers=workers, use_cache=False,
+                                           reg=t.reg, cls=offline.OfflineCollector)),
+                 ("Драйверы целевой системы…", lambda: offline.drivers_scan(db, engine, t.reg, max_size=max_size,
+                                                                            workers=workers)),
+                 ("Сетевые настройки целевой системы (hosts, DNS, прокси, NRPT)…",
+                  lambda: network.scan(db, engine, max_size=max_size, workers=workers, use_cache=False, reg=t.reg,
+                                       live=False))]
+        if offline.is_winpe():      # загружены с флешки: диски компьютера — это диски проверяемой системы
+            steps.append(("Загрузочные области…", lambda: boot.scan(db, engine, max_size=max_size, use_cache=False)))
+        for text, fn in steps:
+            if result.interrupted or cancelled():
+                result.interrupted = True
+                break
+            stage(text)
+            merge(result, fn())
+        result.skipped += t.skipped + t.reg.problems
+        info = t.info
+    result.info = {"Доступ": "администратор" if admin else "обычный пользователь",
+                   "Загрузка": "WinPE (флешка)" if offline.is_winpe() else "работающая Windows, целевой диск подключён",
+                   **info, **db_info(db, engine), **result.info, "warnings": warnings}
+    return result
+
+
 def update(db: Database, data: Path, settings: config.Settings, only: str | None = None, full: bool = False,
            say: Callable[[str, bool], None] = lambda text, ok: None) -> bool:
     """Обновить базы (only — один источник: hashes, yara, loldrivers, network). say(строка, успех) — о каждом
