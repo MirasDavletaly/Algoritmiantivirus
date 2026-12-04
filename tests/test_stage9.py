@@ -73,6 +73,8 @@ def target(tmp_path_factory) -> Path:
         tree + r"\Upd": {"Id": "{1}", "SD": b"x", "Index": 3},
         tree + r"\Tarrask": {"Id": "{2}", "Index": 3},
         tree + r"\NoFile": {"Id": "{3}", "SD": b"x", "Index": 3},
+        tree + r"\Orphan": {"Id": "{4}", "SD": b"x", "Index": 0},     # остаток удалённой задачи — не находка
+        **{nt + rf"\Schedule\TaskCache\Tasks\{{{i}}}": {"Actions": b"a"} for i in (1, 2, 3)},
     })
     services = r"ControlSet002\Services"
     write_hive(win / "System32" / "config" / "SYSTEM", {
@@ -170,7 +172,7 @@ def test_tasks_from_files_and_registry(target):
     by = {e.name: e for e in c.entries}
     assert by["Upd"].target == str(target / "ProgramData" / "upd.exe")      # переменные — целевой системы
     assert {n: [p for p, _ in by[n].forced] for n in ("Tarrask", "NoFile")} == {"Tarrask": [80, 30], "NoFile": [30]}
-    assert by["Tarrask"].location == crossview.TREE + r"\Tarrask" and not c.skipped
+    assert by["Tarrask"].location == crossview.TREE + r"\Tarrask" and not c.skipped and "Orphan" not in by
 
 
 def test_lnk_with_environment_block(tmp_path):

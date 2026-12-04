@@ -6,7 +6,6 @@ VSS, чтение тома через MFT и обход запрещающих �
 import os
 import subprocess
 import sys
-import time
 from pathlib import Path
 
 import pytest
@@ -46,6 +45,17 @@ def lock_exclusive(path):
     h = kernel32.CreateFileW(str(path), GENERIC_READ | 0x40000000, 0, None, OPEN_EXISTING, 0, None)
     assert h != INVALID_HANDLE_VALUE
     return h
+
+
+def flush_volume(path):
+    """Сбросить кэш тома на диск (от администратора): сырое чтение MFT видит диск, а не кэш, — без этого
+    только что созданный файл может ещё не попасть в MFT на диске. Данные не меняются, только дописываются."""
+    import ctypes
+    h = winapi.open_handle(rf"\\.\{str(path)[:2]}", GENERIC_READ | 0x40000000)
+    try:
+        assert ctypes.WinDLL("kernel32").FlushFileBuffers(ctypes.c_void_p(h))
+    finally:
+        kernel32.CloseHandle(h)
 
 
 def test_split_stream():
@@ -228,7 +238,7 @@ def test_real_locked_reader_end_to_end(env):
         f.write(UNSIGNED.read_bytes())
         f.flush()
         os.fsync(f.fileno())
-    time.sleep(6)   # сырое чтение видит диск, а не кэш: ждём, пока запись каталога попадёт на диск
+    flush_volume(p)     # ожидание в 6 с иногда не хватало — тест падал на прогоне от администратора 4.12.2026
     h = lock_exclusive(p)
     snaps, raw = vss.Snapshots(), RawReader()
     try:

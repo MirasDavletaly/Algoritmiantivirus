@@ -15,7 +15,7 @@ from pathlib import Path
 import pytest
 
 import cli
-from avcore import boot as B, files, report, winapi
+from avcore import boot as B, files, rawdisk, report, winapi
 from avcore.config import BUNDLED_RULES
 from avcore.db import Database
 from avcore.models import Severity
@@ -260,6 +260,27 @@ def test_check_esp_fake(tmp_path):
     assert len(rows) == 4 and rows["\\EFI\\Microsoft\\Boot\\bootmgfw.efi"]["signature"] == "подписан Microsoft"
     assert rows["\\EFI\\Microsoft\\Boot\\bootmgfw.efi"]["boot"].startswith("Boot0000")
     assert rows["\\EFI\\Microsoft\\Boot\\BCD"]["kind"] == "данные" and skipped == []
+
+
+def test_volume_stream_edges(tmp_path):
+    """Выровненное чтение у конца устройства не выходит за край (иначе ERROR_SECTOR_NOT_FOUND на настоящем
+    диске — так падала проверка от администратора), повторный close не закрывает чужой дескриптор."""
+    from dissect.util.stream import AlignedStream
+    p = tmp_path / "dev.bin"
+    p.write_bytes(bytes(range(256)) * 300)                     # 76 800 байт: не кратно 64 КБ
+    s = rawdisk.VolumeStream.__new__(rawdisk.VolumeStream)
+    AlignedStream.__init__(s, p.stat().st_size, align=64 * 1024)
+    s.fd = os.open(p, os.O_RDONLY | os.O_BINARY)
+    assert len(s._read(65536, 65536)) == 76800 - 65536 and s._read(76800, 512) == b""
+    s.seek(76800 - 4)
+    assert s.read(4) == bytes(range(252, 256))
+    s.close()
+    other = os.open(p, os.O_RDONLY | os.O_BINARY)              # скорее всего тот же номер дескриптора
+    try:
+        s.close()
+        assert os.read(other, 2) == b"\x00\x01"
+    finally:
+        os.close(other)
 
 
 def test_firmware_findings():

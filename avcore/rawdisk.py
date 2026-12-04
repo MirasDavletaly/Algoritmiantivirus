@@ -33,11 +33,18 @@ class VolumeStream(AlignedStream):
         super().__init__(size, align=64 * 1024)
 
     def _read(self, offset: int, length: int) -> bytes:
+        # выровненный кусок у конца устройства выходит за край — Windows отвечает ERROR_SECTOR_NOT_FOUND
+        length = min(length, self.size - offset)
+        if length <= 0:
+            return b""
         os.lseek(self.fd, offset, os.SEEK_SET)
         return os.read(self.fd, length)
 
     def close(self) -> None:
-        os.close(self.fd)
+        # повторный close (сборщик мусора) не должен закрыть чужой дескриптор с тем же номером
+        fd, self.fd = self.fd, None
+        if fd is not None:
+            os.close(fd)
         super().close()
 
 

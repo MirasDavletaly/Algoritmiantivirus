@@ -93,6 +93,7 @@ USER_KEYS = [(r"Software\Microsoft\Windows\CurrentVersion\Run", 0), (r"Software\
              (r"Software\Microsoft\Windows NT\CurrentVersion\Winlogon", 0), ("Environment", 0),
              (r"Software\Microsoft\Windows\CurrentVersion\Uninstall", 0)]
 TREE = r"HKLM\SOFTWARE\Microsoft\Windows NT\CurrentVersion\Schedule\TaskCache\Tree"
+TASKS = TREE.rsplit("\\", 1)[0] + r"\Tasks"
 SVC_TYPES = 0x0B | 0x30 | 0x50 | 0x60       # драйверы, службы Win32, службы пользователя (шаблоны)
 NEED_ADMIN = "не проверено: нужны права администратора"
 
@@ -667,12 +668,14 @@ def check_services(scanner, reg, admin: bool, outs: list):
 # ============================== задачи ==============================
 
 def tree_tasks(reg, key: str = TREE, path: str = "") -> dict[str, tuple[bool, str]]:
-    """Задачи из реестра планировщика (TaskCache\\Tree): {путь: (есть дескриптор SD, Id)}."""
+    """Задачи из реестра планировщика (TaskCache\\Tree): {путь: (есть дескриптор SD, Id)}.
+    Записи без раздела TaskCache\\Tasks\\{Id} пропускаются: это остатки удалённых задач (обновления Windows
+    оставляют их десятками), выполнять планировщику нечего. У скрытой задачи (в т.ч. Tarrask) раздел с действиями есть."""
     out = {}
     for sub in reg.subkeys(key):
         k, p = f"{key}\\{sub}", f"{path}\\{sub}"
         vals = {n.lower(): v for n, v in reg.values(k)}
-        if "id" in vals:
+        if "id" in vals and reg.exists(f"{TASKS}\\{vals['id']}"):
             out[p] = ("sd" in vals, str(vals["id"]))
         out.update(tree_tasks(reg, k, p))
     return out

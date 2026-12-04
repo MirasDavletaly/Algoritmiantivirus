@@ -219,6 +219,8 @@ def test_compare_tasks():
         rf"{t}\Folder\Invisible": {"Id": "{3}", "SD": b"x"},
         rf"{t}\Locked\Task": {"Id": "{4}", "SD": b"x"},
         rf"{t}\NoFile": {"Id": "{5}", "SD": b"x"},
+        rf"{t}\Orphan": {"Id": "{6}", "SD": b"x", "Index": 0},   # остаток удалённой задачи: нет Tasks\{6}
+        **{rf"{X.TASKS}\{{{i}}}": {"Actions": b"a"} for i in range(1, 6)},
     })
     tree = X.tree_tasks(reg)
     assert tree == {r"\Ok": (True, "{1}"), r"\Tarrask": (False, "{2}"), r"\Folder\Invisible": (True, "{3}"),
