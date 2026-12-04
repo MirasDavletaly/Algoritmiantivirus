@@ -225,6 +225,11 @@ def _verify_catalog(path: str, handle: int) -> tuple[int, dict] | None:
     return None
 
 
+# Для файлов, прочитанных с диска напрямую (MFT): дескриптора нет, подпись проверить нечем.
+UNCHECKED = {"status": "unchecked", "code": 0, "catalog": False, "ms": False,
+             "signer": "", "root": "", "root_sha1": "", "leaf_sha1": "", "leaf_sha256": ""}
+
+
 def verify(path: str, handle: int) -> dict:
     """Статус подписи файла. handle — открытый на чтение дескриптор (используется вместо повторного открытия).
 

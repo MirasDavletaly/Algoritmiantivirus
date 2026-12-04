@@ -67,6 +67,10 @@ DOUBLE_EXT = re.compile(rf"\.({_DOC})[\s_]*\.({_RUN})$", re.I)
 # «es.iterator.zip.js», «template.html.js» — обычные имена JS-модулей, а не приманка
 DEV_JS_NAMES = frozenset({"zip", "rar", "htm", "html"})
 PADDED_EXT = re.compile(r"[\s_]{5,}\.\w{2,4}$")
+# Имена устройств DOS. В Windows 10 файл «nul.txt» нельзя открыть/удалить обычным путём; в Windows 11 — уже можно,
+# но многие программы всё ещё спотыкаются, поэтому балл меньше, чем за точку в конце.
+RESERVED_NAME = re.compile(r"(con|prn|aux|nul|com[0-9¹²³]|lpt[0-9¹²³]|conin\$|conout\$)(\..*)?", re.I)
+ADS_PE_POINTS = 60
 
 
 def entropy(data: bytes) -> float:
@@ -206,6 +210,14 @@ def path_rules(path: str, is_pe: bool, windir: str | None = None) -> list[tuple[
         rules.append((30, f"двойное расширение «.{m.group(1)}.{m.group(2)}»: снаружи документ/картинка, на деле — запускаемый файл"))
     elif PADDED_EXT.search(name):
         rules.append((20, "много пробелов/подчёркиваний перед расширением — настоящее расширение прячется за краем окна"))
+    if name != name.rstrip(" ."):
+        rules.append((25, "имя заканчивается точкой или пробелом: Windows отрезает их при обычном открытии, "
+                          "поэтому Проводник и большинство программ не могут открыть или удалить такой файл"))
+    elif RESERVED_NAME.fullmatch(name):
+        rules.append((20, f"имя «{name}» совпадает с зарезервированным именем устройства Windows — в Windows 10 "
+                          "и многих программах такой файл не открыть и не удалить обычным способом"))
+    if any(ord(c) < 32 for c in name):
+        rules.append((25, "в имени управляющие символы — средствами Windows такое имя не создать, только в обход"))
     if not is_pe:
         return rules
 
@@ -238,6 +250,14 @@ def path_rules(path: str, is_pe: bool, windir: str | None = None) -> list[tuple[
     return rules
 
 
+def stream_rules(stream: str, is_pe: bool) -> list[tuple[int, str]]:
+    """Признаки содержимого альтернативного потока NTFS (путь 'файл:поток')."""
+    if not is_pe:
+        return []
+    return [(ADS_PE_POINTS, f"исполняемый код спрятан в альтернативном потоке NTFS «{stream}» — Проводник, dir "
+                            "и большинство программ такие потоки не показывают, а запустить код из них можно")]
+
+
 def trust_rules(t: dict) -> list[tuple[int, str]]:
     s, signer = t["status"], t.get("signer") or "неизвестен"
     return {
@@ -261,4 +281,6 @@ def trust_text(t: dict) -> str:
         return "Цифровой подписи нет ни в файле, ни в каталогах Windows"
     if s == "unsupported":
         return "Формат файла не поддерживает подпись Authenticode"
+    if s == "unchecked":
+        return "Подпись не проверялась: файл занят и прочитан с диска напрямую через MFT"
     return f"Подпись недействительна: {s} (код 0x{t.get('code', 0):08X})"

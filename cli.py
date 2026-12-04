@@ -10,11 +10,11 @@ import sys
 from collections import Counter
 from pathlib import Path
 
-from avcore import config, files, report, updater
+from avcore import config, files, rawdisk, report, updater, vss
 from avcore.db import Database
 from avcore.models import SEVERITY_RU
 from avcore.signatures import YaraEngine
-from avcore.winapi import is_admin
+from avcore.winapi import enable_privilege, is_admin
 
 log = logging.getLogger("avscan")
 CONSOLE_FINDINGS = 50
@@ -42,8 +42,12 @@ def print_progress(stats: Counter, current: str) -> None:
 def cmd_scan(args, data: Path, settings: config.Settings, db: Database) -> int:
     engine = YaraEngine([config.BUNDLED_RULES, data / "rules"], data / "rules.compiled")
     warnings = []
-    if not is_admin():
-        warnings.append("Запуск без прав администратора: системные папки и чужие профили будут в «не удалось проверить».")
+    admin = is_admin()
+    if not admin:
+        warnings.append("Запуск без прав администратора: системные папки, чужие профили и занятые файлы "
+                        "будут в «не удалось проверить».")
+    elif not enable_privilege("SeBackupPrivilege"):
+        warnings.append("Не удалось включить SeBackupPrivilege: папки с запрещающими правами не будут прочитаны.")
     if not db.get_meta("mb_full_at"):
         warnings.append("База хешей MalwareBazaar не загружена — выполните: avscan update --key КЛЮЧ")
     if not any(f.startswith("yara-forge") for f in engine.files):
@@ -67,12 +71,30 @@ def cmd_scan(args, data: Path, settings: config.Settings, db: Database) -> int:
     max_mb = args.max_size or (min(QUICK_MAX_MB, settings.max_file_size_mb) if quick else settings.max_file_size_mb)
     max_size = max_mb * 2**20
     workers = args.workers or settings.worker_count()
-    log.info("Скан %s: %d целей, потоков %d, кэш %s", args.cmd, len(targets), workers, not args.no_cache)
-    result = files.scan(targets, db=db, yara_engine=engine, profile=args.cmd, quick_filter=quick,
-                        max_size=max_size, workers=workers, use_cache=not args.no_cache,
-                        exclude=[str(data)], progress=print_progress)
+    # Занятые файлы: только от администратора и не в быстрой проверке (теневая копия — секунды и место на диске)
+    snapshots = raw = locked = None
+    if admin and not quick:
+        snapshots = None if args.no_vss else vss.Snapshots()
+        raw = rawdisk.RawReader()
+        locked = files.LockedReader(snapshots, raw)
+    access = ("администратор, SeBackupPrivilege" if admin else "обычный пользователь") + \
+             ("; занятые файлы — " + ("MFT" if args.no_vss else "теневая копия, при отказе MFT") if locked else "")
+    log.info("Скан %s: %d целей, потоков %d, кэш %s, доступ: %s", args.cmd, len(targets), workers,
+             not args.no_cache, access)
+    try:
+        result = files.scan(targets, db=db, yara_engine=engine, profile=args.cmd, quick_filter=quick,
+                            max_size=max_size, workers=workers, use_cache=not args.no_cache,
+                            exclude=[str(data)], progress=print_progress, locked=locked)
+    finally:
+        if snapshots:
+            snapshots.close()
+        if raw:
+            raw.close()
     sys.stderr.write("\n")
-    result.info = {"Хешей в базе": db.hash_count(), "Сертификатов в блок-листе": db.cert_count(),
+    for e in snapshots.errors if snapshots else []:
+        warnings.append(f"Теневая копия не создана ({e}) — занятые файлы прочитаны напрямую через MFT.")
+        print("! " + warnings[-1], file=sys.stderr)
+    result.info = {"Доступ": access, "Хешей в базе": db.hash_count(), "Сертификатов в блок-листе": db.cert_count(),
                    "Версия правил YARA": engine.version,
                    "Файлы правил": ", ".join(engine.files) or "нет",
                    "Обновление MalwareBazaar (полное)": db.get_meta("mb_full_at", "никогда"),
@@ -190,6 +212,8 @@ def main(argv: list[str] | None = None) -> int:
         p.add_argument("--workers", type=int, help="число потоков (по умолчанию 2×CPU, максимум 32)")
         p.add_argument("--max-size", type=int, help="лимит размера файла, МБ")
         p.add_argument("--no-cache", action="store_true", help="перепроверить всё, игнорируя кэш")
+        p.add_argument("--no-vss", action="store_true",
+                       help="не создавать теневую копию: занятые файлы читать только через MFT")
 
     scan_opts(sub.add_parser("quick", help="быстрая проверка типичных мест заражения"))
     scan_opts(sub.add_parser("full", help="полная проверка всех локальных дисков"))

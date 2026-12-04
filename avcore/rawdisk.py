@@ -1,0 +1,95 @@
+"""Сырое чтение NTFS: том открывается как устройство (\\\\?\\Volume{…}), MFT разбирается dissect.ntfs.
+
+Файловые API Windows при этом не участвуют: читаются файлы, занятые другими процессами (когда теневая
+копия недоступна — например, шифровальщик отключил VSS), и видно то, что прячет перехват API (этап 7).
+Нужны права администратора. Читается состояние на диске: данные из кэша, ещё не сброшенные на диск, не видны.
+"""
+import os
+import threading
+
+from dissect.ntfs import NTFS
+from dissect.util.stream import AlignedStream
+
+from . import winapi
+
+
+class RawError(OSError):
+    pass
+
+
+class VolumeStream(AlignedStream):
+    """Устройство тома как файл. Читать устройство можно только кусками, кратными сектору, —
+    AlignedStream выравнивает чтения, нужно лишь отдать байты по смещению."""
+
+    def __init__(self, device: str):
+        handle = winapi.open_handle(device, winapi.GENERIC_READ)
+        try:
+            size = winapi.device_size(handle)
+            import msvcrt
+            self.fd = msvcrt.open_osfhandle(handle, os.O_RDONLY | os.O_BINARY)
+        except OSError:
+            winapi.kernel32.CloseHandle(handle)
+            raise
+        super().__init__(size, align=64 * 1024)
+
+    def _read(self, offset: int, length: int) -> bytes:
+        os.lseek(self.fd, offset, os.SEEK_SET)
+        return os.read(self.fd, length)
+
+    def close(self) -> None:
+        os.close(self.fd)
+        super().close()
+
+
+
+class RawReader:
+    """Чтение файлов по пути в обход файловых API. Потокобезопасно (один разбор MFT на том, под замком)."""
+
+    def __init__(self):
+        self._lock = threading.Lock()
+        self._vols: dict[str, tuple[NTFS, VolumeStream] | str] = {}   # GUID тома → разбор | текст ошибки
+
+    def _volume(self, root: str) -> NTFS:
+        guid = winapi.volume_guid(root)
+        fs = self._vols.get(guid)
+        if fs is None:
+            try:
+                stream = VolumeStream(guid.rstrip("\\"))
+                fs = (NTFS(stream), stream)
+            except OSError as e:
+                fs = f"том не открыт: {e.strerror or e}"
+            except Exception as e:   # не NTFS (FAT32, ReFS) или повреждённая ФС
+                fs = f"том не прочитан как NTFS: {e}"
+            self._vols[guid] = fs
+        if isinstance(fs, str):
+            raise RawError(fs)
+        return fs[0]
+
+    def read(self, path: str, limit: int) -> bytes:
+        """Содержимое файла (или потока 'файл:поток') целиком. Бросает RawError."""
+        try:
+            root = winapi.volume_root(path)
+        except OSError as e:
+            raise RawError(f"не удалось определить том: {e}") from None
+        rel, stream = winapi.split_stream(path[len(root):])
+        with self._lock:
+            fs = self._volume(root)
+            try:
+                rec = fs.mft.get(rel)
+                size = rec.size(stream)
+                if size > limit:
+                    raise RawError(f"размер {size // 2**20} МБ больше лимита {limit // 2**20} МБ")
+                return rec.open(stream).read()
+            except RawError:
+                raise
+            except (FileNotFoundError, NotADirectoryError):
+                raise RawError(f"в MFT нет записи «{rel}{':' + stream if stream else ''}»") from None
+            except Exception as e:
+                raise RawError(f"ошибка разбора MFT: {type(e).__name__}: {e}") from None
+
+    def close(self) -> None:
+        with self._lock:
+            for v in self._vols.values():
+                if isinstance(v, tuple):
+                    v[1].close()
+            self._vols.clear()

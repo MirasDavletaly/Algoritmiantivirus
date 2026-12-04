@@ -11,6 +11,8 @@ requires-python = ">=3.12"
 dependencies = [
     "yara-python>=4.5,<5",
     "pefile>=2024.8.26",
+    "dissect.ntfs>=3.16,<4",   # сырое чтение NTFS (MFT). Лицензия AGPL-3.0 — см. README
+    "pywin32>=306",            # WMI: теневые копии (VSS)
 ]
 
 [project.optional-dependencies]

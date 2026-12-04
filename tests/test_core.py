@@ -146,14 +146,15 @@ def test_locked_file_is_reported_not_crashed(env):
     db, engine, target = env
     p = target / "locked.bin"
     p.write_bytes(b"data")
-    handle = kernel32.CreateFileW(str(p), GENERIC_READ, 0, None, OPEN_EXISTING, 0, None)  # без общего доступа
+    # чтение+запись без общего доступа (блокировку только на чтение обходит SeBackupPrivilege у администратора)
+    handle = kernel32.CreateFileW(str(p), GENERIC_READ | 0x40000000, 0, None, OPEN_EXISTING, 0, None)
     assert handle != INVALID_HANDLE_VALUE
     try:
         r = run(db, engine, target)
     finally:
         kernel32.CloseHandle(handle)
-    assert [s.reason for s in r.skipped if s.path.endswith("locked.bin")] == [
-        files.skip_reason(OSError(None, "", None, 32))]
+    reasons = [s.reason for s in r.skipped if s.path.endswith("locked.bin")]
+    assert len(reasons) == 1 and reasons[0].startswith(files.skip_reason(OSError(None, "", None, 32)))
 
 
 def test_walk_depth_and_junction_loop(tmp_path):
@@ -162,7 +163,7 @@ def test_walk_depth_and_junction_loop(tmp_path):
         (tmp_path / rel).write_bytes(b"x")
     subprocess.run(["cmd", "/c", "mklink", "/J", str(tmp_path / "sub" / "loop"), str(tmp_path)],
                    check=True, capture_output=True)
-    names = lambda depth: sorted(os.path.basename(p) for p, _ in files.walk([files.Target(str(tmp_path), depth)]))
+    names = lambda depth: sorted(os.path.basename(p) for p, st in files.walk([files.Target(str(tmp_path), depth)]) if st)
     assert names(1) == ["f0", "f1"]
     assert names(None) == ["f0", "f1", "f2"]       # по junction не пошли — петли нет
 

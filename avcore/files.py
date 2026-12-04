@@ -1,4 +1,8 @@
-"""Обход дисков и многопоточное сканирование файлов (хеши + YARA + кэш)."""
+"""Обход дисков и многопоточное сканирование файлов (хеши + YARA + кэш).
+
+Защищённые объекты (этап 3): папки и файлы с запрещающими правами — через SeBackupPrivilege, занятые файлы —
+через теневую копию или MFT (LockedReader), альтернативные потоки NTFS (ADS) — у каждого открытого файла и папки.
+"""
 import hashlib
 import json
 import logging
@@ -10,13 +14,13 @@ import time
 from collections import Counter
 from collections.abc import Callable, Iterator
 from concurrent.futures import FIRST_COMPLETED, ThreadPoolExecutor, wait
-from dataclasses import dataclass
+from dataclasses import dataclass, field
 from datetime import datetime
 from pathlib import Path
 
 import yara
 
-from . import pe_heuristics, trust
+from . import pe_heuristics, trust, vss, winapi
 from .db import CacheEntry, Database
 from .models import Finding, ScanResult, Severity, Skipped
 from .signatures import YaraEngine
@@ -64,7 +68,7 @@ class Target:
 
 
 def to_long(path: str) -> str:
-    """Префикс \\\\?\\ снимает лимит 260 символов и даёт открыть имена вроде 'con.txt' и 'file.'."""
+    """Префикс \\\\?\\ снимает лимит 260 символов и даёт открыть имена вроде 'file.' и 'file '."""
     p = path if path.startswith("\\\\?\\") else os.path.abspath(path)
     if p.startswith("\\\\?\\"):
         return p
@@ -123,16 +127,35 @@ def quick_targets() -> list[Target]:
 def skip_reason(e: OSError) -> str:
     w = getattr(e, "winerror", None)
     if w == ERROR_ACCESS_DENIED:
-        return "нет доступа (нужны права администратора; файлы с запрещающими правами — этап 3)"
+        return ("нет доступа: запуск без прав администратора (тогда не работает SeBackupPrivilege) "
+                "или объект защищён иначе — шифрование EFS, самозащита антивируса")
     if w in (ERROR_SHARING_VIOLATION, ERROR_LOCK_VIOLATION):
-        return "файл занят другим процессом (чтение через теневую копию — этап 3)"
+        return "файл занят другим процессом"
     if w == ERROR_CANT_ACCESS_FILE:
         return "файл недоступен системе (особая точка повторной обработки)"
     return f"ошибка чтения: {e.strerror or e} (код {w})"
 
 
-def walk(targets: list[Target], exclude: list[str] = ()) -> Iterator[tuple[str, os.stat_result] | Skipped]:
-    """Отдаёт (путь, stat из записи каталога) или Skipped для недоступных папок.
+def _read_dir(d: str) -> list[tuple[str, bool, os.stat_result | None]]:
+    """[(путь, это_папка, stat)]; папки-ссылки (junction/symlink) не возвращаются. Бросает OSError.
+
+    Папки с запрещающими правами (System Volume Information, чужие профили) читаются, когда у процесса
+    включена SeBackupPrivilege: FindFirstFile (под os.scandir) открывает папку с намерением резервного копирования.
+    """
+    out = []
+    with os.scandir(d) as it:
+        for e in it:
+            if e.is_dir(follow_symlinks=False):
+                if not (e.is_junction() or e.is_symlink()):
+                    out.append((e.path, True, None))
+            else:   # stat из записи каталога, без системного вызова
+                out.append((e.path, False, e.stat(follow_symlinks=False)))
+    return out
+
+
+def walk(targets: list[Target], exclude: list[str] = ()) -> Iterator[tuple[str, os.stat_result | None] | Skipped]:
+    """Отдаёт (путь, stat) для файлов, (путь, None) для папок (у них проверяются потоки ADS)
+    и Skipped для недоступных папок.
 
     Не идёт по junction/symlink (петли вида 'Application Data'). Папку, которая сама является целью
     без ограничения глубины, пропускает при обходе других целей — чтобы не сканировать дважды.
@@ -148,36 +171,33 @@ def walk(targets: list[Target], exclude: list[str] = ()) -> Iterator[tuple[str, 
         while stack:
             d, depth = stack.pop()
             try:
-                it = os.scandir(d)
+                entries = _read_dir(d)
             except FileNotFoundError:
                 continue
             except OSError as e:
                 yield Skipped(to_display(d), skip_reason(e))
                 continue
-            with it:
-                for entry in it:
-                    try:
-                        if entry.is_dir(follow_symlinks=False):
-                            if entry.is_junction() or entry.is_symlink():
-                                continue
-                            key = os.path.normcase(entry.path)
-                            if key in excluded or key in covered:
-                                continue
-                            if t.max_depth is None or depth < t.max_depth:
-                                stack.append((entry.path, depth + 1))
-                        else:
-                            yield entry.path, entry.stat(follow_symlinks=False)
-                    except OSError as e:
-                        yield Skipped(to_display(entry.path), skip_reason(e))
+            yield d, None
+            for path, is_dir, st in entries:
+                if is_dir:
+                    key = os.path.normcase(path)
+                    if key in excluded or key in covered:
+                        continue
+                    if t.max_depth is None or depth < t.max_depth:
+                        stack.append((path, depth + 1))
+                else:
+                    yield path, st
 
 
 @dataclass
 class Outcome:
-    kind: str = "scanned"     # scanned | cached | filtered | duplicate | cloud | link | gone | skipped
+    kind: str = "scanned"     # scanned | cached | locked | filtered | duplicate | cloud | link | gone | skipped | allowed
     finding: Finding | None = None
     skipped: Skipped | None = None
     cache: CacheEntry | None = None
     size: int = 0
+    stream: bool = False                                  # результат по потоку ADS, а не по файлу
+    streams: list = field(default_factory=list)           # ADS, найденные у открытого файла
 
 
 def file_key(st: os.stat_result) -> bytes | None:
@@ -186,26 +206,62 @@ def file_key(st: os.stat_result) -> bytes | None:
     return st.st_dev.to_bytes(8, "little") + st.st_ino.to_bytes(16, "little")
 
 
+class LockedReader:
+    """Чтение занятых файлов (только от администратора): теневая копия тома, а если VSS недоступна —
+    сырое чтение NTFS. snapshots — vss.Snapshots, raw — rawdisk.RawReader (любой из них может быть None)."""
+
+    def __init__(self, snapshots=None, raw=None):
+        self.snapshots, self.raw = snapshots, raw
+
+    def open(self, path: str, limit: int) -> tuple[str, object, str]:
+        """('vss', открытый файл, путь в копии) или ('mft', bytes, path). Бросает OSError с причинами отказа."""
+        errors = []
+        if self.snapshots:
+            try:
+                snap = self.snapshots.translate(path)
+                return "vss", open_shared(snap), snap
+            except (vss.VssError, OSError) as e:
+                errors.append(f"теневая копия: {e}")
+        if self.raw:
+            try:
+                return "mft", self.raw.read(path, limit), path
+            except OSError as e:
+                errors.append(f"чтение через MFT: {e}")
+        raise OSError("; ".join(errors) or "способ чтения занятых файлов не задан")
+
+
 class FileScanner:
-    """Проверка одного файла. Потокобезопасна; никогда не бросает исключений наружу."""
+    """Проверка одного файла или папки. Потокобезопасна; никогда не бросает исключений наружу."""
 
     def __init__(self, db: Database, yara_engine: YaraEngine, *, quick_filter: bool,
-                 max_size: int, use_cache: bool):
+                 max_size: int, use_cache: bool, locked: LockedReader | None = None):
         self.db, self.yara = db, yara_engine
         self.quick_filter, self.max_size, self.use_cache = quick_filter, max_size, use_cache
+        self.locked = locked
         self.ver = f"{yara_engine.version}-{ANALYZER_VERSION}"
         self.allowed = {row[0] for row in db.allow_list()}
         self._links_seen: set[bytes] = set()
         self._lock = threading.Lock()
 
-    def __call__(self, path: str, st: os.stat_result) -> Outcome:
+    def __call__(self, path: str, st) -> list[Outcome]:
+        """st = None — папка: проверяются только её потоки ADS."""
+        if st is None:
+            try:
+                streams = winapi.path_streams(path)
+            except OSError as e:
+                return [Outcome("skipped", skipped=Skipped(to_display(path), "потоки ADS папки не прочитаны: " + skip_reason(e)))]
+            return [self._guard(f"{path}:{n}", self._scan_stream, path, n, s) for n, s in streams]
+        out = self._guard(path, self._scan, path, st)
+        return [out] + [self._guard(f"{path}:{n}", self._scan_stream, path, n, s) for n, s in out.streams]
+
+    def _guard(self, path: str, fn, *args) -> Outcome:
         try:
-            return self._scan(path, st)
+            return fn(*args)
         except Exception as e:  # ошибка в одном файле не должна ронять весь скан
             log.exception("Внутренняя ошибка при проверке %s", path)
             return Outcome("skipped", skipped=Skipped(to_display(path), f"внутренняя ошибка сканера: {e!r}"))
 
-    def _scan(self, path: str, st: os.stat_result) -> Outcome:
+    def _scan(self, path: str, st) -> Outcome:
         shown = to_display(path)
         if st.st_file_attributes & CLOUD_ATTRS:
             return Outcome("cloud")          # открытие скачало бы файл из облака
@@ -222,8 +278,7 @@ class FileScanner:
                     return Outcome("filtered")
                 sniff = True
         if st.st_size > self.max_size:
-            return Outcome("skipped", skipped=Skipped(
-                shown, f"размер {st.st_size // 2**20} МБ больше лимита {self.max_size // 2**20} МБ"))
+            return self._too_big(shown, st.st_size)
 
         try:
             with open_shared(path) as f:
@@ -234,58 +289,150 @@ class FileScanner:
                         if fkey in self._links_seen:
                             return Outcome("duplicate")
                         self._links_seen.add(fkey)
-                if sniff and f.read(2) != b"MZ":
-                    return Outcome("filtered")
-
-                if self.use_cache and fkey:
-                    c = self.db.cache_get(fkey)
-                    if c and c.size == fst.st_size and c.mtime == fst.st_mtime_ns and c.ver == self.ver:
-                        out = self._verdict(shown, c.sha256, c.md5, json.loads(c.analysis))
-                        if out.kind == "scanned":
-                            out.kind = "cached"
-                        return out
-
-                sha256, md5, analysis, partial = self._analyze(f, path, fst.st_size)
+                try:   # потоки ADS по уже открытому дескриптору — без лишнего открытия файла
+                    streams = winapi.handle_streams(msvcrt.get_osfhandle(f.fileno()))
+                except OSError as e:
+                    log.debug("Потоки %s не прочитаны: %s", shown, e)
+                    streams = []
+                out = self._content(f, path, shown, fst.st_size, fst.st_mtime_ns, fkey, sniff)
+                out.streams = streams
+                return out
         except FileNotFoundError:
             return Outcome("gone")
         except OSError as e:
-            if getattr(e, "winerror", None) in (ERROR_VIRUS_INFECTED, ERROR_VIRUS_DELETED):
-                return Outcome("skipped", finding=Finding(
-                    module="files", title="Файл заблокирован другим антивирусом", path=shown,
-                    severity=Severity.MEDIUM, confidence=80,
-                    reasons=["Windows отказала в открытии с кодом ERROR_VIRUS_INFECTED: "
-                             "установленный антивирус (обычно Defender) считает файл заражённым"],
-                    evidence={"winerror": e.winerror}))
-            return Outcome("skipped", skipped=Skipped(shown, skip_reason(e)))
+            return self._open_failed(e, path, shown, sniff)
         except ValueError:   # файл обнулили между fstat и mmap
             return Outcome("skipped", skipped=Skipped(shown, "файл изменился во время проверки"))
 
+    def _scan_stream(self, host: str, name: str, size: int) -> Outcome:
+        """Поток ADS проверяется как отдельный файл: хеши, YARA, PE (если внутри исполняемый код)."""
+        path = f"{host}:{name}"
+        shown = to_display(path)
+        suffix = b":" + name.encode("utf-16-le")         # ключ кэша: тот же FileID, что у файла, + имя потока
+        if size > self.max_size:
+            out = self._too_big(shown, size)
+        else:
+            try:
+                with open_shared(path) as f:
+                    fst = os.fstat(f.fileno())
+                    fkey = file_key(fst)
+                    out = self._content(f, path, shown, fst.st_size, fst.st_mtime_ns, fkey and fkey + suffix, False)
+            except FileNotFoundError:
+                out = Outcome("gone")
+            except OSError as e:
+                out = self._open_failed(e, path, shown, False, suffix)
+            except ValueError:
+                out = Outcome("skipped", skipped=Skipped(shown, "поток изменился во время проверки"))
+        out.stream = True
+        return out
+
+    def _too_big(self, shown: str, size: int) -> Outcome:
+        return Outcome("skipped", skipped=Skipped(
+            shown, f"размер {size // 2**20} МБ больше лимита {self.max_size // 2**20} МБ"))
+
+    def _open_failed(self, e: OSError, path: str, shown: str, sniff: bool, suffix: bytes = b"") -> Outcome:
+        w = getattr(e, "winerror", None)
+        if w in (ERROR_VIRUS_INFECTED, ERROR_VIRUS_DELETED):
+            return Outcome("skipped", finding=Finding(
+                module="files", title="Файл заблокирован другим антивирусом", path=shown,
+                severity=Severity.MEDIUM, confidence=80,
+                reasons=["Windows отказала в открытии с кодом ERROR_VIRUS_INFECTED: "
+                         "установленный антивирус (обычно Defender) считает файл заражённым"],
+                evidence={"winerror": w}))
+        if w in (ERROR_SHARING_VIOLATION, ERROR_LOCK_VIOLATION):
+            if self.locked:
+                return self._scan_locked(path, shown, sniff, suffix)
+            return Outcome("skipped", skipped=Skipped(shown, skip_reason(e) + " (теневая копия создаётся при полной "
+                                                      "проверке и проверке папки от администратора)"))
+        return Outcome("skipped", skipped=Skipped(shown, skip_reason(e)))
+
+    def _scan_locked(self, path: str, shown: str, sniff: bool, suffix: bytes) -> Outcome:
+        """Занятый файл: ключ кэша и размер — с живого тома (атрибуты читаются и у занятого файла),
+        содержимое — из теневой копии или напрямую из MFT."""
+        try:
+            st = os.stat(path)
+        except OSError as e:
+            return Outcome("skipped", skipped=Skipped(shown, skip_reason(e)))
+        fkey = file_key(st)
+        fkey = fkey and fkey + suffix
+        if st.st_size > self.max_size:
+            return self._too_big(shown, st.st_size)
+        cached = self._cached(fkey, st.st_size, st.st_mtime_ns, shown)
+        if cached:
+            return cached
+        try:
+            via, src, where = self.locked.open(path, self.max_size)
+        except OSError as e:
+            return Outcome("skipped", skipped=Skipped(shown, f"файл занят другим процессом; {e}"))
+        if via == "vss":
+            with src as f:
+                out = self._content(f, where, shown, st.st_size, st.st_mtime_ns, fkey, sniff)
+        else:
+            if sniff and src[:2] != b"MZ":
+                return Outcome("filtered")
+            # без кэша: подпись не проверялась, при следующем скане файл может быть уже свободен
+            out = self._finish(shown, self._analyze(src, path, None), None, len(src), 0)
+        if out.kind == "scanned":
+            out.kind = "locked"
+        if out.finding:
+            out.finding.evidence["read_via"] = "теневая копия (VSS)" if via == "vss" else "MFT (сырое чтение тома)"
+        return out
+
+    def _cached(self, fkey: bytes | None, size: int, mtime: int, shown: str) -> Outcome | None:
+        if not (self.use_cache and fkey):
+            return None
+        c = self.db.cache_get(fkey)
+        if not (c and c.size == size and c.mtime == mtime and c.ver == self.ver):
+            return None
+        out = self._verdict(shown, c.sha256, c.md5, json.loads(c.analysis))
+        if out.kind == "scanned":
+            out.kind = "cached"
+        return out
+
+    def _content(self, f, path: str, shown: str, size: int, mtime: int, fkey: bytes | None, sniff: bool) -> Outcome:
+        """Открытый файл → (MZ-фильтр) → кэш → анализ → вердикт. path — откуда читаем (для проверки подписи)."""
+        if sniff and f.read(2) != b"MZ":
+            return Outcome("filtered")
+        cached = self._cached(fkey, size, mtime, shown)
+        if cached:
+            return cached
+        if os.fstat(f.fileno()).st_size == 0:
+            res = self._analyze(b"", path, None)
+        else:
+            with mmap.mmap(f.fileno(), 0, access=mmap.ACCESS_READ) as mm:
+                res = self._analyze(mm, path, msvcrt.get_osfhandle(f.fileno()))
+        return self._finish(shown, res, fkey, size, mtime)
+
+    def _finish(self, shown: str, res: tuple, fkey: bytes | None, size: int, mtime: int) -> Outcome:
+        sha256, md5, analysis, partial = res
         out = self._verdict(shown, sha256, md5, analysis)
-        out.size = fst.st_size
+        out.size = size
         if partial:
             out.skipped = Skipped(shown, partial)
         elif fkey:   # частичный результат в кэш не кладём
-            out.cache = CacheEntry(fkey, fst.st_size, fst.st_mtime_ns, sha256, md5, self.ver, json.dumps(analysis))
+            out.cache = CacheEntry(fkey, size, mtime, sha256, md5, self.ver, json.dumps(analysis))
         return out
 
-    def _analyze(self, f, path: str, size: int) -> tuple[bytes, bytes, dict, str]:
-        """Хеши + YARA; для PE ещё подпись и эвристика. Возвращает (sha256, md5, analysis, причина_неполноты)."""
-        if size == 0:
+    def _analyze(self, buf, path: str, handle: int | None) -> tuple[bytes, bytes, dict, str]:
+        """Хеши + YARA; для PE ещё подпись и эвристика. buf — mmap или bytes.
+
+        Возвращает (sha256, md5, analysis, причина_неполноты). handle=None — подпись не проверить (чтение из MFT).
+        """
+        if not len(buf):
             return hashlib.sha256().digest(), hashlib.md5().digest(), {"yara": [], "pe": None}, ""
         partial = ""
-        with mmap.mmap(f.fileno(), 0, access=mmap.ACCESS_READ) as mm:
-            sha256 = hashlib.sha256(mm).digest()
-            md5 = hashlib.md5(mm).digest()
-            try:
-                hits = self.yara.match(mm)
-            except yara.TimeoutError:
-                hits, partial = [], "YARA не уложилась в таймаут — проверены хеш, подпись и эвристика"
-            except yara.Error as e:
-                hits, partial = [], f"ошибка YARA: {e} — проверены хеш, подпись и эвристика"
-            pe = None
-            if mm[:2] == b"MZ":
-                pe = pe_heuristics.analyze(mm, size)
-                pe["trust"] = trust.verify(path, msvcrt.get_osfhandle(f.fileno()))
+        sha256 = hashlib.sha256(buf).digest()
+        md5 = hashlib.md5(buf).digest()
+        try:
+            hits = self.yara.match(buf)
+        except yara.TimeoutError:
+            hits, partial = [], "YARA не уложилась в таймаут — проверены хеш, подпись и эвристика"
+        except yara.Error as e:
+            hits, partial = [], f"ошибка YARA: {e} — проверены хеш, подпись и эвристика"
+        pe = None
+        if buf[:2] == b"MZ":
+            pe = pe_heuristics.analyze(buf, len(buf))
+            pe["trust"] = trust.verify(path, handle) if handle is not None else dict(trust.UNCHECKED)
         return sha256, md5, {"yara": hits, "pe": pe}, partial
 
     def _verdict(self, shown: str, sha256: bytes, md5: bytes, analysis: dict) -> Outcome:
@@ -310,14 +457,16 @@ ProgressFn = Callable[[Counter, str], None]
 
 def scan(targets: list[Target], *, db: Database, yara_engine: YaraEngine, profile: str,
          quick_filter: bool, max_size: int, workers: int, use_cache: bool = True,
-         exclude: list[str] = (), progress: ProgressFn | None = None) -> ScanResult:
+         exclude: list[str] = (), progress: ProgressFn | None = None,
+         locked: LockedReader | None = None) -> ScanResult:
     """Сканирует цели пулом потоков. Ctrl+C — корректная остановка с частичным результатом.
 
     Потоки реально работают параллельно: чтение файла, hashlib и YARA отпускают GIL.
     """
     result = ScanResult(profile=profile, started=datetime.now())
     stats: Counter = Counter()
-    scanner = FileScanner(db, yara_engine, quick_filter=quick_filter, max_size=max_size, use_cache=use_cache)
+    scanner = FileScanner(db, yara_engine, quick_filter=quick_filter, max_size=max_size,
+                          use_cache=use_cache, locked=locked)
     cache_batch: list[CacheEntry] = []
     pending: set = set()
     last_tick = 0.0
@@ -325,15 +474,15 @@ def scan(targets: list[Target], *, db: Database, yara_engine: YaraEngine, profil
 
     def collect(done):
         for fut in done:
-            out: Outcome = fut.result()
-            stats[out.kind] += 1
-            stats["bytes"] += out.size
-            if out.finding:
-                result.findings.append(out.finding)
-            if out.skipped:
-                result.skipped.append(out.skipped)
-            if out.cache:
-                cache_batch.append(out.cache)
+            for out in fut.result():
+                stats["streams" if out.stream else out.kind] += 1
+                stats["bytes"] += out.size
+                if out.finding:
+                    result.findings.append(out.finding)
+                if out.skipped:
+                    result.skipped.append(out.skipped)
+                if out.cache:
+                    cache_batch.append(out.cache)
         if len(cache_batch) >= CACHE_FLUSH:
             db.cache_put_many(cache_batch)
             cache_batch.clear()
@@ -353,9 +502,10 @@ def scan(targets: list[Target], *, db: Database, yara_engine: YaraEngine, profil
             if isinstance(item, Skipped):
                 result.skipped.append(item)
                 continue
-            current = to_display(item[0])
-            stats["files"] += 1
-            pending.add(pool.submit(scanner, *item))
+            path, st = item
+            current = to_display(path)
+            stats["dirs" if st is None else "files"] += 1
+            pending.add(pool.submit(scanner, path, st))
             # wait с таймаутом: бесконечное ожидание в Windows не прерывается Ctrl+C
             while len(pending) >= limit:
                 done, pending = wait(pending, timeout=0.5, return_when=FIRST_COMPLETED)

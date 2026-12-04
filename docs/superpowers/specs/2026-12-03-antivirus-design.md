@@ -36,7 +36,7 @@ Cross-view = одна проверка, два бэкенда данных:
 ## Структура
 
 ```
-avcore/  models, winapi, privileges, db, hashing, signatures, updater, trust, pe_heuristics,
+avcore/  models, winapi (+привилегии, ADS), db, hashing, signatures, updater, trust, pe_heuristics, vss,
          rawdisk, registry, files, persistence, processes, memory, drivers, boot, network,
          etw, realtime, quarantine, offline, report, config
 cli.py   gui/   rules/   testkit/   tests/   winpe/   driver/ (необязательно)
@@ -46,7 +46,7 @@ cli.py   gui/   rules/   testkit/   tests/   winpe/   driver/ (необязат�
 ## Зависимости
 
 pefile, yara-python 4.5 (сканирование памяти по PID), psutil, pywin32 (COM: планировщик, WMI, BITS,
-VSS; ReadDirectoryChangesW), dissect.ntfs, regipy, dissect.cim и dissect.esedb (офлайн WMI/BITS),
+VSS; ReadDirectoryChangesW), dissect.ntfs (AGPL-3.0: при распространении — открыть код или заменить своим разбором MFT), regipy, dissect.cim и dissect.esedb (офлайн WMI/BITS),
 signify, cryptography (AES-GCM), PySide6; сборка — pyinstaller; тесты — pytest.
 Stdlib: sqlite3, hashlib, ctypes, concurrent.futures, struct/zlib, urllib, html, logging, argparse.
 

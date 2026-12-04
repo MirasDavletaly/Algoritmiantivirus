@@ -9,6 +9,7 @@
 from . import pe_heuristics as peh
 from .models import Finding, Severity
 from .signatures import is_generic, severity_for_hit
+from .winapi import split_stream
 
 HEURISTIC_MIN = 30          # меньше — не находка
 SIGNED_FACTOR = 0.3         # множитель баллов признаков для файлов с действительной сторонней подписью
@@ -36,6 +37,7 @@ def file_verdict(path: str, sha256: bytes, md5: bytes, hash_hit: tuple[str, str]
     reasons: list[str] = []
     severity, confidence = Severity.INFO, 0
     evidence: dict = {"sha256": sha256.hex(), "md5": md5.hex()}
+    _, stream = split_stream(path)
 
     # 1. Совпадение с базой известного ВПО
     if hash_hit:
@@ -74,7 +76,9 @@ def file_verdict(path: str, sha256: bytes, md5: bytes, hash_hit: tuple[str, str]
     score = 0
     if not ms:
         is_pe = pe is not None
-        signs = [tuple(r) for r in (pe["rules"] if pe else [])] + peh.path_rules(path, is_pe)
+        # У потока ADS имя/расположение файла-носителя ничего не говорят («notes.txt:x» — не «.txt с кодом»)
+        where = peh.stream_rules(stream, is_pe) if stream else peh.path_rules(path, is_pe)
+        signs = [tuple(r) for r in (pe["rules"] if pe else [])] + where
         if signed_ok:
             signs = [(max(1, round(p * SIGNED_FACTOR)), r) for p, r in signs]
         points = signs + (peh.trust_rules(trust) if trust else [])
@@ -104,7 +108,7 @@ def file_verdict(path: str, sha256: bytes, md5: bytes, hash_hit: tuple[str, str]
     elif shown:
         title = f"YARA: {max(shown, key=lambda h: (severity_for_hit(h), h['score']))['rule']}"
     else:
-        title = f"Подозрительный файл ({score} баллов)"
+        title = f"{'Подозрительный поток ADS' if stream else 'Подозрительный файл'} ({score} баллов)"
     return Finding(module="files", title=title, path=path, severity=severity, confidence=confidence,
                    reasons=reasons, evidence=evidence,
                    action="quarantine" if severity >= Severity.HIGH and not ms else "review")
