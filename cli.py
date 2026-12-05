@@ -387,6 +387,20 @@ def cmd_install(args, data: Path, settings: config.Settings, db: Database) -> in
     return 0
 
 
+def cmd_driver(args, data: Path, settings: config.Settings, db: Database) -> int:
+    """Свой драйвер ядра (этап 15): загрузка — только в ВМ в тестовом режиме подписи, от администратора."""
+    from avcore import kernel
+    try:
+        lines = (kernel.load(args.path) if args.action == "load" else
+                 kernel.unload() if args.action == "unload" else kernel.status())
+    except (OSError, RuntimeError) as e:
+        print(f"Не выполнено: {e}", file=sys.stderr)
+        return 2
+    for line in lines:
+        print(line)
+    return 0
+
+
 def cmd_info(args, data: Path, settings: config.Settings, db: Database) -> int:
     engine = YaraEngine([config.BUNDLED_RULES, data / "rules"], data / "rules.compiled")
     print(f"Папка данных:        {data}")
@@ -493,8 +507,14 @@ def main(argv: list[str] | None = None) -> int:
     i.add_argument("--no-shortcut", action="store_true", help="без ярлыка в меню «Пуск»")
     u = sub.add_parser("uninstall", help="удалить программу (данные, отчёты и карантин остаются; от администратора)")
     u.add_argument("--target", help="папка программы (по умолчанию — из записи об установке)")
+    d = sub.add_parser("driver", help="свой драйвер ядра (этап 15, только виртуальная машина): load ФАЙЛ.sys | "
+                                      "unload | status; загруженный драйвер сверяет и avscan rootkit")
+    d.add_argument("action", choices=("load", "unload", "status"))
+    d.add_argument("path", nargs="?", help="load: путь к avkm.sys (driver\build.ps1)")
     sub.add_parser("info", help="состояние баз и настроек")
     args = ap.parse_args(argv)
+    if args.cmd == "driver" and args.action == "load" and not args.path:
+        ap.error("driver load: укажите путь к avkm.sys")
 
     if args.data_dir:
         os.environ["AV_DATA_DIR"] = args.data_dir
@@ -507,7 +527,7 @@ def main(argv: list[str] | None = None) -> int:
     settings = config.load_settings(data)
     db = Database(data / "av.db")
     handler = {**dict.fromkeys(jobs.KINDS, cmd_job), "offline": cmd_offline, "update": cmd_update, "allow": cmd_allow, "quarantine": cmd_quarantine, "monitor": cmd_monitor, "install": cmd_install, "uninstall": cmd_install,
-               "info": cmd_info}[args.cmd]
+               "driver": cmd_driver, "info": cmd_info}[args.cmd]
     try:
         return handler(args, data, settings, db)
     except Exception:

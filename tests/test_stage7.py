@@ -258,7 +258,8 @@ def test_scan_on_this_pc(tmp_path, monkeypatch):
         db.close()
     rows = {row["check"]: row for row in r.inventory["crossview"]}
     assert set(rows) == {"Процессы", "Перехваты функций", "Скрытые DLL", "Службы", "Задачи планировщика", "Файлы",
-                         "Реестр"}
+                         "Реестр", X.KERNEL_ROW}                     # здесь драйвера этапа 15 нет — одна строка
+    assert rows[X.KERNEL_ROW]["status"].startswith("не проверено")
     assert not [row for row in rows.values() if row["status"].startswith("ошибка")]
     assert rows["Процессы"]["hidden"] == 0
     if not winapi.is_admin():

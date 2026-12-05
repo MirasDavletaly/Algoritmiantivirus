@@ -9,9 +9,11 @@
   * службы: разделы реестра ↔ диспетчер служб (SCM);
   * задачи: реестр планировщика ↔ сам планировщик (COM) ↔ файлы задач;
   * файлы: индекс папки в MFT, прочитанный с диска напрямую ↔ просмотр папки через Windows (нужны права администратора);
-  * реестр: файлы кустов с диска (с журналами) ↔ API реестра (нужны права администратора).
-Чего так не увидеть: руткит в ядре может подделать и чтение диска, и память процессов — против него нужен
-свой драйвер (этап 15) или проверка с загрузочного носителя (этап 9). Модуль только читает.
+  * реестр: файлы кустов с диска (с журналами) ↔ API реестра (нужны права администратора);
+  * ядро — только если загружен свой драйвер avkm.sys (этап 15, ВМ): объекты драйверов и обработчики IRP ↔ список
+    модулей ядра, callbacks уведомлений ↔ модули, процессы перебором PID в ядре ↔ список процессов.
+Чего так не увидеть: руткит в ядре может подделать и чтение диска, и память процессов, и ответы драйвера —
+против него надёжна только проверка с загрузочного носителя (этап 9). Модуль только читает.
 """
 import bisect
 import ctypes
@@ -30,7 +32,7 @@ from functools import lru_cache
 import pefile
 import psutil
 
-from . import cmdline, drivers, files, hive, memory, processes, rawdisk, trust, winapi
+from . import cmdline, drivers, files, hive, kernel, memory, processes, rawdisk, trust, winapi
 from .models import ScanResult, Skipped
 from .registry import LiveRegistry
 
@@ -500,18 +502,7 @@ def check_memory(scanner, workers: int, admin: bool, outs: list):
     with ThreadPoolExecutor(max_workers=workers, thread_name_prefix="crossview") as pool:
         results = dict(zip([pid for pid, _ in targets], pool.map(work, targets)))
 
-    signatures = {}
-
-    def signature(path):
-        """Подпись модуля, куда ведёт перехват (без лимита размера сканера: Electron-программы весят сотни МБ)."""
-        key = os.path.normcase(path)
-        if key not in signatures:
-            try:
-                with winapi.open_shared(files.to_long(path)) as f:
-                    signatures[key] = trust.verify(path, msvcrt.get_osfhandle(f.fileno()))
-            except OSError:
-                signatures[key] = None
-        return signatures[key]
+    signature = _signature_cache()          # подпись модуля, куда ведёт перехват
 
     findings, skipped, inventory = [], [], {}
     reasons = {"ppl": 0, "denied": 0, "gone": 0, "error": 0}
@@ -970,6 +961,116 @@ def check_registry(reg, admin: bool, outs: list, scanner):
 
 # ============================== всё вместе ==============================
 
+# ============================== ядро (свой драйвер, этап 15) ==============================
+
+KERNEL_ROW = "Ядро (драйвер avkm)"
+
+
+def _signature_cache():
+    """signature(путь) → trust.verify или None, с кэшем. Без лимита размера сканера: Electron-программы весят
+    сотни МБ."""
+    cache = {}
+
+    def signature(path: str):
+        key = os.path.normcase(path)
+        if key not in cache:
+            try:
+                with winapi.open_shared(files.to_long(path)) as f:
+                    cache[key] = trust.verify(path, msvcrt.get_osfhandle(f.fileno()))
+            except OSError:
+                cache[key] = None
+        return cache[key]
+    return signature
+
+
+def check_kernel(scanner, reg, outs: list):
+    """Сверка с данными своего драйвера ядра. Нет драйвера (обычный случай: он только для ВМ) — строка
+    «не проверено» без находок и без пропусков."""
+    try:
+        handle = kernel.open_device()
+    except PermissionError:
+        return [], [_row(KERNEL_ROW, "", "—", 0, NEED_ADMIN)], []
+    if handle is None:
+        return [], [_row(KERNEL_ROW, "объекты драйверов, IRP, callbacks, процессы — данными из ядра", "—", 0,
+                         "не проверено: драйвер этапа 15 не загружен (необязательный, только для ВМ)")], []
+    try:
+        mods, objs = kernel.modules(handle), kernel.driver_objects(handle)
+        cbs, found = kernel.callbacks(handle)
+        kprocs = kernel.processes(handle)
+
+        def again():
+            return kernel.processes(handle), set(memory.system_processes())
+        hidden = kernel.hidden_processes(kprocs, set(memory.system_processes()), again)
+    finally:
+        handle.Close()
+    mm = kernel.ModuleMap(mods)
+    signature = _signature_cache()
+    path = lambda module_path: drivers.win32_path(module_path) if module_path else ""
+
+    def legit(foreign: str, own: str) -> bool:
+        t = signature(path(foreign))
+        if not t or t["status"] != "valid":
+            return False
+        mine = signature(path(own)) if own else None
+        return t["ms"] or bool(mine and mine["status"] == "valid" and mine["signer"] == t["signer"])
+
+    services = {svc.lower(): p for svc, _start, p in drivers.driver_services(reg).values()}
+    findings, skipped = [], []
+    issues = kernel.driver_issues(objs, mm, legit)
+    for i in issues:
+        d = i["driver"]
+        forced, head = [], [f"Объект драйвера {d.name}: образ 0x{d.start:x}, {d.size} байт"]
+        if i["hidden"]:
+            forced.append((80, "образа этого драйвера нет в списке модулей ядра — драйвер убрал себя из списка "
+                               "(DKOM) или загружен в обход загрузчика Windows: так прячутся руткиты ядра"))
+        if i["outside"]:
+            forced.append((80, f"обработчики {', '.join('IRP_MJ_' + m for m in i['outside'])} ведут в память вне "
+                               f"любого модуля ядра — перехват IRP кодом без файла (загруженным вручную)"))
+        for module, majors in i["foreign"].items():
+            forced.append((40, f"обработчики {', '.join('IRP_MJ_' + m for m in majors)} ведут в чужой модуль "
+                               f"{path(module)} без подписи Microsoft и не того же издателя — так перехватывают IRP "
+                               f"(бывает и у программ одного производителя с общей библиотекой)"))
+        name = d.name.rsplit("\\", 1)[-1]
+        file = (services.get(name.lower(), "") if i["hidden"] else
+                path(next(iter(i["foreign"]))) if i["foreign"] and not i["outside"] else "")
+        title = ("Скрытый драйвер " if i["hidden"] else "Перехват IRP драйвера ") + name
+        findings.append(_finding(scanner, title, d.name, file, head, forced, outs))
+    outside, unread = kernel.callback_issues(cbs, mm)
+    for c in outside:
+        findings.append(_finding(
+            scanner, f"Callback ядра вне модулей (уведомление о {kernel.CB_RU[c.kind].split(' (')[0]})",
+            f"callback 0x{c.function:x}", "", [f"Запись {c.index} в массиве ядра, код по адресу 0x{c.function:x}"],
+            [(80, f"ядро вызывает этот код при {kernel.CB_RU[c.kind]}, но он не принадлежит ни одному модулю ядра — "
+                  f"так подписываются на события драйверы, загруженные вручную (kdmapper) или скрывшие себя")], outs))
+    if unread:
+        skipped.append(Skipped(f"callbacks ядра: {unread}", "блок не прочитан (страница выгружена из памяти или "
+                                                           "callback только что снят) — не проверено"))
+    missing = [kernel.CB_RU[k].split(" (")[0] for k in kernel.CB_RU if k not in found]
+    if missing:
+        skipped.append(Skipped("callbacks ядра: " + ", ".join(missing),
+                               "массив не найден на этой сборке Windows (структура ядра не документирована) — "
+                               "не проверено"))
+    for p in hidden:
+        exe = drivers.win32_path(p.image) if p.image else ""
+        findings.append(_finding(
+            scanner, f"Скрытый процесс {os.path.basename(exe) or '?'} (PID {p.pid}) — виден только ядру",
+            exe or f"PID {p.pid}", exe, [f"PID {p.pid}: находится в ядре перебором PID, а в списке процессов его нет"],
+            [(80, "процесс работает, но его нет в списке процессов Windows — его прячет руткит (перехват "
+                  "NtQuerySystemInformation или отцепление от списка ядра)")], outs))
+    per_kind = {k: sum(1 for c in cbs if c.kind == k) for k in kernel.CB_RU}
+    rows = [_row("Ядро: объекты драйверов", "\\Driver и \\FileSystem ↔ модули ядра; обработчики IRP ↔ образы",
+                 f"драйверов {len(objs)}, модулей {len(mods)}", len(issues),
+                 f"скрытых {sum(i['hidden'] for i in issues)}, с перехватом IRP "
+                 f"{sum(bool(i['outside'] or i['foreign']) for i in issues)}" if issues else ""),
+            _row("Ядро: callbacks", "массивы уведомлений ядра ↔ модули ядра",
+                 f"процессы {per_kind[1]}, потоки {per_kind[2]}, образы {per_kind[3]}", len(outside),
+                 f"вне модулей: {len(outside)}" if outside else
+                 ("массив не найден: " + ", ".join(missing)) if missing else ""),
+            _row("Ядро: процессы", "перебор PID в ядре ↔ список процессов",
+                 f"процессов {sum(not p.exited for p in kprocs)}", len(hidden))]
+    return [f for f in findings if f], rows, skipped
+
+
 def scan(db, yara_engine, *, max_size: int, workers: int, use_cache: bool = True, reg=None) -> ScanResult:
     result = ScanResult(profile="rootkit", started=datetime.now())
     admin = winapi.is_admin()
@@ -985,7 +1086,8 @@ def scan(db, yara_engine, *, max_size: int, workers: int, use_cache: bool = True
              ("Службы", lambda: check_services(scanner, reg, admin, outs)),
              ("Задачи планировщика", lambda: check_tasks(reg, admin, outs, scanner)),
              ("Файлы", lambda: check_files(reg, admin, outs, scanner)),
-             ("Реестр", lambda: check_registry(reg, admin, outs, scanner))]
+             ("Реестр", lambda: check_registry(reg, admin, outs, scanner)),
+             ("Ядро (драйвер)", lambda: check_kernel(scanner, reg, outs))]
     for name, part in parts:
         t0 = time.monotonic()
         try:
