@@ -417,8 +417,9 @@ def cmd_info(args, data: Path, settings: config.Settings, db: Database) -> int:
 
 
 def main(argv: list[str] | None = None) -> int:
+    utf8 = "utf-8" if os.environ.get("AV_UTF8_OUTPUT") else None     # setup.exe читает вывод как UTF-8
     for stream in (sys.stdout, sys.stderr):
-        stream.reconfigure(errors="replace")
+        stream.reconfigure(encoding=utf8, errors="replace")
     ap = argparse.ArgumentParser(prog="avscan", description="Антивирусный сканер: хеши, YARA, подписи, PE-эвристика, "
                                                          "автозапуск, процессы и память, драйверы, руткиты")
     ap.add_argument("--data-dir", help="папка данных (по умолчанию %%ProgramData%%\\Antivirus)")

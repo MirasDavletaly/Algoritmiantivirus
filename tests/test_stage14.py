@@ -163,6 +163,14 @@ def test_scan_single_file(tmp_path):
     assert result.stats["files"] == 1 and result.stats["scanned"] == 1
 
 
+def test_utf8_output_for_setup(tmp_path):
+    """setup.exe (packaging\\setup.iss) задаёт AV_UTF8_OUTPUT и читает вывод avscan как UTF-8; без неё в трубу
+    идёт кодировка ANSI, и ошибки установки в окне установщика были бы нечитаемы."""
+    r = subprocess.run([sys.executable, str(Path(__file__).parent.parent / "cli.py"), "--help"], capture_output=True,
+                       timeout=60, env={**os.environ, "AV_DATA_DIR": str(tmp_path), "AV_UTF8_OUTPUT": "1"})
+    assert "Антивирусный сканер" in r.stdout.decode("utf-8")
+
+
 @pytest.mark.skipif(not (BUILT / "avscan.exe").is_file(), reason="нет сборки: packaging\\build.ps1")
 def test_built_exe_detects(tmp_path):
     """Собранный avscan.exe: свои YARA-правила из папки данных, хеш из базы, один файл и папка в аргументах."""

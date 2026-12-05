@@ -6,6 +6,8 @@
   Результат — папка <Out>\dist\Antivirus: avgui.exe (окно и монитор в трее), avscan.exe (консоль) и _internal
   (Python, библиотеки, встроенные правила). Python на целевом компьютере не нужен. Папку можно переносить целиком;
   установка в Program Files с закрытием прав — avscan.exe install из консоли администратора (см. README).
+  Если есть Inno Setup 6.4+ (бесплатный, https://jrsoftware.org/isdl.php), собирается и установщик
+  <Out>\Antivirus-Setup.exe (packaging\setup.iss): двойной щелчок → UAC → avscan.exe install.
   Права администратора для сборки не нужны. По умолчанию сборка идёт вне OneDrive: синхронизация тысяч мелких
   файлов замедляет её и может держать файлы занятыми.
 
@@ -15,7 +17,8 @@
 #>
 param(
     [string]$Python = "$env:USERPROFILE\.venvs\antivirus\Scripts\python.exe",
-    [string]$Out = "$env:USERPROFILE\AntivirusBuild"
+    [string]$Out = "$env:USERPROFILE\AntivirusBuild",
+    [string]$Iscc = ""          # компилятор Inno Setup; по умолчанию — из записи установленного Inno Setup 6
 )
 # Без $ErrorActionPreference = "Stop": PowerShell 5.1 тогда считает ошибкой любую строку программы в stderr
 # (PyInstaller пишет туда журнал). Успех внешних программ проверяется по коду выхода.
@@ -48,8 +51,29 @@ $info = & (Join-Path $app "avscan.exe") --data-dir $smoke info
 if ($LASTEXITCODE) { throw "avscan.exe info завершился с кодом $LASTEXITCODE" }
 if (-not ($info -match "eicar")) { throw "В собранной программе нет встроенных правил (rules\eicar.yar):`n$($info -join "`n")" }
 
+if (-not $Iscc) {
+    $Iscc = "HKLM:\SOFTWARE\WOW6432Node\Microsoft\Windows\CurrentVersion\Uninstall\Inno Setup 6_is1",
+            "HKCU:\SOFTWARE\Microsoft\Windows\CurrentVersion\Uninstall\Inno Setup 6_is1" |
+        ForEach-Object { (Get-ItemProperty $_ -ErrorAction SilentlyContinue).InstallLocation } | Where-Object { $_ } |
+        ForEach-Object { Join-Path $_ "ISCC.exe" } | Where-Object { Test-Path $_ } | Select-Object -First 1
+}
+$setup = Join-Path $Out "Antivirus-Setup.exe"
+if ($Iscc) {
+    Write-Host "Собираю установщик (Inno Setup, 1–2 минуты)…"
+    $version = [regex]::Match((Get-Content (Join-Path $PSScriptRoot "..\avcore\__init__.py") -Raw),
+                              '__version__ = "([^"]+)"').Groups[1].Value
+    & $Iscc /Q "/O$Out" "/DDist=$app" "/DAppVersion=$version" "/DIcon=$icon" (Join-Path $PSScriptRoot "setup.iss")
+    if ($LASTEXITCODE) { throw "Установщик не собран (ISCC, код $LASTEXITCODE)" }
+}
+
 $size = (Get-ChildItem $app -Recurse -File | Measure-Object Length -Sum).Sum / 1MB
 Write-Host ""
 Write-Host ("Готово: {0} ({1:N0} МБ)" -f $app, $size)
 Write-Host "  Запуск без установки: $app\avgui.exe"
-Write-Host "  Установка (консоль от имени администратора): & '$app\avscan.exe' install"
+if ($Iscc) {
+    Write-Host ("  Установщик: {0} ({1:N0} МБ) — двойной щелчок, попросит права администратора" -f $setup,
+                ((Get-Item $setup).Length / 1MB))
+} else {
+    Write-Host "  Установщик не собран: нет Inno Setup 6 (https://jrsoftware.org/isdl.php)"
+}
+Write-Host "  Установка из консоли от имени администратора: & '$app\avscan.exe' install"
