@@ -793,10 +793,13 @@ class Monitor:
         exe = cmdline.normalize(exe) if exe else ""
         name = info[2] if info else os.path.basename(exe)
         p = processes.Proc(pid, ppid, name, exe, memory.command_line(pid) or "", "", info[1] if info else 0)
-        pinfo = snap.get(ppid)
-        par = processes.Proc(ppid, pinfo[0], pinfo[2], "", "", "", pinfo[1]) if pinfo else None
+        def get(q):
+            i = snap.get(q)
+            return processes.Proc(q, i[0], i[2], cmdline.normalize(proc_info(q)[1]), "", "", i[1]) if i else None
+        chain = processes.ancestors(p, get)
+        par = chain[0] if chain else None
         forced = processes.parent_rules({pid: p, **({ppid: par} if par else {})}).get(pid, [])
-        finding, _, _, _ = processes.judge(p, par, self.proc_scanner, self._look, None, forced)
+        finding, _, _, _ = processes.judge(p, par, self.proc_scanner, self._look, None, forced, chain)
         if not finding:
             return None
         actions = ["kill"] + (["quarantine"] if finding.action == "quarantine" else [])

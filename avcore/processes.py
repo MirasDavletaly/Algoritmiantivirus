@@ -42,6 +42,11 @@ SHELLS = frozenset({"cmd.exe", "powershell.exe", "pwsh.exe", "wscript.exe", "csc
 # Командная строка оценивается только у интерпретаторов и системных посредников: у них она и есть код.
 # Аргументы обычных программ (адреса в браузерах, отчётах о сбоях, обновлениях) ничего не говорят.
 INTERPRETERS = SHELLS | cmdline.LOLBINS_NET | {"conhost.exe"}
+# Не дают доверия запущенной команде: через них стартуют ярлыки и двойной щелчок (Проводник), автозапуск (службы,
+# задачи, WMI) и документы (Office, браузеры) — именно так запускается ВПО.
+UNTRUSTED_LAUNCHERS = OFFICE | {"explorer.exe", "svchost.exe", "services.exe", "wmiprvse.exe", "taskhostw.exe",
+                                "taskeng.exe", "winlogon.exe", "userinit.exe", "wininit.exe", "runonce.exe", "mmc.exe",
+                                "chrome.exe", "msedge.exe", "firefox.exe", "iexplore.exe", "opera.exe", "browser.exe"}
 # Неподписанная DLL подозрительна в службах и процессах входа; универсальные хосты (powershell, rundll32,
 # dllhost, backgroundTaskHost) по назначению загружают чужой код — их полезная нагрузка видна в командной строке.
 SERVICE_HOSTS = frozenset({"svchost.exe", "spoolsv.exe", "taskhostw.exe", "sihost.exe", "dwm.exe", "fontdrvhost.exe",
@@ -363,10 +368,37 @@ def _module_signs(path: str, t: dict | None, hosts: list[Proc]) -> list[tuple[in
     return extra
 
 
-def judge(p: Proc, par: Proc | None, scanner: files.FileScanner, look, parsed=None, forced=()):
+def ancestors(p: Proc, get) -> list[Proc]:
+    """Родители p, ближайший первым (не больше 4). get(pid) → Proc | None."""
+    out, child = [], p
+    while len(out) < 4 and child.ppid not in (0, 4) and (par := get(child.ppid)) and par not in out:
+        out.append(par)
+        child = par
+    return out
+
+
+def trusted_launcher(p: Proc, chain: list[Proc], look) -> str:
+    """Подписанная программа, которая запустила команду p (через cmd/powershell — тот, кто запустил их), или ''.
+    Родитель, запущенный позже ребёнка, — чужой процесс с занятым PID: доверия нет."""
+    child = p
+    for par in chain:
+        if par.created > child.created:
+            return ""
+        name = par.name.lower()
+        if name not in INTERPRETERS:
+            if name in UNTRUSTED_LAUNCHERS or not par.exe:
+                return ""
+            t = look(par.exe)[1]
+            return par.name if t and t["status"] == "valid" else ""
+        child = par
+    return ""
+
+
+def judge(p: Proc, par: Proc | None, scanner: files.FileScanner, look, parsed=None, forced=(), chain=None):
     """Вердикт процесса по файлу, команде и родителю (без памяти: её признаки приходят в forced).
     look(путь) → (Outcome или None, подпись или None) — проверка файла (scan берёт готовую, монитор проверяет сразу).
-    parsed — разбор команды (cmdline.parse) или None — разобрать здесь. → (находка, разрешён, подпись образа, Microsoft)."""
+    parsed — разбор команды (cmdline.parse) или None — разобрать здесь; chain — родители, ближайший первым
+    (по умолчанию только par). → (находка, разрешён, подпись образа, Microsoft)."""
     if parsed is None and p.command and p.name.lower() in INTERPRETERS:
         parsed = cmdline.parse(p.command)
     target = parsed.target if parsed and os.path.isfile(parsed.target) else ""
@@ -376,7 +408,11 @@ def judge(p: Proc, par: Proc | None, scanner: files.FileScanner, look, parsed=No
     if img_ms and target and os.path.normcase(target) != os.path.normcase(p.exe) and look(target)[0]:
         subject = target                     # интерпретатор Microsoft: оценивается скрипт или DLL из команды
     out = (look(subject)[0] if subject != p.exe else img_out) if subject else None
-    forced = (list(parsed.rules) if parsed else []) + list(forced)
+    rules = list(parsed.rules) if parsed else []
+    chain = chain if chain is not None else [par] if par else []
+    if rules and all(t in cmdline.WEAK for _, t in rules) and trusted_launcher(p, chain, look):
+        rules = []                      # только слабые признаки в команде подписанной программы
+    forced = rules + list(forced)
     if p.exe and not img_ms and cmdline.system_twin(p.exe):
         forced.append((35, f"имя системного файла Windows «{os.path.basename(p.exe)}», а запущен не из папки Windows "
                            "— маскировка под системный процесс"))
@@ -449,7 +485,9 @@ def scan(db, yara_engine, *, max_size: int, workers: int, use_cache: bool = True
             inspected.update(zip(uniq, pool.map(lambda x: files.inspect_file(scanner, x), uniq.values())))
 
     parsed = {p.pid: cmdline.parse(p.command) for p in targets if p.command and p.name.lower() in INTERPRETERS}
-    check([p.exe for p in targets] + [x.target for x in parsed.values() if os.path.isfile(x.target)])
+    chains = {pid: ancestors(procs[pid], procs.get) for pid in parsed}
+    check([p.exe for p in targets] + [x.target for x in parsed.values() if os.path.isfile(x.target)]
+          + [a.exe for c in chains.values() for a in c])
 
     def trust_of(path):
         out, script_trust = inspected.get(os.path.normcase(path), (None, None))
@@ -488,7 +526,8 @@ def scan(db, yara_engine, *, max_size: int, workers: int, use_cache: bool = True
             result.skipped.append(Skipped(f"{p.name} (PID {p.pid})", m["partial"]))
         par = procs.get(p.ppid)
         finding, allowed, img_trust, img_ms = judge(p, par, scanner, look, parsed.get(p.pid),
-                                                    parents.get(p.pid, []) + (m or {}).get("reasons", []))
+                                                    parents.get(p.pid, []) + (m or {}).get("reasons", []),
+                                                    chains.get(p.pid))
         if finding:
             findings.append(finding)
         inventory.append({

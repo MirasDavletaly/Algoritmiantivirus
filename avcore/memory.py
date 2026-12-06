@@ -296,7 +296,8 @@ class Process:
         return int.from_bytes(self.read(pbi.PebBaseAddress + 0x10, 8) or b"\0" * 8, "little")
 
     def modules(self) -> list[tuple[int, int, str]]:
-        """Загруженные модули по списку загрузчика: [(база, размер, путь)]."""
+        """Загруженные модули по списку загрузчика: [(база, размер, путь)]. Путь — файла, отображённого по базе:
+        загрузчик 32-битного процесса записывает system32 для DLL, загруженной по этому пути из SysWOW64."""
         arr = (ctypes.c_void_p * 4096)()
         needed = wintypes.DWORD()
         if not psapi.EnumProcessModulesEx(self.h, arr, ctypes.sizeof(arr), ctypes.byref(needed), LIST_MODULES_ALL):
@@ -308,5 +309,5 @@ class Process:
             if base and psapi.GetModuleFileNameExW(self.h, base, buf, 1024):
                 size = mi.SizeOfImage if psapi.GetModuleInformation(self.h, base, ctypes.byref(mi),
                                                                      ctypes.sizeof(mi)) else 0
-                out.append((base, size, buf.value))
+                out.append((base, size, self.mapped_file(base) or buf.value))
         return out

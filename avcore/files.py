@@ -490,8 +490,8 @@ def context_verdict(scanner: FileScanner, subject: str, out: Outcome | None, ext
 
 
 def inspect_file(scanner: FileScanner, path: str) -> tuple[Outcome | None, dict | None]:
-    """Проверка одного файла по пути (автозапуск, процессы): (Outcome, подпись скрипта | None);
-    (None, None) — файла нет или это папка."""
+    """Проверка одного файла по пути (автозапуск, процессы): (Outcome, подпись | None) — подпись скрипта или
+    файла, который не сканировался (больше лимита и т. п.): по ней доверие процессу; (None, None) — нет файла."""
     long = to_long(path)
     try:
         st = os.lstat(long)
@@ -503,8 +503,7 @@ def inspect_file(scanner: FileScanner, path: str) -> tuple[Outcome | None, dict 
         return None, None
     out = scanner(long, st)[0]          # потоки ADS здесь не нужны — их проверяет сканер файлов
     script_trust = None
-    if out.analysis is not None and not out.analysis.get("pe") and \
-            os.path.splitext(path)[1].lower() in cmdline.SCRIPT_EXT:
+    if out.analysis is None or not out.analysis.get("pe") and os.path.splitext(path)[1].lower() in cmdline.SCRIPT_EXT:
         try:   # скрипты тоже подписывают (и Microsoft — каталогами): нужно, чтобы не помечать системные
             with open_shared(long) as f:
                 script_trust = trust.verify(long, msvcrt.get_osfhandle(f.fileno()))

@@ -68,27 +68,34 @@ if md mkdir mklink move path pause popd prompt pushd rd rem ren rename rmdir set
 verify vol""".split())
 SCRIPT_EXT = frozenset({".ps1", ".vbs", ".vbe", ".js", ".jse", ".wsf", ".bat", ".cmd", ".hta"})
 
-# Признаки в тексте команды: (регулярное выражение, баллы, объяснение). Баллы не снижаются подписью —
-# речь о том, ЧТО запускается, а не о файле.
+# Признаки в тексте команды: (регулярное выражение, баллы, объяснение[, слабый]). Баллы не снижаются подписью —
+# речь о том, ЧТО запускается, а не о файле. Слабые признаки обычны у инструментов разработчика и установщиков
+# (Claude Code, VS Code, npm): в команде, которую запустила подписанная программа, они не считаются
+# (processes.trusted_launcher). Сильные — загрузка, -EncodedCommand, certutil, mshta… — считаются всегда.
 RULES = [
     (r"(^|\s)-(e|ec|en|enc|enco|encodedcommand)\s+[a-z0-9+/=]{16,}", 40,
      "PowerShell с закодированной командой (-EncodedCommand) — так прячут содержимое"),
     (r"downloadstring|downloadfile|downloaddata|invoke-webrequest|\biwr\b|invoke-restmethod|\birm\b|net\.webclient"
      r"|start-bitstransfer|\bwget\b|\bcurl\b", 35, "команда скачивает данные из интернета"),
-    (r"\biex\b|invoke-expression", 30, "строка выполняется как код (Invoke-Expression)"),
-    (r"frombase64string", 20, "в команде декодируется base64"),
+    (r"\biex\b|invoke-expression", 30, "строка выполняется как код (Invoke-Expression)", True),
+    (r"frombase64string", 20, "в команде декодируется base64", True),
     (r"(^|\s)-w(i|in|ind|indo|indow|indows|indowst|indowsty|indowstyl|indowstyle)?\s+(hidden|1)\b", 15,
-     "окно PowerShell скрыто"),
-    (r"(^|\s)-(ep|exec|executionpolicy)\s+bypass", 10, "отключена политика выполнения PowerShell"),
+     "окно PowerShell скрыто", True),
+    (r"(^|\s)-(ep|exec|executionpolicy)\s+bypass", 10, "отключена политика выполнения PowerShell", True),
     (r"https?://|\\\\[^\\\s]+@ssl\\|\\\\[^\\\s]+\\davwwwroot", 25, "в команде — адрес в интернете (загрузка при запуске)"),
     (r"javascript:|vbscript:", 50, "скрипт записан прямо в командной строке (javascript:/vbscript:)"),
     (r"scrobj\.dll|/i:\s*https?:", 50, "regsvr32 загружает скриптлет — техника Squiblydoo, обход контроля приложений"),
     (r"mshtml,\s*#?runhtmlapplication", 50, "rundll32 выполняет HTML-приложение (скрипт) через mshtml"),
     (r"certutil[^|&]*(-urlcache|-decode|-decodehex)", 40, "certutil скачивает или декодирует файл — частый приём загрузчиков"),
     (r"bitsadmin[^|&]*/(transfer|addfile)", 30, "bitsadmin скачивает файл"),
-    (r"--headless", 20, "conhost --headless — запуск без окна"),
+    (r"--headless", 20, "conhost --headless — запуск без окна", True),      # так же работают терминалы VS Code
 ]
-RULES = [(re.compile(r, re.I), p, t) for r, p, t in RULES]
+ENCODED = RULES[0][2]
+# Раскодированная команда оценивается по содержимому (правила выше применяются и к нему) — сама кодировка тогда
+# слабый признак: так передают скрипты Claude Code, VS Code и установщики. Не раскодированная — сильный.
+ENCODED_READ = "PowerShell с закодированной командой (-EncodedCommand); раскодирована, содержимое проверено"
+WEAK = frozenset([t for _, _, t, *weak in RULES if weak] + [ENCODED_READ])
+RULES = [(re.compile(r, re.I), p, t) for r, p, t, *_ in RULES]
 
 kernel32 = ctypes.WinDLL("kernel32", use_last_error=True)
 kernel32.ExpandEnvironmentStringsW.argtypes = [ctypes.c_wchar_p, ctypes.c_wchar_p, ctypes.c_uint]
@@ -237,6 +244,8 @@ def parse(cmd: str, profile: str = "", depth: int = 0) -> Parsed:
                             "используется как загрузчик"))
     seen = {r for _, r in p.rules}
     p.rules += [r for r in text_rules(text, p.decoded) if r[1] not in seen]
+    if p.decoded and sum(" " <= c <= "~" or c in "\r\n\t" for c in p.decoded) >= 0.9 * len(p.decoded):
+        p.rules = [(pts, ENCODED_READ if r == ENCODED else r) for pts, r in p.rules]    # текст скрипта, не мусор
     return p
 
 
