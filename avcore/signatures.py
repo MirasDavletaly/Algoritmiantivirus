@@ -131,7 +131,8 @@ def _hit(m: yara.Match) -> dict:
 # Общие/эвристические правила (а не конкретное семейство ВПО) дают больше ложных срабатываний.
 # ponytail: классификация по токенам имени/описания; точнее — вести свой список правил, когда накопится статистика
 GENERIC_TOKENS = frozenset({"susp", "suspicious", "generic", "gen", "hktl", "hacktool", "pua",
-                            "anomaly", "heuristic", "heur", "indicator", "indicators"})
+                            "anomaly", "heuristic", "heur", "indicator", "indicators",
+                            "hunting"})    # для ручного поиска угроз: Brooxml_Hunting — любой Office-файл в кэше браузера
 GENERIC_WORDS = re.compile(r"\b(generic|suspicious|heuristic|hack ?tool)\b", re.I)
 
 
