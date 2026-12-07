@@ -374,6 +374,7 @@ class Overview(QWidget):
         self.actions = [button("Быстрая проверка", lambda: win.scan_page.start("quick"), primary=True),
                         button("Полная проверка", lambda: win.scan_page.start("full")),
                         button("Обновить базы", win.settings_page.update)]
+        self.update_button = self.actions[2]          # во время проверки не гаснет: ставит обновление в очередь
         text = QVBoxLayout()
         text.setSpacing(6)
         text.addWidget(self.headline)
@@ -1216,9 +1217,16 @@ class SettingsPage(QWidget):
         if d := QFileDialog.getExistingDirectory(self, "Папка с документами для монитора"):
             self.folders.addItem(os.path.normpath(d))
 
-    def update(self) -> None:
+    def update(self, *, queued: bool = False) -> None:
+        """queued — запуск из очереди после проверки: страницу не переключать, на экране её результат.
+        Только по имени: clicked(bool) кнопки передал бы значение первому позиционному параметру."""
         self.save()
         full, win = self.full.isChecked(), self.win
+        if win.task and win.task.isRunning():        # одна операция за раз — обновление сразу после текущей
+            win.after_task = lambda: self.update(queued=True)
+            self.update_buttons(False, "Обновление в очереди")
+            win.statusBar().showMessage("Базы обновятся сразу после окончания текущей операции", 10000)
+            return
 
         def work(task: Task) -> bool:
             try:
@@ -1228,13 +1236,18 @@ class SettingsPage(QWidget):
                 win.db.close()
 
         if win.run_task(work, self.updated, line=self.log.appendPlainText):
-            win.go(self)
-            self.log_toggle.setChecked(True)
+            self.update_buttons(False, "Обновление баз…")
             self.log.clear()
             self.log.appendPlainText("Обновление баз…")
+            if queued:
+                win.statusBar().showMessage("Обновляю базы — ход — в «Настройках», «Журнал обновления»", 10000)
+            else:
+                win.go(self)
+                self.log_toggle.setChecked(True)
 
     def updated(self, ok: bool) -> None:
         self.log.appendPlainText("Готово." if ok else "Готово, но не всё обновилось — см. строки с «!».")
+        self.win.statusBar().showMessage("Базы обновлены" if ok else "Базы обновились не все — см. «Настройки»", 10000)
         self.win.overview.refresh()
 
     def refresh_allowed(self) -> None:
@@ -1248,8 +1261,15 @@ class SettingsPage(QWidget):
                 self.win.db.allow_remove(sha)
             self.refresh_allowed()
 
+    def update_buttons(self, enabled: bool, text: str = "Обновить базы") -> None:
+        for b in (self.update_button, self.win.overview.update_button):
+            b.setEnabled(enabled)
+            b.setText(text)
+
     def set_busy(self, busy: bool) -> None:
-        self.update_button.setEnabled(not busy)
+        """Во время чужой операции кнопка остаётся: нажатие ставит обновление в очередь (update)."""
+        if not busy:
+            self.update_buttons(True)
 
 
 # ---------- окно
@@ -1268,6 +1288,7 @@ class MainWindow(QMainWindow):
             log.exception("Отложенные удаления карантина не выполнены")
         self.admin = is_admin()
         self.task: Task | None = None
+        self.after_task = None                        # что запустить, когда закончится текущая операция
         self.monitor: realtime.Monitor | None = None
         self.monitor_boot: threading.Thread | None = None
         self.attention: set[int] = set()        # id событий, ждущих решения (значок красный)
@@ -1409,17 +1430,24 @@ class MainWindow(QMainWindow):
             task.progress.connect(progress)
         task.done.connect(done)
         task.failed.connect(lambda msg: inform(self, f"Операция не выполнена: {msg}", error=True))
-        task.finished.connect(lambda: self.set_busy(False))
+        task.finished.connect(self.task_finished)
         self.task = task
         self.set_busy(True)
         task.start()
         return task
 
+    def task_finished(self) -> None:
+        self.set_busy(False)
+        if self.after_task:
+            after, self.after_task = self.after_task, None
+            after()
+
     def set_busy(self, busy: bool) -> None:
         for page in (self.scan_page, self.findings_page, self.settings_page, self.monitor_page):
             page.set_busy(busy)
         for b in self.overview.actions:
-            b.setEnabled(not busy)
+            if b is not self.overview.update_button:
+                b.setEnabled(not busy)
 
     def scan_done(self, json_path: Path, threats: bool) -> None:
         self.overview.refresh()
@@ -1641,6 +1669,7 @@ class MainWindow(QMainWindow):
                                  "«прервано»; обновление баз и точка восстановления доделаются."):
                 event.ignore()
                 return
+            self.after_task = None                      # окно закрывается — очередь не запускать
             self.task.cancel = True
             self.task.wait()
         self.stop_monitor(ask=False)

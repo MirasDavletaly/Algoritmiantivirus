@@ -194,6 +194,28 @@ def test_settings_save_and_update_thread(win, monkeypatch):
     assert "YARA Forge: ok" in log and "! MalwareBazaar: нет ключа" in log and "не всё обновилось" in log
 
 
+def test_update_during_scan_is_queued(win, monkeypatch):
+    """Во время проверки «Обновить базы» не гаснет: нажатие ставит обновление в очередь, оно запускается сразу после
+    проверки и не уводит со страницы с её результатом."""
+    import threading
+    gate, calls = threading.Event(), []
+    monkeypatch.setattr(jobs, "update", lambda *a, **k: calls.append(k) or True)
+    assert win.run_task(lambda task: gate.wait(30), lambda result: None)          # «проверка»
+    win.go(win.findings_page)
+    assert win.overview.update_button.isEnabled() and not win.overview.actions[0].isEnabled()
+    win.overview.update_button.click()
+    assert not calls and not win.said
+    assert [b.text() for b in (win.overview.update_button, win.settings_page.update_button)] == ["Обновление в очереди"] * 2
+    gate.set()
+    assert win.task.wait(30_000)
+    for _ in range(5):
+        QApplication.processEvents()
+    wait(win)                                                                     # обновление из очереди
+    assert len(calls) == 1 and win.stack.currentWidget() is win.findings_page
+    assert win.settings_page.update_button.isEnabled() and win.settings_page.update_button.text() == "Обновить базы"
+    assert "Готово." in win.settings_page.log.toPlainText()
+
+
 def test_elevate_uses_runas(monkeypatch, tmp_path):
     calls = []
     monkeypatch.setattr(ctypes.windll.shell32, "ShellExecuteW",
