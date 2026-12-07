@@ -101,10 +101,13 @@ def test_executable_hidden_in_ads_is_found(env):
 
 def test_unusual_names(env):
     db, engine, target = env
-    long_dir = files.to_long(str(target))
-    with open(long_dir + "\\update.exe.", "wb") as f:       # точка в конце — Проводник не откроет
+    odd = files.to_long(str(target)) + "\\update.exe."
+    with open(odd, "wb") as f:                              # точка в конце — Проводник не откроет
         f.write(UNSIGNED.read_bytes())
-    r = run(db, engine, target)
+    try:
+        r = run(db, engine, target)
+    finally:
+        os.remove(odd)                  # pytest такое имя не удалит — приманка осталась бы во временной папке
     [f] = r.findings
     assert f.path.endswith("update.exe.") and any("заканчивается точкой" in x for x in f.reasons)
     assert [p for p, _ in peh.path_rules(r"C:\x\nul.txt", False)] == [20]
