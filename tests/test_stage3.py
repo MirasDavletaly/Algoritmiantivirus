@@ -4,15 +4,17 @@
 VSS, чтение тома через MFT и обход запрещающих прав требуют SeBackupPrivilege/доступа к тому.
 """
 import os
+import sqlite3
 import subprocess
 import sys
+import threading
 from pathlib import Path
 
 import pytest
 
-from avcore import files, pe_heuristics as peh, winapi
+from avcore import db as db_module, files, pe_heuristics as peh, winapi
 from avcore.config import BUNDLED_RULES
-from avcore.db import INT64, Database
+from avcore.db import INT64, CacheEntry, Database
 from avcore.signatures import YaraEngine
 from avcore.winapi import GENERIC_READ, INVALID_HANDLE_VALUE, OPEN_EXISTING, is_admin, kernel32
 
@@ -127,6 +129,53 @@ def test_file_dated_outside_int64_ns_does_not_break_scan(env):
         assert os.stat(p).st_mtime_ns not in INT64
     assert run(db, engine, target).stats["files"] == 2
     assert run(db, engine, target).stats.get("cached", 0) == 0
+
+
+def cache_rows(n):
+    return [CacheEntry(os.urandom(16), 1, 1, os.urandom(32), os.urandom(16), "v", "{}") for _ in range(n)]
+
+
+def test_wal_stays_small_while_scan_reads(tmp_path, monkeypatch):
+    """Воркеры проверки читают кэш без перерыва — SQLite сам не сбрасывает журнал WAL, он рос до гигабайт, запись
+    замедлялась, и за час полной проверки ожидание превысило 30 с: «database is locked». Запись кэша сбрасывает WAL."""
+    monkeypatch.setattr(db_module, "WAL_LIMIT", 1 << 20)
+    db = Database(tmp_path / "av.db")
+    seed = cache_rows(50_000)
+    db.cache_put_many(seed)
+    stop = threading.Event()
+
+    def reader():
+        i = 0
+        while not stop.is_set():
+            db.cache_get(seed[i % len(seed)].fkey)
+            i += 7919
+
+    readers = [threading.Thread(target=reader) for _ in range(8)]
+    for t in readers:
+        t.start()
+    try:
+        for _ in range(25):                     # без сброса WAL — ~3 МБ на пачку, к концу 60–80 МБ
+            db.cache_put_many(cache_rows(1000))
+    finally:
+        stop.set()
+        for t in readers:
+            t.join()
+    assert (tmp_path / "av.db-wal").stat().st_size < 16 << 20
+
+
+def test_cache_write_on_locked_db_does_not_break_scan(tmp_path, monkeypatch):
+    """Кэш — только ускорение: если база занята дольше ожидания, пачка не кэшируется, проверка идёт дальше."""
+    monkeypatch.setattr(Database, "TIMEOUT", 0.2)
+    db = Database(tmp_path / "av.db")
+    other = sqlite3.connect(tmp_path / "av.db")
+    other.execute("BEGIN IMMEDIATE")
+    rows = cache_rows(3)
+    db.cache_put_many(rows)
+    other.rollback()
+    other.close()
+    assert db.cache_get(rows[0].fkey) is None
+    db.cache_put_many(rows)
+    assert db.cache_get(rows[0].fkey) == rows[0]
 
 
 class FakeRaw:

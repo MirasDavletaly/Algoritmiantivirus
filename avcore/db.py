@@ -1,10 +1,14 @@
 """SQLite: база вредоносных хешей, список уязвимых драйверов, кэш проверенных файлов, служебные метки."""
+import logging
+import os
 import sqlite3
 import threading
 from collections.abc import Iterable
 from dataclasses import dataclass
 from datetime import datetime
 from pathlib import Path
+
+log = logging.getLogger(__name__)
 
 # EICAR — стандартный безвредный тестовый файл (68 байт без перевода строки).
 EICAR_SHA256 = bytes.fromhex("275a021bbfb6489e54d471899f7db9d1663fc695ec2fe2a2c4538aabf651fd0f")
@@ -78,6 +82,7 @@ CREATE TABLE IF NOT EXISTS events(  -- события монитора реал�
 
 SCHEMA_VERSION = 2   # при изменении таблицы cache она пересоздаётся (это только кэш)
 INT64 = range(-2**63, 2**63)   # что SQLite хранит как INTEGER
+WAL_LIMIT = 64 << 20
 
 
 @dataclass
@@ -93,6 +98,7 @@ class CacheEntry:
 
 class Database:
     """Одно соединение на поток: воркеры только читают, пишет основной поток пачками."""
+    TIMEOUT = 30
 
     def __init__(self, path: Path):
         self.path = str(path)
@@ -110,7 +116,7 @@ class Database:
     def _conn(self) -> sqlite3.Connection:
         c = getattr(self._local, "conn", None)
         if c is None:
-            c = sqlite3.connect(self.path, timeout=30)
+            c = sqlite3.connect(self.path, timeout=self.TIMEOUT)
             c.execute("PRAGMA synchronous=NORMAL")
             self._local.conn = c
         return c
@@ -299,10 +305,33 @@ class Database:
         """INTEGER в SQLite — 64 бита со знаком: время изменения в наносекундах помещается только для 1678–2262 годов.
         Файл с датой вне их (нулевая дата Windows — 1601 год, испорченная или подделанная ВПО дата) не кэшируется —
         проверяется каждый раз — и не роняет всю проверку. Округлять время нельзя: разные даты совпали бы, и
-        изменённый файл взялся бы из кэша."""
+        изменённый файл взялся бы из кэша.
+        Кэш — только ускорение: если запись не удалась (база занята дольше TIMEOUT), пачка не кэшируется — эти файлы
+        проверятся заново в следующий раз, а проверка и монитор работают дальше."""
         rows = [(e.fkey, e.size, e.mtime, e.sha256, e.md5, e.ver, e.analysis) for e in entries
                 if e.size in INT64 and e.mtime in INT64]
         if not rows:
             return
-        with self._conn() as c:
-            c.executemany("INSERT OR REPLACE INTO cache VALUES(?, ?, ?, ?, ?, ?, ?)", rows)
+        c = self._conn()
+        try:
+            with c:
+                c.executemany("INSERT OR REPLACE INTO cache VALUES(?, ?, ?, ?, ?, ?, ?)", rows)
+            self._trim_wal(c)
+        except sqlite3.OperationalError as e:
+            log.warning("Кэш не записан (%d файлов): %s", len(rows), e)
+
+    def _trim_wal(self, c: sqlite3.Connection) -> None:
+        """Воркеры проверки читают кэш без перерыва, и SQLite сам не начинает журнал WAL заново: он рос до гигабайт,
+        каждая запись замедлялась, и за час полной проверки ожидание превысило TIMEOUT — «database is locked».
+        TRUNCATE дожидается, пока читатели перейдут на свежий снимок (новых читателей не держит), и обнуляет журнал.
+        Пока ждёт, другие записи стоят — поэтому ждёт недолго; не дождался — попробует при следующей записи."""
+        try:
+            if os.path.getsize(self.path + "-wal") < WAL_LIMIT:
+                return
+        except OSError:
+            return
+        c.execute("PRAGMA busy_timeout=2000")
+        try:
+            c.execute("PRAGMA wal_checkpoint(TRUNCATE)").fetchall()
+        finally:
+            c.execute(f"PRAGMA busy_timeout={int(self.TIMEOUT * 1000)}")
