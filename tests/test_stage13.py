@@ -26,7 +26,7 @@ from PySide6.QtWidgets import QApplication  # noqa: E402
 
 import cli  # noqa: E402
 import gui  # noqa: E402
-from avcore import config, etw, files, jobs, persistence, realtime  # noqa: E402
+from avcore import config, etw, files, jobs, persistence, realtime, winapi  # noqa: E402
 from avcore.db import Database  # noqa: E402
 from avcore.models import Severity  # noqa: E402
 from avcore.winapi import is_admin  # noqa: E402
@@ -208,6 +208,23 @@ def test_act_refuses_reused_pid(tmp_path):
         db.close()
 
 
+def test_process_action_checks_start_time_while_holding_handle(monkeypatch):
+    """Сначала дескриптор процесса, потом сверка времени запуска, действие — через тот же дескриптор: между
+    проверкой и действием PID не достанется другому процессу."""
+    p = subprocess.Popen([winapi.system_exe("PING.EXE"), "-n", "30", "127.0.0.1"], stdout=subprocess.DEVNULL)
+    try:
+        order, real_open = [], realtime.kernel32.OpenProcess
+        monkeypatch.setattr(realtime.kernel32, "OpenProcess", lambda *a: order.append("open") or real_open(*a))
+        monkeypatch.setattr(realtime, "created", lambda pid: order.append("check") or 1.0)
+        with pytest.raises(ProcessLookupError):
+            realtime.kill(p.pid, 2.0)                    # время запуска не то — процесс не тронут
+        assert order == ["open", "check"] and p.poll() is None
+        realtime.kill(p.pid, 1.0)
+        assert p.wait(10) == 1
+    finally:
+        p.kill()
+
+
 # ---------- монитор целиком
 
 @pytest.mark.parametrize("mode", ["rename", "inplace", "copy"])
@@ -259,6 +276,41 @@ def test_remove_decoys_only_intact(tmp_path):
     (b / realtime.DECOY_NAME).write_bytes(b"user data")
     assert realtime.remove_decoys([str(a), str(b)]) == 1
     assert not (a / realtime.DECOY_NAME).exists() and (b / realtime.DECOY_NAME).exists()
+
+
+def test_decoys_only_where_user_could_and_never_through_links(tmp_path, monkeypatch):
+    """Монитор с наивысшими правами: приманка — только там, где пользователь сам может создать файл (AccessCheck
+    по ограниченному токену), и никогда через ссылку на месте приманки — ни запись, ни удаление."""
+    import win32security
+    own = win32security.OpenProcessToken(win32api.GetCurrentProcess(), win32con.TOKEN_QUERY | win32con.TOKEN_DUPLICATE)
+    limited = winapi._limited_token() or win32security.DuplicateToken(own, win32security.SecurityIdentification)
+    for path, could in ((tmp_path, True), (winapi.system_dir(windows=True), False)):
+        h = winapi.open_handle(str(path), winapi.GENERIC_READ, winapi.FILE_FLAG_BACKUP_SEMANTICS)
+        try:
+            assert winapi.user_could(h, winapi.FILE_ADD_FILE, limited) is could, path
+        finally:
+            winapi.kernel32.CloseHandle(h)
+
+    docs, outside = tmp_path / "docs", tmp_path / "outside"
+    docs.mkdir()
+    outside.mkdir()
+    monkeypatch.setattr(realtime, "user_could", lambda h, access: False)
+    assert realtime.plant_decoys([str(docs)]) == set() and not (docs / realtime.DECOY_NAME).exists()
+    monkeypatch.undo()
+
+    decoy = docs / realtime.DECOY_NAME
+    subprocess.run(["cmd", "/d", "/c", "mklink", "/J", str(decoy), str(outside)], check=True, capture_output=True)
+    assert realtime.plant_decoys([str(docs)]) == set()   # место занято ссылкой — приманки нет, по ссылке не пишем
+    assert list(outside.iterdir()) == []
+    (outside / "keep.docx").write_bytes(realtime.DECOY_DATA)
+    assert realtime.remove_decoys([str(docs)]) == 0 and (outside / "keep.docx").exists()
+    os.rmdir(decoy)
+    try:
+        os.symlink(outside / "planted.docx", decoy)       # ссылка в никуда: старый код создал бы файл по ней
+    except OSError:
+        return                                          # нет права создавать symlink (не режим разработчика)
+    realtime.plant_decoys([str(docs)])
+    assert not (outside / "planted.docx").exists()
 
 
 def test_new_executable_scanned(mon):

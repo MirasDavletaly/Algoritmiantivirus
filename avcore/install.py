@@ -10,13 +10,14 @@ import shutil
 import subprocess
 import sys
 import winreg
+from datetime import datetime
 from pathlib import Path
 
 import psutil
 
 from . import __version__, config, realtime
 from .db import Database
-from .winapi import is_admin
+from .winapi import REPLACE_MASK, is_admin, path_only_admins_write, system_dir, system_exe
 
 APP = "Антивирус"
 EXES = ("avgui.exe", "avscan.exe")
@@ -60,25 +61,102 @@ def built_dir() -> Path:
 
 
 def _icacls(*args) -> None:
-    r = subprocess.run(["icacls", *map(str, args)], capture_output=True, text=True, encoding="oem", errors="replace",
-                       creationflags=subprocess.CREATE_NO_WINDOW)
+    r = subprocess.run([system_exe("icacls.exe"), *map(str, args)], capture_output=True, text=True, encoding="oem",
+                       errors="replace", creationflags=subprocess.CREATE_NO_WINDOW)
     if r.returncode:
         raise OSError(f"icacls {args[0]}: {(r.stdout + r.stderr).strip()}")
 
 
-def lock(folder: Path) -> None:
-    """Владелец — Администраторы; полный доступ — SYSTEM и администраторам, пользователям — только чтение.
-    Наследование от родителя отключается, вложенные файлы получают права папки. Только папка программы или данных
-    (пустая или с avgui.exe / av.db / settings.json) не ближе двух уровней к корню диска — чужое не трогается."""
-    folder.mkdir(parents=True, exist_ok=True)
-    own = not any(folder.iterdir()) or any((folder / n).exists() for n in ("avgui.exe", "av.db", "settings.json"))
-    if len(folder.resolve().parts) < 3 or not own:
-        raise RuntimeError(f"права папки {folder} не меняются: это не папка программы или её данных")
-    _icacls(folder, "/setowner", ADMINS, "/T", "/C", "/Q")
-    _icacls(folder, "/inheritance:r", "/grant:r", f"{SYSTEM}:(OI)(CI)F", f"{ADMINS}:(OI)(CI)F", f"{USERS}:(OI)(CI)RX",
-            "/Q")
-    if any(folder.iterdir()):
+def _descriptor(users_read: bool):
+    """Владелец — Администраторы; DACL только из своих записей и защищённая (от родителя не наследуется):
+    полный доступ — SYSTEM и администраторам, пользователям — чтение и запуск (users_read) или ничего."""
+    import ntsecuritycon as con
+    import win32security as ws
+    sid = ws.ConvertStringSidToSid
+    dacl = ws.ACL()
+    inherit = ws.OBJECT_INHERIT_ACE | ws.CONTAINER_INHERIT_ACE
+    for s in ("S-1-5-18", "S-1-5-32-544"):
+        dacl.AddAccessAllowedAceEx(ws.ACL_REVISION, inherit, con.FILE_ALL_ACCESS, sid(s))
+    if users_read:
+        dacl.AddAccessAllowedAceEx(ws.ACL_REVISION, inherit, con.FILE_GENERIC_READ | con.FILE_GENERIC_EXECUTE,
+                                   sid("S-1-5-32-545"))
+    sd = ws.SECURITY_DESCRIPTOR()
+    sd.SetSecurityDescriptorOwner(sid("S-1-5-32-544"), False)
+    sd.SetSecurityDescriptorDacl(True, dacl, False)
+    sd.SetSecurityDescriptorControl(ws.SE_DACL_PROTECTED, ws.SE_DACL_PROTECTED)
+    return sd
+
+
+def _ours(folder: Path) -> bool:
+    """Папка программы или данных: пустая или с avgui.exe / av.db / settings.json — чужое не трогается."""
+    return not any(folder.iterdir()) or any((folder / n).exists() for n in ("avgui.exe", "av.db", "settings.json"))
+
+
+def lock(folder: Path, users_read: bool = True, readable: tuple[str, ...] = ()) -> None:
+    """Права своей папки, которой уже можно доверять (её меняли только администраторы, см. secure_dir): DACL
+    заменяется целиком — чужие записи, в том числе явные, не остаются; вложенное получает права папки. readable —
+    вложенные папки, которые пользователи читают всегда (отчёты: их открывает браузер без прав администратора)."""
+    import win32security as ws
+    sd = _descriptor(users_read)
+    ws.SetNamedSecurityInfo(str(folder), ws.SE_FILE_OBJECT, ws.OWNER_SECURITY_INFORMATION | ws.DACL_SECURITY_INFORMATION
+                            | ws.PROTECTED_DACL_SECURITY_INFORMATION, sd.GetSecurityDescriptorOwner(), None,
+                            sd.GetSecurityDescriptorDacl(), None)
+    if any(folder.iterdir()):       # /T идёт и по ссылкам внутри — поэтому только в папке, которой доверяют
+        _icacls(folder / "*", "/setowner", ADMINS, "/T", "/C", "/Q")
         _icacls(folder / "*", "/reset", "/T", "/C", "/Q")
+    _readable(folder, readable)
+
+
+def _readable(folder: Path, names: tuple[str, ...]) -> None:
+    for name in names:
+        (folder / name).mkdir(exist_ok=True)
+        _icacls(folder / name, "/grant", f"{USERS}:(OI)(CI)RX", "/Q")
+
+
+def secure_dir(folder: Path, users_read: bool, readable: tuple[str, ...] = ()) -> list[str]:
+    """Папка программы или данных, которую могут менять только администраторы → строки о сделанном.
+
+    Монитор работает с наивысшими правами и доверяет этим папкам: подложенная библиотека, скомпилированные правила
+    YARA или разрешение в базе — код или пропуск ВПО с правами администратора. Поэтому: папки на пути не должны давать
+    другим удалить или переименовать вложенное (подменили бы всю папку); если папка уже была и писать в неё мог
+    кто-то ещё (её создал пользователь, в ней ссылка), её содержимому верить нельзя — она переименовывается в
+    сторону, а новая создаётся сразу с правами, без промежутка, в который можно что-то подложить."""
+    import pywintypes
+    import win32file
+    import win32security as ws
+    folder = Path(os.path.abspath(folder))
+    if len(folder.parts) < 3:
+        raise RuntimeError(f"права папки {folder} не меняются: она слишком близко к корню диска")
+    for parent in list(folder.parents)[:-1]:            # без корня диска
+        if not parent.is_dir() or not path_only_admins_write(str(parent), REPLACE_MASK):
+            raise RuntimeError(f"{parent}: " + ("такой папки нет" if not parent.is_dir() else
+                               "удалить или переименовать вложенное в ней могут не только администраторы")
+                               + f" — для {folder.name} нужна папка, которую меняют только администраторы "
+                                 f"(например, Program Files)")
+    out = []
+    if os.path.lexists(folder):
+        link = bool(os.lstat(folder).st_file_attributes & 0x400) or not folder.is_dir()   # ссылка или не папка
+        if not link and not _ours(folder):
+            raise RuntimeError(f"права папки {folder} не меняются: это не папка программы или её данных")
+        if not link and path_only_admins_write(str(folder)):
+            lock(folder, users_read, readable)
+            return out
+        aside = folder.with_name(f"{folder.name}.untrusted-{datetime.now():%Y%m%d-%H%M%S}")
+        try:
+            os.rename(folder, aside)
+        except OSError as e:
+            raise RuntimeError(f"в {folder} могли писать не только администраторы, а переименовать её не вышло "
+                               f"({e.strerror or e}) — удалите её и повторите") from None
+        out.append(f"В {folder} могли писать не только администраторы — её содержимому нельзя доверять: она "
+                   f"переименована в {aside.name}, создана новая")
+    sa = ws.SECURITY_ATTRIBUTES()
+    sa.SECURITY_DESCRIPTOR = _descriptor(users_read)
+    try:
+        win32file.CreateDirectory(str(folder), sa)      # есть уже (подложили между шагами) — ошибка, а не чужая папка
+    except pywintypes.error as e:
+        raise RuntimeError(f"папка {folder} не создана: {e.strerror}") from None
+    _readable(folder, readable)
+    return out
 
 
 def running_from(folder: Path) -> list[psutil.Process]:
@@ -116,21 +194,29 @@ def install(source: Path | None = None, target: Path | None = None, data: Path |
     if not is_admin():
         raise PermissionError("установка — только от имени администратора")
     source, target = source or built_dir(), target or default_target()
-    data = data or config.data_dir()
+    data = data or config.data_path()             # не data_dir(): та создаёт папку без нужных прав
     missing = [e for e in EXES if not (source / e).is_file()]
     if missing:
         raise FileNotFoundError(f"в {source} нет {', '.join(missing)} — это не папка собранной программы")
     out = []
-    if os.path.normcase(str(source.resolve())) != os.path.normcase(str(target.resolve())):
+    in_place = os.path.normcase(str(source.resolve())) == os.path.normcase(str(target.resolve()))
+    if in_place and not path_only_admins_write(str(target)):
+        raise RuntimeError(f"установка на месте — только в папку, которую меняют лишь администраторы; {target} не "
+                           f"такая — укажите другую папку (--target)")
+    if not in_place:
         if busy := running_from(target):
             raise RuntimeError(f"программа из {target} сейчас работает ({', '.join(sorted({p.name() for p in busy}))}) "
                                f"— закройте её (монитор: значок в трее → «Выход») и повторите")
+        out += secure_dir(target, users_read=True)             # до копирования: в чужую папку не копируем
         shutil.rmtree(target / "_internal", ignore_errors=True)      # библиотеки прошлой версии
         shutil.copytree(source, target, dirs_exist_ok=True)
         out.append(f"Программа скопирована в {target}")
-    lock(target)
-    lock(data)
-    out.append(f"Папки {target} и {data}: запись — только администраторам и SYSTEM, пользователям — чтение")
+    else:
+        lock(target)
+    out += secure_dir(data, users_read=False, readable=("reports",))
+    out.append(f"Права: {target} — запись только администраторам и SYSTEM, пользователям — чтение и запуск; {data} "
+               f"(база, карантин и его ключ, настройки, журналы) — только администраторам и SYSTEM, пользователи "
+               f"читают лишь отчёты (reports)")
     if shortcut:
         _shortcut(target)
         out.append(f"Ярлык в меню «Пуск»: {shortcut_path()}")
@@ -181,10 +267,12 @@ def uninstall(target: Path | None = None, data: Path | None = None) -> list[str]
         pass
     if os.path.normcase(sys.executable).startswith(os.path.normcase(str(target)) + "\\"):
         # себя не удалить — папку удалит PowerShell, когда этот процесс завершится
-        quoted = str(target).replace("'", "''")
-        subprocess.Popen(["powershell", "-NoProfile", "-NonInteractive", "-Command",
+        # rmdir /s не идёт по ссылкам внутри (Remove-Item -Recurse в PowerShell 5.1 идёт); /d — без AutoRun из реестра
+        quoted, cmd = str(target).replace("'", "''"), system_exe("cmd.exe").replace("'", "''")
+        subprocess.Popen([os.path.join(system_dir(), r"WindowsPowerShell\v1.0\powershell.exe"), "-NoProfile",
+                          "-NonInteractive", "-Command",
                           f"Wait-Process -Id {os.getpid()} -Timeout 3600 -ErrorAction SilentlyContinue; "
-                          f"Remove-Item -LiteralPath '{quoted}' -Recurse -Force"],
+                          f"& '{cmd}' /d /c rmdir /s /q '{quoted}'"],
                          creationflags=subprocess.CREATE_NO_WINDOW | subprocess.DETACHED_PROCESS)
         out.append(f"Папка {target} удалится, когда закроется это окно")
     elif (target / "avscan.exe").is_file():             # только папка программы, не что-то по ошибочному пути

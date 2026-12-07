@@ -6,7 +6,6 @@
 автозапуска: настоящие не трогаются) с проверкой владельца и прав, затем удаление. Собранная программа
 (packaging\\build.ps1) проверяется, если она есть: EICAR-подобный безвредный маркер через свои YARA-правила.
 """
-import ctypes
 import os
 import subprocess
 import sys
@@ -118,13 +117,54 @@ def test_install_needs_built_program(monkeypatch, tmp_path):
     assert not (tmp_path / "t").exists()                                 # ничего не скопировано
 
 
-def test_lock_refuses_foreign_folders(tmp_path):
+def test_secure_dir_refuses_foreign_and_unsafe_places(tmp_path):
+    """Корень диска и папки рядом с ним — не трогаются; чужая папка — не своя; в папку, вложенное в которую может
+    удалить или переименовать пользователь (временная папка, «Документы»), программу и данные ставить нельзя:
+    подменили бы всю папку, которой монитор доверяет."""
     foreign = tmp_path / "foreign"
     foreign.mkdir()
     (foreign / "notes.txt").write_text("чужое")
-    for folder in (foreign, Path(tmp_path.anchor), Path(tmp_path.anchor) / "Users"):
+    assert not install._ours(foreign)
+    for folder in (Path(tmp_path.anchor), Path(tmp_path.anchor) / "Users"):
         with pytest.raises(RuntimeError, match="не меняются"):
-            install.lock(folder)
+            install.secure_dir(folder, users_read=True)
+    with pytest.raises(RuntimeError, match="не только администраторы"):
+        install.secure_dir(tmp_path / "data", users_read=False)
+    assert not (tmp_path / "data").exists()
+
+
+def test_only_admins_write_reads_owner_and_dacl(tmp_path):
+    """Кто может менять: файлы Windows и Program Files — только администраторы; свой файл пользователя — не только;
+    в ProgramData пользователи создают папки, но не удаляют чужое; ссылка (junction) — не доверяется никогда."""
+    import _winapi
+    from avcore.winapi import REPLACE_MASK, path_only_admins_write, system_exe
+    (tmp_path / "f.bin").write_bytes(b"x")
+    assert path_only_admins_write(system_exe("kernel32.dll"))
+    assert path_only_admins_write(os.environ.get("ProgramW6432", r"C:\Program Files"))
+    assert not path_only_admins_write(str(tmp_path / "f.bin")) and not path_only_admins_write(str(tmp_path))
+    pd = os.environ.get("ProgramData", r"C:\ProgramData")
+    assert not path_only_admins_write(pd) and path_only_admins_write(pd, REPLACE_MASK)
+    _winapi.CreateJunction(os.environ.get("ProgramW6432", r"C:\Program Files"), str(tmp_path / "j"))
+    assert not path_only_admins_write(str(tmp_path / "j"), REPLACE_MASK)
+
+
+def test_admin_loads_only_admin_written_compiled_rules(tmp_path, monkeypatch):
+    """yara.load разбирает скомпилированные правила без проверок: процесс администратора не загружает файл, который
+    мог записать пользователь, а компилирует правила из исходников заново."""
+    import yara
+    from avcore import signatures
+    rules = tmp_path / "rules"
+    rules.mkdir()
+    (rules / "t.yar").write_text('rule T { strings: $a = "stage14-compiled" condition: $a }', encoding="utf-8")
+    compiled = tmp_path / "rules.compiled"
+    monkeypatch.setattr(signatures, "is_admin", lambda: False)
+    signatures.YaraEngine([rules], compiled)
+    assert compiled.exists()
+    signatures.YaraEngine([rules], compiled)                 # без прав администратора — из кэша
+    monkeypatch.setattr(signatures, "is_admin", lambda: True)
+    monkeypatch.setattr(yara, "load", lambda **kw: pytest.fail("загружен файл, который мог записать пользователь"))
+    engine = signatures.YaraEngine([rules], compiled)
+    assert engine.match(b"xx stage14-compiled xx")
 
 
 def test_running_from_matches_whole_folder(tmp_path):
@@ -196,32 +236,73 @@ def test_built_exe_detects(tmp_path):
     assert "Stage14_Marker" in found["marker.txt"] and "Test.Harmless" in found["victim.bin"]
 
 
-@pytest.mark.skipif(not ADMIN, reason="установка — только от имени администратора")
-def test_install_locks_and_uninstall_removes(monkeypatch, tmp_path):
+def _aces(path: Path) -> tuple[str, dict[str, int]]:
     import win32security
-    src, target, data = tmp_path / "build", tmp_path / "target", tmp_path / "data"
+    sd = win32security.GetNamedSecurityInfo(str(path), win32security.SE_FILE_OBJECT,
+                                            win32security.OWNER_SECURITY_INFORMATION
+                                            | win32security.DACL_SECURITY_INFORMATION)
+    dacl, aces = sd.GetSecurityDescriptorDacl(), {}
+    for i in range(dacl.GetAceCount()):
+        (kind, _flags), mask, sid = dacl.GetAce(i)
+        assert kind == 0, f"{path}: не только разрешающие записи"
+        aces[win32security.ConvertSidToStringSid(sid)] = aces.get(win32security.ConvertSidToStringSid(sid), 0) | mask
+    return win32security.ConvertSidToStringSid(sd.GetSecurityDescriptorOwner()), aces
+
+
+@pytest.fixture
+def admin_place(tmp_path):
+    """Папка в ProgramData: вложенное в ней пользователи не удалят (во временной папке пользователя secure_dir
+    справедливо откажет)."""
+    place = Path(os.environ.get("ProgramData", r"C:\ProgramData")) / f"AvStage14Test-{os.getpid()}"
+    place.mkdir()
+    yield place
+    subprocess.run([install.system_exe("cmd.exe"), "/d", "/c", "rmdir", "/s", "/q", str(place)], capture_output=True)
+
+
+@pytest.mark.skipif(not ADMIN, reason="установка — только от имени администратора")
+def test_install_locks_and_uninstall_removes(monkeypatch, tmp_path, admin_place):
+    src, target, data = tmp_path / "build", admin_place / "target", admin_place / "data"
     (src / "_internal").mkdir(parents=True)
     for name in ("avgui.exe", "avscan.exe", "_internal/lib.txt"):
         (src / name).write_bytes(b"test")
-    data.mkdir()
     monkeypatch.setattr(install, "shortcut_path", lambda: tmp_path / "Антивирус.lnk")
     monkeypatch.setattr(install, "UNINSTALL_KEY", install.UNINSTALL_KEY + "Stage14Test")   # настоящую запись не трогать
     monkeypatch.setattr(realtime, "remove_autostart", lambda: False)                        # и настоящую задачу
     monkeypatch.setattr(realtime, "remove_decoys", lambda roots: 0)                         # и приманки в «Документах»
     lines = install.install(src, target, data, autostart=False, shortcut=False, register=False)
     assert (target / "_internal" / "lib.txt").is_file() and any("скопирована" in x for x in lines)
-    for path in (target, target / "avscan.exe", data):
-        sd = win32security.GetNamedSecurityInfo(str(path), win32security.SE_FILE_OBJECT,
-                                                win32security.OWNER_SECURITY_INFORMATION
-                                                | win32security.DACL_SECURITY_INFORMATION)
-        assert win32security.ConvertSidToStringSid(sd.GetSecurityDescriptorOwner()) == "S-1-5-32-544", path
-        dacl = sd.GetSecurityDescriptorDacl()
-        aces = {}
-        for i in range(dacl.GetAceCount()):
-            (kind, _flags), mask, sid = dacl.GetAce(i)
-            assert kind == 0, f"{path}: не только разрешающие записи"
-            aces[win32security.ConvertSidToStringSid(sid)] = mask
-        assert set(aces) == {"S-1-5-18", "S-1-5-32-544", "S-1-5-32-545"}, f"{path}: {aces}"
-        assert aces["S-1-5-32-545"] & 0x2 == 0, f"{path}: у пользователей есть запись"            # FILE_WRITE_DATA
+    for path, users in ((target, True), (target / "avscan.exe", True), (data, False), (data / "reports", True)):
+        owner, aces = _aces(path)
+        assert owner == "S-1-5-32-544", path
+        assert set(aces) == {"S-1-5-18", "S-1-5-32-544", *(["S-1-5-32-545"] if users else [])}, f"{path}: {aces}"
+        assert aces.get("S-1-5-32-545", 0) & 0x2 == 0, f"{path}: у пользователей есть запись"   # FILE_WRITE_DATA
     lines = install.uninstall(target, data)
     assert not target.exists() and data.exists() and any("остались" in x for x in lines)
+
+
+@pytest.mark.skipif(not ADMIN, reason="установка — только от имени администратора")
+def test_install_moves_aside_untrusted_data_and_ignores_planted_links(monkeypatch, tmp_path, admin_place):
+    """Папку данных заранее создал пользователь (полный доступ себе, подложенные правила, ссылка на чужую папку):
+    её содержимому верить нельзя — она переименовывается целиком, новая создаётся с правами; по ссылке внутри ничего
+    не меняется (icacls /T прошёл бы по ней)."""
+    import _winapi
+    src, target, data, outside = tmp_path / "build", admin_place / "target", admin_place / "data", tmp_path / "outside"
+    src.mkdir()
+    for name in ("avgui.exe", "avscan.exe"):
+        (src / name).write_bytes(b"test")
+    outside.mkdir()
+    (outside / "victim.txt").write_text("не трогать")
+    before = _aces(outside / "victim.txt")
+    data.mkdir()
+    (data / "settings.json").write_text("{}")
+    (data / "rules.compiled").write_bytes(b"planted")
+    subprocess.run([install.system_exe("icacls.exe"), str(data), "/grant", "*S-1-5-32-545:(OI)(CI)F"], check=True,
+                   capture_output=True)
+    _winapi.CreateJunction(str(outside), str(data / "link"))
+    monkeypatch.setattr(realtime, "remove_autostart", lambda: False)
+    monkeypatch.setattr(realtime, "remove_decoys", lambda roots: 0)
+    lines = install.install(src, target, data, autostart=False, shortcut=False, register=False)
+    assert any("переименована" in x for x in lines), lines
+    assert not (data / "rules.compiled").exists() and not (data / "link").exists()
+    assert set(_aces(data)[1]) == {"S-1-5-18", "S-1-5-32-544"}
+    assert _aces(outside / "victim.txt") == before and list(admin_place.glob("data.untrusted-*"))

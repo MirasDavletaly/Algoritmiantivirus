@@ -4,7 +4,6 @@ import io
 import json
 import logging
 import os
-import shutil
 import tempfile
 import urllib.error
 import urllib.parse
@@ -32,16 +31,44 @@ MB_COLUMNS = ["first_seen_utc", "sha256_hash", "md5_hash", "sha1_hash", "reporte
               "file_type_guess", "mime_type", "signature", "clamav", "vtpercent", "imphash", "ssdeep", "tlsh"]
 
 
+# Пределы: сервер (или тот, кто его подменил) не должен заполнить диск или память. С запасом к настоящим размерам:
+# полный дамп MalwareBazaar — сотни МБ в архиве, правила YARA Forge full — десятки МБ.
+MAX_DOWNLOAD = 2 << 30          # ответ сервера
+MAX_STREAMED = 8 << 30          # CSV в архиве: читается потоком, предел — от zip-бомбы
+MAX_IN_MEMORY = 512 << 20       # файл правил в архиве: читается в память целиком
+
+
 class UpdateError(Exception):
     pass
+
+
+class _HttpsOnly(urllib.request.HTTPRedirectHandler):
+    """urllib по умолчанию идёт и по перенаправлению https → http, а данные по http подменяются в пути."""
+
+    def redirect_request(self, req, fp, code, msg, headers, newurl):
+        scheme = urllib.parse.urlsplit(newurl).scheme.lower()
+        if scheme != "https":                   # адрес не в тексте ошибки: в пути запроса бывает ключ abuse.ch
+            raise UpdateError(f"сервер перенаправил загрузку на {scheme}:// — разрешён только https")
+        return super().redirect_request(req, fp, code, msg, headers, newurl)
+
+
+_opener = urllib.request.build_opener(_HttpsOnly)
 
 
 def download(url: str, dest: Path, label: str) -> Path:
     tmp = dest.with_name(dest.name + ".part")
     req = urllib.request.Request(url, headers={"User-Agent": USER_AGENT})
     try:
-        with urllib.request.urlopen(req, timeout=60) as resp, open(tmp, "wb") as out:
-            shutil.copyfileobj(resp, out, 1 << 20)
+        with _opener.open(req, timeout=60) as resp, open(tmp, "wb") as out:
+            got = 0
+            while chunk := resp.read(1 << 20):
+                got += len(chunk)
+                if got > MAX_DOWNLOAD:
+                    raise UpdateError(f"{label}: ответ больше {MAX_DOWNLOAD >> 20} МБ — не загружен")
+                out.write(chunk)
+    except UpdateError:
+        tmp.unlink(missing_ok=True)
+        raise
     except urllib.error.HTTPError as e:
         if e.code == 429:
             raise UpdateError(f"{label}: суточный лимит загрузок исчерпан, повторите через "
@@ -65,6 +92,8 @@ def _lines(path: Path) -> Iterator[str]:
         member = next((n for n in zf.namelist() if n.lower().endswith((".csv", ".txt"))), None)
         if member is None:
             raise UpdateError(f"в архиве {path.name} нет CSV")
+        if zf.getinfo(member).file_size > MAX_STREAMED:   # zipfile не отдаёт больше объявленного размера
+            raise UpdateError(f"{member} в {path.name}: больше {MAX_STREAMED >> 30} ГБ — не читается")
         try:
             raw = zf.open(member)
         except RuntimeError:                       # архивы abuse.ch бывают с паролем "infected"
@@ -234,6 +263,8 @@ def update_yara(rules_dir: Path, package: str) -> Path:
             member = next((n for n in zf.namelist() if n.lower().endswith(".yar")), None)
             if member is None:
                 raise UpdateError("в архиве YARA Forge нет .yar")
+            if zf.getinfo(member).file_size > MAX_IN_MEMORY:
+                raise UpdateError(f"{member} в архиве YARA Forge больше {MAX_IN_MEMORY >> 20} МБ — не читается")
             data = zf.read(member)
     try:   # не подменяем рабочие правила сломанными
         yara.compile(source=data.decode("utf-8", "replace"), includes=False)

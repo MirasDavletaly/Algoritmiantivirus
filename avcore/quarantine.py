@@ -2,21 +2,26 @@
 
 Файл: копия шифруется AES-256-GCM (цель — чтобы файл нельзя было случайно запустить и чтобы его не находили
 другие антивирусы; ключ лежит рядом, это не секретность), копия проверяется расшифровкой и только потом оригинал
-удаляется. Занятый файл: процесс с этим файлом можно завершить (если пользователь согласился), иначе удаление при
-перезагрузке. Файлы, подписанные Microsoft, не трогаются никогда.
+удаляется. Занятый файл: процесс с этим файлом можно завершить (если пользователь согласился), иначе файл удаляется
+при следующем запуске антивируса (finish_pending). Файлы, подписанные Microsoft, не трогаются никогда.
+
+Всё с файлами — по дескриптору, не по пути: оригинал открывается один раз, у дескриптора проверяется настоящий путь
+(ссылка junction/symlink в пути — отказ), копия, проверка подписи и удаление идут через него. Иначе между проверкой и
+удалением папку подменяют ссылкой, и удаление от администратора уходит на чужой файл. По той же причине нет удаления
+при перезагрузке (MoveFileEx по пути — от SYSTEM при загрузке): отложенный файл находится по ID NTFS и сверяется по
+хешу. Восстановление создаёт файл внутри открытой и проверенной папки (FILE_CREATE), не проходя по ссылкам.
 
 Запись автозапуска: значение реестра удаляется (тип и данные сохраняются), служба отключается (прежний тип
 запуска сохраняется), задача планировщика выключается. Всё возвращается командой restore.
 
 Модуль ничего не решает сам: что помещать в карантин, решает пользователь (CLI и GUI спрашивают).
 """
-import ctypes
+
 import hashlib
 import json
 import logging
 import msvcrt
 import os
-import stat
 import winreg
 from collections.abc import Callable, Iterable, Iterator
 from contextlib import contextmanager
@@ -31,13 +36,19 @@ from . import cmdline, files, persistence as P, trust
 from .db import Database
 from .models import Severity
 from .rawdisk import RawReader
-from .winapi import flush_volume, is_admin, kernel32, open_shared, split_stream
+from .winapi import (DELETE, ERROR_LOCK_VIOLATION, ERROR_SHARING_VIOLATION, FILE_ATTRIBUTE_DIRECTORY, FILE_CREATE,
+                     FILE_DIRECTORY_FILE, FILE_FLAG_BACKUP_SEMANTICS, FILE_FLAG_SEQUENTIAL_SCAN, FILE_NON_DIRECTORY_FILE,
+                     FILE_OPEN, FILE_READ_ATTRIBUTES, FILE_WRITE_ATTRIBUTES, GENERIC_READ, GENERIC_WRITE, basic_info,
+                     delete_by_handle, file_id, file_key, filetime_ns, final_path, flush_volume, is_admin, kernel32, open_at,
+                     open_by_id, open_handle, opened_elsewhere, set_basic, split_stream, volume_guid, volume_root, wrap)
 
 log = logging.getLogger(__name__)
 
 MAGIC, CHUNK = b"AVQ1", 1 << 20
 RAW_LIMIT = 512 << 20                  # занятый файл читается через MFT целиком в память
-MOVEFILE_DELAY_UNTIL_REBOOT = 4
+BUSY = (ERROR_SHARING_VIOLATION, ERROR_LOCK_VIOLATION)
+ID_GONE = (2, 3, 87)                   # файла с таким ID больше нет (87 — ID не найден в MFT)
+FULL = GENERIC_READ | DELETE | FILE_WRITE_ATTRIBUTES
 KEEP_ATTRS = 0x1 | 0x2 | 0x4 | 0x20    # только чтение, скрытый, системный, архивный
 LOGON_VALUES = {"autorun", "userinitmprlogonscript", "load", "run"}
 # Без этих служб Windows не загрузится или не даст войти — их не отключаем даже по просьбе
@@ -107,6 +118,79 @@ def _to_json(data):
 
 def _from_json(data):
     return bytes.fromhex(data["hex"]) if isinstance(data, dict) else data
+
+
+def _handle(f) -> int:
+    return msvcrt.get_osfhandle(f.fileno())
+
+
+def _open_checked(path: str, access: int):
+    """Открыть файл и убедиться, что открыт именно path. Путь через ссылку (junction, symlink, подменённая папка) —
+    отказ: копия и удаление от администратора ушли бы на другой файл."""
+    long = files.to_long(path)
+    f = wrap(open_handle(long, access, FILE_FLAG_BACKUP_SEMANTICS | FILE_FLAG_SEQUENTIAL_SCAN))
+    try:
+        real = opened_elsewhere(_handle(f), long)
+        if real:
+            raise QuarantineError(f"путь проходит через ссылку (junction или symlink) и ведёт в {files.to_display(real)}"
+                                  " — файл не тронут; если это тот самый файл, укажите этот путь")
+        if not split_stream(path)[1] and basic_info(_handle(f)).FileAttributes & FILE_ATTRIBUTE_DIRECTORY:
+            raise QuarantineError("это папка — в карантин помещаются файлы")
+    except BaseException:
+        f.close()
+        raise
+    return f
+
+
+def _sha256(f) -> bytes:
+    h = hashlib.sha256()
+    for chunk in iter(lambda: f.read(CHUNK), b""):
+        h.update(chunk)
+    return h.digest()
+
+
+def _create_at(dest: str, overwrite: bool):
+    """Файл dest для записи, создан без перехода по ссылкам: ближайшая существующая папка открывается и проверяется,
+    недостающие папки и сам файл создаются внутри открытых дескрипторов (FILE_CREATE). overwrite: прежний файл
+    удаляется через дескриптор; если на его месте ссылка — удаляется ссылка, а не то, куда она ведёт."""
+    parent, name = os.path.split(os.path.abspath(dest))
+    missing = []
+    while not os.path.isdir(files.to_long(parent)):
+        parent, comp = os.path.split(parent)
+        if not comp:
+            raise QuarantineError(f"диска {parent} нет")
+        missing.append(comp)
+    long = files.to_long(parent)
+    d = open_handle(long, GENERIC_READ, FILE_FLAG_BACKUP_SEMANTICS)
+    try:
+        real = opened_elsewhere(d, long)
+        if real:
+            raise QuarantineError(f"папка {parent} — ссылка (junction или symlink) на {files.to_display(real)}; файл не "
+                                  "восстановлен — восстановите его в другую папку")
+        try:
+            for comp in reversed(missing):
+                nd = open_at(d, comp, GENERIC_READ, FILE_CREATE, FILE_DIRECTORY_FILE)
+                kernel32.CloseHandle(d)
+                d = nd
+        except OSError as e:
+            raise QuarantineError(f"папка {comp} в {parent} не создана: {files.skip_reason(e)}") from None
+        if overwrite:
+            try:
+                old = open_at(d, name, DELETE, FILE_OPEN, FILE_NON_DIRECTORY_FILE)
+            except FileNotFoundError:
+                old = None
+            if old:
+                try:
+                    delete_by_handle(old)
+                finally:
+                    kernel32.CloseHandle(old)
+        try:
+            h = open_at(d, name, GENERIC_WRITE | FILE_WRITE_ATTRIBUTES | DELETE, FILE_CREATE, FILE_NON_DIRECTORY_FILE)
+        except FileExistsError:
+            raise Conflict(f"по пути {dest} уже есть файл — заменить: --overwrite, или в другую папку: --to") from None
+    finally:
+        kernel32.CloseHandle(d)
+    return wrap(h, "wb")
 
 
 class Quarantine:
@@ -179,39 +263,52 @@ class Quarantine:
 
     # --- файлы
     def add_file(self, path: str, reason: str, kill: KillFn | None = None) -> Result:
-        """Зашифрованная копия → проверка копии → удаление оригинала. QuarantineError — ничего не изменено."""
+        """Зашифрованная копия → проверка копии → удаление оригинала через тот же дескриптор. QuarantineError — ничего
+        не изменено."""
         path = os.path.abspath(path)
         long = files.to_long(path)
-        if os.path.isdir(long):
+        stream = bool(split_stream(path)[1])
+        if os.path.isdir(long) and not stream:
             raise QuarantineError("это папка — в карантин помещаются файлы")
         if not os.path.exists(long):
             raise QuarantineError("файла нет")
-        stream = bool(split_stream(path)[1])
-        st = os.stat(long)
-        src, data, t = None, None, None
-        try:
-            src = open_shared(long)
-            t = trust.verify(long, msvcrt.get_osfhandle(src.fileno()))
-        except OSError as e:
-            if src is not None:
-                src.close()
-                raise QuarantineError(f"подпись файла не проверена: {e}") from None
-            if getattr(e, "winerror", 0) not in (files.ERROR_SHARING_VIOLATION, files.ERROR_LOCK_VIOLATION) or not is_admin():
-                raise QuarantineError(f"файл не прочитан: {files.skip_reason(e)}") from None
+        src, data, t, held = None, None, None, None     # held — почему src открыт без права удаления
+        for access in (FULL, GENERIC_READ):
+            try:
+                src = _open_checked(path, access)
+                break
+            except PermissionError as e:                # нет права DELETE или файл держат без FILE_SHARE_DELETE
+                held = e
+            except OSError as e:
+                held = e
+                break
+        if src is None:
+            if getattr(held, "winerror", 0) not in BUSY or not is_admin():
+                raise QuarantineError(f"файл не прочитан: {files.skip_reason(held)}") from None
             try:
                 flush_volume(path)
                 data = RawReader().read(path, RAW_LIMIT)
             except OSError as e2:
                 raise QuarantineError(f"файл занят и не прочитан через MFT: {e2}") from None
         try:
+            if src:
+                try:
+                    t = trust.verify(long, _handle(src))
+                    info = basic_info(_handle(src))
+                except OSError as e:
+                    raise QuarantineError(f"подпись файла не проверена: {e}") from None
+                attrs, atime, mtime = info.FileAttributes, filetime_ns(info.LastAccessTime), filetime_ns(info.LastWriteTime)
+            else:                                       # прочитан через MFT: свойства — только для восстановления
+                st = os.stat(long)
+                attrs, atime, mtime = st.st_file_attributes, st.st_atime_ns, st.st_mtime_ns
             if t and t["status"] == "valid" and t.get("ms"):
                 raise QuarantineError(f"файл подписан Microsoft ({t['signer']}) — в карантин не помещается, чтобы не "
                                       "сломать Windows")
             if t is None and os.path.normcase(path).startswith(os.path.normcase(cmdline.WINDIR + "\\")):
                 raise QuarantineError("файл в папке Windows занят, и его подпись не проверить — в карантин не "
                                       "помещается, чтобы не сломать Windows")
-            detail = {"attrs": st.st_file_attributes & KEEP_ATTRS, "atime_ns": st.st_atime_ns,
-                      "mtime_ns": st.st_mtime_ns, "stream": stream, "read_via": "mft" if data is not None else "file",
+            detail = {"attrs": attrs & KEEP_ATTRS, "atime_ns": atime, "mtime_ns": mtime, "stream": stream,
+                      "read_via": "mft" if data is not None else "file",
                       "signature": trust.signature_text(t) if t else "не проверена (файл занят)"}
             qid = self.db.q_add("file", path, "", json.dumps(detail, ensure_ascii=False), reason, "copying")
             try:
@@ -223,44 +320,127 @@ class Quarantine:
                 self.blob(qid).unlink(missing_ok=True)
                 self.db.q_delete(qid)
                 raise
+            self.db.q_update(qid, sha256=sha256, size=size, state="copied")
+            state, message, pending = self._delete(src, path, stream, sha256, held, kill)
         finally:
             if src:
                 src.close()
-        self.db.q_update(qid, sha256=sha256, size=size, state="copied")
-        state, message = self._delete(path, stream, detail["attrs"], kill)
+        if pending:
+            detail.update(pending)
+            self.db.q_update(qid, detail=json.dumps(detail, ensure_ascii=False))
         self.db.q_update(qid, state=state)
         log.info("карантин #%d %s: %s (%s)", qid, path, state, message)
         return Result(qid, state, message)
 
-    def _delete(self, path: str, stream: bool, attrs: int, kill: KillFn | None) -> tuple[str, str]:
-        long, err, killed = files.to_long(path), None, []
-        for attempt in (1, 2):
-            try:
-                if attrs & stat.FILE_ATTRIBUTE_READONLY and not stream:
-                    os.chmod(long, stat.S_IWRITE)
-                os.remove(long)
-                return "quarantined", "оригинал удалён" + (f" (завершены процессы: {', '.join(killed)})" if killed else "")
-            except OSError as e:
-                err = e
-                if attrs & stat.FILE_ATTRIBUTE_READONLY and not stream and os.path.exists(long):
-                    os.chmod(long, stat.S_IREAD)
-            procs = processes_with_image(path) if attempt == 1 and kill else []
-            if not procs or not kill(procs):
-                break
-            for pid, name in procs:
+    def _delete(self, src, path: str, stream: bool, sha256: bytes, held: OSError | None,
+                kill: KillFn | None) -> tuple[str, str, dict]:
+        """Удалить оригинал через проверенный дескриптор src → (состояние, текст, сведения для отложенного удаления).
+        Файл занят или src без права удаления → с согласия пользователя завершаются процессы этого образа, и файл
+        открывается заново: снова сверяются путь и содержимое (между закрытием и открытием его могли подменить)."""
+        err, killed, can_delete = held, [], held is None
+        try:
+            for attempt in (1, 2):
                 try:
-                    p = psutil.Process(pid)
-                    p.terminate()
-                    p.wait(10)
-                    killed.append(f"{name} ({pid})")
-                except psutil.Error as e:
-                    log.warning("процесс %s (%d) не завершён: %s", name, pid, e)
-        why = files.skip_reason(err)
-        if not stream and is_admin() and kernel32.MoveFileExW(long, None, MOVEFILE_DELAY_UNTIL_REBOOT):
-            return "pending_reboot", f"оригинал не удалён сейчас ({why}) — Windows удалит его при перезагрузке"
-        return "copied", (f"копия в карантине, но оригинал не удалён: {why}"
-                          + ("" if is_admin() else " — повторите от администратора или завершите программу, которая "
-                                                   "держит файл"))
+                    if attempt == 2:
+                        if src:
+                            src.close()
+                        src, can_delete = None, False
+                        src = _open_checked(path, FULL)
+                        can_delete = True
+                        if _sha256(src) != sha256:
+                            return "copied", "копия в карантине, но оригинал изменился после копирования и не удалён — " \
+                                             "проверьте его ещё раз", {}
+                    if can_delete:
+                        delete_by_handle(_handle(src))
+                        return "quarantined", "оригинал удалён" + (f" (завершены процессы: {', '.join(killed)})" if killed else ""), {}
+                except QuarantineError as e:
+                    return "copied", f"копия в карантине, но оригинал не удалён: {e}", {}
+                except OSError as e:
+                    err = e
+                procs = processes_with_image(path) if attempt == 1 and kill else []
+                if not procs or not kill(procs):
+                    break
+                for pid, name in procs:
+                    try:
+                        p = psutil.Process(pid)
+                        p.terminate()
+                        p.wait(10)
+                        killed.append(f"{name} ({pid})")
+                    except psutil.Error as e:
+                        log.warning("процесс %s (%d) не завершён: %s", name, pid, e)
+            why = files.skip_reason(err) if err else "нет доступа"
+            # занят: право удаления есть, а удалить нельзя (запущенный образ) или файл держат без общего доступа
+            busy = can_delete or getattr(err, "winerror", 0) in BUSY
+            pending = self._identity(src, path) if busy and not stream else None
+            if pending:
+                return "pending_delete", (f"оригинал занят ({why}) — будет удалён при следующем запуске антивируса "
+                                          "(защита запускается при входе в Windows)"), pending
+            return "copied", (f"копия в карантине, но оригинал не удалён: {why}"
+                              + ("" if is_admin() else " — повторите от администратора или завершите программу, которая "
+                                                       "держит файл")), {}
+        finally:
+            if src:
+                src.close()          # удаление по дескриптору срабатывает при закрытии
+
+    @staticmethod
+    def _identity(src, path: str) -> dict | None:
+        """Том и ID NTFS оригинала — по ним finish_pending найдёт именно этот файл, куда бы ни вёл путь."""
+        f = None
+        try:
+            f = src if src and not src.closed else _open_checked(path, FILE_READ_ATTRIBUTES)   # атрибуты — и у занятого
+            h = _handle(f)
+            return {"volume": volume_guid(volume_root(files.to_display(final_path(h)))), "file_id": file_id(h).hex()}
+        except (OSError, QuarantineError) as e:
+            log.warning("ID файла %s не получен — отложенного удаления не будет: %s", path, e)
+            return None
+        finally:
+            if f is not None and f is not src:
+                f.close()
+
+    def finish_pending(self) -> list[str]:
+        """Удалить оригиналы, которые были заняты: файл ищется по ID NTFS (не по пути), содержимое сверяется с копией,
+        удаление — через дескриптор. Вызывается при запуске окна (и монитора в нём) и консоли."""
+        out = []
+        for row in self.db.q_list():
+            if row["state"] == "pending_reboot":       # отложено старым способом (MoveFileEx) — Windows уже удалила?
+                if not os.path.lexists(files.to_long(row["original"])):
+                    self.db.q_update(row["id"], state="quarantined")
+                continue
+            if row["state"] != "pending_delete":
+                continue
+            d = json.loads(row["detail"])
+            try:
+                vol = open_handle(d["volume"], FILE_READ_ATTRIBUTES, FILE_FLAG_BACKUP_SEMANTICS)
+            except OSError:
+                continue                                # том не подключён (флешка) — в другой раз
+            # найти по ID, где файл сейчас (открытие ради атрибутов проходит и у занятого файла)
+            try:
+                with wrap(open_by_id(vol, bytes.fromhex(d["file_id"]), FILE_READ_ATTRIBUTES)) as f:
+                    key, where = file_key(_handle(f)), files.to_display(final_path(_handle(f)))
+            except OSError as e:
+                if getattr(e, "winerror", 0) in ID_GONE:
+                    self.db.q_update(row["id"], state="quarantined")
+                    out.append(f"№{row['id']}: оригинала {row['original']} уже нет")
+                continue
+            finally:
+                kernel32.CloseHandle(vol)
+            # удалить можно, только открыв по пути: путь без ссылок и тот же файл (ключ) — иначе подменён между шагами
+            try:
+                with _open_checked(where, FULL) as f:
+                    if file_key(_handle(f)) != key:
+                        continue
+                    if _sha256(f) != row["sha256"]:
+                        self.db.q_update(row["id"], state="copied")
+                        out.append(f"№{row['id']}: {where} изменился после копирования — не удалён")
+                        continue
+                    delete_by_handle(_handle(f))
+            except (OSError, QuarantineError):
+                continue                                # занят или путь через ссылку — в другой раз
+            self.db.q_update(row["id"], state="quarantined")
+            out.append(f"№{row['id']}: отложенное удаление выполнено — {row['original']}")
+        for line in out:
+            log.info("карантин: %s", line)
+        return out
 
     # --- записи автозапуска
     def add_entry(self, ev: dict, path: str, reason: str, kill: KillFn | None = None) -> Result:
@@ -326,7 +506,7 @@ class Quarantine:
         row = self.db.q_get(qid)
         if row is None:
             raise QuarantineError(f"в карантине нет №{qid}")
-        if row["state"] not in ("quarantined", "pending_reboot", "copied"):
+        if row["state"] not in ("quarantined", "pending_reboot", "pending_delete", "copied"):
             raise QuarantineError(f"№{qid} уже {'восстановлен' if row['state'] == 'restored' else 'удалён'}")
         d = json.loads(row["detail"])
         with _errors(row["original"], row["name"]):
@@ -368,23 +548,26 @@ class Quarantine:
     def _restore_file(self, row: dict, d: dict, to: str | None, overwrite: bool) -> str:
         dest = os.path.join(to, os.path.basename(row["original"]).replace(":", "_")) if to else row["original"]
         long = files.to_long(dest)
-        if row["state"] == "pending_reboot" and not to and os.path.exists(long):
+        if row["state"] == "pending_reboot" and not to and os.path.lexists(long):
             raise QuarantineError("оригинал ещё на месте и будет удалён при перезагрузке — восстановите после "
                                   "перезагрузки или в другую папку (--to)")
-        if row["state"] == "copied" and not to and os.path.exists(long) and not overwrite:
-            return "оригинал не удалялся и на месте — восстанавливать нечего; запись карантина закрыта"
-        if os.path.exists(long) and not overwrite:
+        if row["state"] in ("copied", "pending_delete") and not to and os.path.lexists(long) and not overwrite:
+            return ("оригинал не удалялся и на месте — восстанавливать нечего; "
+                    + ("отложенное удаление отменено" if row["state"] == "pending_delete" else "запись карантина закрыта"))
+        if os.path.lexists(long) and not overwrite:
             raise Conflict(f"по пути {dest} уже есть файл — заменить: --overwrite, или в другую папку: --to")
         if self._digest(self.blob(row["id"])) != row["sha256"]:      # сначала проверка, потом запись
             raise QuarantineError("копия повреждена: хеш не совпал — файл не восстановлен")
-        os.makedirs(os.path.dirname(long), exist_ok=True)
-        with open(long, "wb" if overwrite else "xb") as out:
-            for chunk in self._decrypt(self.blob(row["id"])):
-                out.write(chunk)
-        if not d.get("stream"):                     # у потока ADS время и атрибуты — это свойства самого файла
-            os.utime(long, ns=(d["atime_ns"], d["mtime_ns"]))
-            if d["attrs"] and not to:
-                kernel32.SetFileAttributesW(long, d["attrs"])
+        out = _create_at(dest, overwrite)
+        with out:
+            try:
+                for chunk in self._decrypt(self.blob(row["id"])):
+                    out.write(chunk)
+                if not d.get("stream"):             # у потока ADS время и атрибуты — это свойства самого файла
+                    set_basic(_handle(out), d["atime_ns"], d["mtime_ns"], d["attrs"] if not to else 0)
+            except BaseException:
+                delete_by_handle(_handle(out))      # недописанный файл не оставляем
+                raise
         return f"файл восстановлен: {dest}"
 
     def forget(self, qid: int) -> str:
@@ -394,7 +577,11 @@ class Quarantine:
             raise QuarantineError(f"в карантине нет №{qid}")
         self.blob(qid).unlink(missing_ok=True)
         self.db.q_update(qid, state="deleted")
-        return f"№{qid} удалён из карантина навсегда"
+        left = row["state"] in ("pending_delete", "pending_reboot", "copied") and os.path.lexists(
+            files.to_long(row["original"]))
+        return f"№{qid} удалён из карантина навсегда" + (
+            f"; оригинал {row['original']} ещё на месте (был занят) — удалите его или поместите в карантин снова"
+            if left else "")
 
     def items(self) -> list[dict]:
         return self.db.q_list()
@@ -443,11 +630,8 @@ def _task(path: str):
     return svc.GetFolder(folder or "\\").GetTask(name)
 
 
-kernel32.MoveFileExW.argtypes = [ctypes.c_wchar_p, ctypes.c_wchar_p, ctypes.c_uint32]
-kernel32.SetFileAttributesW.argtypes = [ctypes.c_wchar_p, ctypes.c_uint32]
-
-
 QSTATE = {"quarantined": "в карантине", "pending_reboot": "удалится при перезагрузке",
+          "pending_delete": "удалится при следующем запуске",
           "copied": "копия есть, оригинал на месте", "restored": "восстановлен", "deleted": "удалён навсегда",
           "copying": "не завершено"}
 QKIND = {"file": "файл", "regvalue": "значение реестра", "service": "служба", "task": "задача"}

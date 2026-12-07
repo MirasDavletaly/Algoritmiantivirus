@@ -55,7 +55,7 @@ CREATE TABLE IF NOT EXISTS quarantine(  -- карантин: файлы (заш�
     detail TEXT NOT NULL,             -- JSON: атрибуты и время файла | тип и данные значения | прежний запуск службы
     reason TEXT NOT NULL,             -- почему: заголовок находки и причины
     added TEXT NOT NULL,
-    state TEXT NOT NULL               -- copying | quarantined | pending_reboot | copied | restored | deleted
+    state TEXT NOT NULL               -- copying | quarantined | pending_delete | pending_reboot (до 2026-12) | copied | restored | deleted
 );
 CREATE TABLE IF NOT EXISTS allowhash(  -- разрешённые пользователем файлы (ложные срабатывания)
     sha256 BLOB PRIMARY KEY,

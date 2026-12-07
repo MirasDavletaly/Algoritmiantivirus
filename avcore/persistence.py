@@ -684,8 +684,8 @@ class Collector:
                                                         f"({key}\\Parameters) — служба не запускается, задания не выполняются"))
             return
         try:
-            p = subprocess.run(["bitsadmin", "/list", "/allusers", "/verbose"], capture_output=True, timeout=20,
-                               creationflags=subprocess.CREATE_NO_WINDOW)
+            p = subprocess.run([winapi.system_exe("bitsadmin.exe"), "/list", "/allusers", "/verbose"],
+                               capture_output=True, timeout=20, creationflags=subprocess.CREATE_NO_WINDOW)
         except (OSError, subprocess.TimeoutExpired) as e:
             self.skipped.append(Skipped("Задания BITS", f"bitsadmin не выполнен: {e}"))
             return

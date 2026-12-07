@@ -149,8 +149,11 @@ def plain_table(heads: list[str], keys: list[str], rows: list[dict]) -> str:
 
 def render_html(r: ScanResult) -> str:
     e = escape
-    out = [f"<!DOCTYPE html><html lang='ru'><head><meta charset='utf-8'><title>Отчёт: {e(r.profile)}</title>"
-           f"<style>{CSS}</style></head><body><main>"]
+    # CSP: в отчёте только разметка и встроенные стили — ни скриптов, ни загрузок (вторая линия защиты за escape:
+    # в отчёте имена файлов, значения реестра и командные строки, их пишет кто угодно)
+    out = [f"<!DOCTYPE html><html lang='ru'><head><meta charset='utf-8'>"
+           f"<meta http-equiv='Content-Security-Policy' content=\"default-src 'none'; style-src 'unsafe-inline'\">"
+           f"<title>Отчёт: {e(r.profile)}</title><style>{CSS}</style></head><body><main>"]
     duration = (r.finished - r.started).total_seconds() if r.finished else 0
     out.append(f"<h1>Отчёт о проверке — {e(r.profile)}</h1><div class='meta'>"
                f"{e(r.started.strftime('%Y-%m-%d %H:%M:%S'))}, длительность {duration:.0f} с</div>")

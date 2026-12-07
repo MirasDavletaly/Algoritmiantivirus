@@ -170,3 +170,31 @@ def test_parse_cscb_and_lookup(tmp_path):
     assert db.lookup_cert("", t1) == "Evil Ltd — Used to sign AgentTesla"
     assert db.lookup_cert("00" * 20) is None
     db.close()
+
+
+def test_download_limits_and_https_only(tmp_path, monkeypatch):
+    """Перенаправление с https на http — отказ (данные подменили бы в пути), без адреса в тексте (в нём ключ);
+    ответ больше предела — отказ без остатка на диске; CSV в архиве больше предела — не читается (zip-бомба)."""
+    import io
+    import urllib.request
+    import zipfile
+    h = updater._HttpsOnly()
+    req = urllib.request.Request("https://example.org/v2/files/exports/SECRETKEY/full.csv.zip")
+    with pytest.raises(updater.UpdateError, match="только https") as e:
+        h.redirect_request(req, None, 302, "Found", {}, "http://mirror.example/SECRETKEY")
+    assert "SECRETKEY" not in str(e.value)
+    assert h.redirect_request(req, None, 302, "Found", {}, "https://mirror.example/x").full_url == "https://mirror.example/x"
+
+    class Resp(io.BytesIO):
+        def __enter__(self):
+            return self
+    monkeypatch.setattr(updater, "MAX_DOWNLOAD", 3 << 20)
+    monkeypatch.setattr(updater._opener, "open", lambda req, timeout: Resp(b"x" * (4 << 20)))
+    with pytest.raises(updater.UpdateError, match="больше 3 МБ"):
+        updater.download("https://example.org/big", tmp_path / "big.bin", "Тест")
+    assert list(tmp_path.iterdir()) == []
+    with zipfile.ZipFile(tmp_path / "bomb.zip", "w", zipfile.ZIP_DEFLATED) as zf:
+        zf.writestr("full.csv", b"0" * (2 << 20))
+    monkeypatch.setattr(updater, "MAX_STREAMED", 1 << 20)
+    with pytest.raises(updater.UpdateError, match="не читается"):
+        list(updater._lines(tmp_path / "bomb.zip"))

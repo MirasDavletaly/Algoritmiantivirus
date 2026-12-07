@@ -211,6 +211,7 @@ def test_html_report_escapes_untrusted_names():
                    findings=[Finding("files", "YARA: <b>x</b>", evil, Severity.HIGH, 90, ["<img src=x>"])])
     html = report.render_html(r)
     assert "&lt;script&gt;" in html and "<script>alert" not in html and "<img src=x>" not in html
+    assert "default-src 'none'" in html and "<script" not in html          # CSP: ни скриптов, ни загрузок
 
 
 def test_weak_findings_hidden_unless_asked():

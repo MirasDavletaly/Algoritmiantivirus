@@ -211,6 +211,8 @@ def restore_point(args) -> bool:
 def cmd_quarantine(args, data: Path, settings: config.Settings, db: Database) -> int:
     import json
     q = quarantine.Quarantine(data, db)
+    for line in q.finish_pending():
+        print(line)
     if args.action == "list":
         rows = q.items()
         for r in rows:

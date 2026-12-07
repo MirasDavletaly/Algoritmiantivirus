@@ -430,10 +430,10 @@ class FileScanner:
         Возвращает (sha256, md5, analysis, причина_неполноты). handle=None — подпись не проверить (чтение из MFT).
         """
         if not len(buf):
-            return hashlib.sha256().digest(), hashlib.md5().digest(), {"yara": [], "pe": None}, ""
+            return hashlib.sha256().digest(), hashlib.md5(usedforsecurity=False).digest(), {"yara": [], "pe": None}, ""
         partial = ""
         sha256 = hashlib.sha256(buf).digest()
-        md5 = hashlib.md5(buf).digest()
+        md5 = hashlib.md5(buf, usedforsecurity=False).digest()
         try:
             hits = self.yara.match(buf)
         except yara.TimeoutError:
@@ -516,9 +516,9 @@ def hash_file(path: str) -> tuple[bytes, bytes]:
     """(sha256, md5) файла — для списка разрешённых и других модулей."""
     with open_shared(to_long(path)) as f:
         if os.fstat(f.fileno()).st_size == 0:
-            return hashlib.sha256().digest(), hashlib.md5().digest()
+            return hashlib.sha256().digest(), hashlib.md5(usedforsecurity=False).digest()
         with mmap.mmap(f.fileno(), 0, access=mmap.ACCESS_READ) as mm:
-            return hashlib.sha256(mm).digest(), hashlib.md5(mm).digest()
+            return hashlib.sha256(mm).digest(), hashlib.md5(mm, usedforsecurity=False).digest()
 
 
 ProgressFn = Callable[[Counter, str], None]

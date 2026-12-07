@@ -10,10 +10,14 @@ from pathlib import Path
 BUNDLED_RULES = Path(__file__).resolve().parent.parent / "rules"
 
 
-def data_dir() -> Path:
-    """%ProgramData%\\Antivirus или AV_DATA_DIR (для тестов и офлайн-режима)."""
+def data_path() -> Path:
+    """%ProgramData%\\Antivirus или AV_DATA_DIR (для тестов и офлайн-режима) — без создания папки."""
     override = os.environ.get("AV_DATA_DIR")
-    base = Path(override) if override else Path(os.environ.get("ProgramData", r"C:\ProgramData")) / "Antivirus"
+    return Path(override) if override else Path(os.environ.get("ProgramData", r"C:\ProgramData")) / "Antivirus"
+
+
+def data_dir() -> Path:
+    base = data_path()
     base.mkdir(parents=True, exist_ok=True)
     return base
 

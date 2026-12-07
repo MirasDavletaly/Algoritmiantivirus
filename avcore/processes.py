@@ -16,7 +16,6 @@ import logging
 import os
 import struct
 import time
-from collections import Counter
 from concurrent.futures import ThreadPoolExecutor
 from dataclasses import dataclass
 from datetime import datetime
@@ -402,7 +401,7 @@ def inspect(pid: int, name: str, exe: str, tids: list[int], engine, deep: bool =
             started = [(tid, a) for tid in tids if (a := memory.thread_start(tid))
                        and (r := memory.find_region(regions, a)) is not None and r.base in bases]
             if started:
-                reasons.append((50, f"поток(и) начали работу в исполняемой памяти без файла: " +
+                reasons.append((50, "поток(и) начали работу в исполняемой памяти без файла: " +
                                 ", ".join(f"TID {t} с адреса 0x{a:x}" for t, a in started[:5]) +
                                 " — так запускается внедрённый код (CreateRemoteThread, APC)"))
 

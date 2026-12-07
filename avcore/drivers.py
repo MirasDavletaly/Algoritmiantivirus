@@ -15,7 +15,7 @@ from concurrent.futures import ThreadPoolExecutor
 from datetime import datetime
 
 from . import cmdline, files, memory, trust
-from .models import SEVERITY_RU, ScanResult, Severity, Skipped
+from .models import SEVERITY_RU, ScanResult, Skipped
 from .registry import LiveRegistry
 from .verdict import file_verdict
 

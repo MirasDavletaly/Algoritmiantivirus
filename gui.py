@@ -35,7 +35,7 @@ import design
 from avcore import config, files, jobs, quarantine, realtime, report, restorepoint, updater
 from avcore.db import Database
 from avcore.models import SEVERITY_RU, Severity
-from avcore.winapi import is_admin
+from avcore.winapi import is_admin, split_stream, system_dir
 from design import T, Disclosure, EmptyState, card, label, styled
 
 log = logging.getLogger("avgui")
@@ -71,12 +71,23 @@ STATE_LOOK = {"clean": ("safe", "check"), "threats": ("danger", "!"), "warn": ("
 
 # ---------- общие мелочи
 
+def plain(box: QMessageBox) -> QMessageBox:
+    """Текст окна — только текст (в нём пути, имена из реестра и командные строки; см. design.label)."""
+    box.setTextFormat(Qt.TextFormat.PlainText)
+    for w in box.findChildren(QLabel, "qt_msgbox_informativelabel"):
+        w.setTextFormat(Qt.TextFormat.PlainText)
+        w.setOpenExternalLinks(False)
+    return box
+
+
 def confirm(parent: QWidget | None, text: str, title: str = "Подтверждение") -> bool:
-    return QMessageBox.question(parent, title, text) == QMessageBox.StandardButton.Yes
+    B = QMessageBox.StandardButton
+    return plain(QMessageBox(QMessageBox.Icon.Question, title, text, B.Yes | B.No, parent)).exec() == B.Yes
 
 
 def inform(parent: QWidget | None, text: str, error: bool = False) -> None:
-    (QMessageBox.warning if error else QMessageBox.information)(parent, "Антивирус", text)
+    icon = QMessageBox.Icon.Warning if error else QMessageBox.Icon.Information
+    plain(QMessageBox(icon, "Антивирус", text, QMessageBox.StandardButton.Ok, parent)).exec()
 
 
 def listing(lines: list[str]) -> str:
@@ -316,6 +327,7 @@ def decide_dialog(a: realtime.Alert) -> str | None:
     box.setInformativeText("\n".join(a.reasons[:14] + ([f"… и ещё {len(a.reasons) - 14}"] if len(a.reasons) > 14
                                                          else [])))
     box.setWindowFlag(Qt.WindowType.WindowStaysOnTopHint)
+    plain(box)
     choice = {}
     if "kill" in a.actions:
         choice[box.addButton("Завершить и обезвредить…" if a.finding else "Завершить процесс",
@@ -381,7 +393,7 @@ class Overview(QWidget):
         self.access.setSizePolicy(QSizePolicy.Policy.Expanding, QSizePolicy.Policy.Preferred)
 
         prot, pl = card()
-        self.monitor = label("", wrap=True)
+        self.monitor = label("", wrap=True, rich=True)          # цветная точка; текст экранирован
         self.monitor_on = button("Включить", win.start_monitor)
         for w in (label("Защита в реальном времени", "section"), self.monitor):
             pl.addWidget(w)
@@ -813,8 +825,10 @@ class FindingsPage(QWidget):
 
     def reveal(self) -> None:
         for f in self.selected()[:1]:
-            if os.path.exists(files.to_long(f["path"])):
-                subprocess.Popen(f'explorer /select,"{f["path"]}"')
+            path = split_stream(f["path"])[0]          # у потока ADS — его файл
+            if os.path.exists(files.to_long(path)) and '"' not in path:
+                # полный путь к explorer.exe: голое имя ищется и в текущей папке; имя в кавычках — как одно целое
+                subprocess.Popen(f'"{os.path.join(system_dir(windows=True), "explorer.exe")}" /select,"{path}"')
             else:
                 inform(self, f"Файла нет: {f['path']}")
 
@@ -1166,8 +1180,9 @@ class SettingsPage(QWidget):
                            "файл проверяется заново.", "muted", wrap=True))
         l4.addWidget(self.allowed)
         l4.addLayout(row(button("Убрать из разрешённых", self.unallow), None,
-                         button("Открыть папку данных", lambda: QDesktopServices.openUrl(
-                             QUrl.fromLocalFile(str(win.data))), kind="link"), stretch=False))
+                         # папка данных закрыта для пользователей (карантин, ключ, база) — открывается папка отчётов
+                         button("Открыть папку отчётов", lambda: QDesktopServices.openUrl(
+                             QUrl.fromLocalFile(str(win.data / "reports"))), kind="link"), stretch=False))
 
         lay, outer = scroll_page(self, 960)
         lay.addWidget(title("Настройки"))
@@ -1246,6 +1261,10 @@ class MainWindow(QMainWindow):
         self.data, self.settings = data, config.load_settings(data)
         self.db = Database(data / "av.db")
         self.quarantine = quarantine.Quarantine(data, self.db)
+        try:
+            self.quarantine.finish_pending()        # занятые при лечении оригиналы — по ID файла, со сверкой хеша
+        except Exception:
+            log.exception("Отложенные удаления карантина не выполнены")
         self.admin = is_admin()
         self.task: Task | None = None
         self.monitor: realtime.Monitor | None = None

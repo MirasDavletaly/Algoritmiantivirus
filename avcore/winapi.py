@@ -49,8 +49,8 @@ def win_error(code: int, path: str | None = None) -> OSError:
     return OSError(None, ctypes.FormatError(code).strip(), path, code)
 
 
-def open_handle(path: str, access: int, flags: int = 0) -> int:
-    handle = kernel32.CreateFileW(path, access, SHARE_ALL, None, OPEN_EXISTING, flags, None)
+def open_handle(path: str, access: int, flags: int = 0, share: int = SHARE_ALL) -> int:
+    handle = kernel32.CreateFileW(path, access, share, None, OPEN_EXISTING, flags, None)
     if handle == INVALID_HANDLE_VALUE:
         raise win_error(ctypes.get_last_error(), path)
     return handle
@@ -194,3 +194,304 @@ def fixed_drives() -> list[str]:
 
 def is_admin() -> bool:
     return bool(shell32.IsUserAnAdmin())
+
+
+# --- действия над файлом по дескриптору, а не по пути. Между проверкой и действием путь могут подменить ссылкой
+# (junction, symlink), и удаление или запись от администратора уйдёт на чужой файл. Поэтому: открыть, проверить
+# у дескриптора настоящий путь (final_path), дальше всё через дескриптор; создавать — внутри открытой папки (open_at).
+DELETE, SYNCHRONIZE, GENERIC_WRITE, FILE_WRITE_ATTRIBUTES = 0x10000, 0x100000, 0x40000000, 0x100
+FILE_ATTRIBUTE_READONLY, FILE_ATTRIBUTE_DIRECTORY, FILE_ATTRIBUTE_NORMAL = 0x1, 0x10, 0x80
+FileBasicInfo, FileDispositionInfo, FileIdInfo, FileDispositionInfoEx = 0, 4, 18, 21
+FILE_OPEN, FILE_CREATE = 1, 2                                        # CreateDisposition для NtCreateFile
+FILE_DIRECTORY_FILE, FILE_NON_DIRECTORY_FILE = 0x1, 0x40
+ERROR_SHARING_VIOLATION, ERROR_LOCK_VIOLATION = 32, 33
+EPOCH_AS_FILETIME = 116444736000000000                               # 1970-01-01 в сотнях нс от 1601-01-01
+
+ntdll = ctypes.WinDLL("ntdll")
+
+
+class FILE_BASIC_INFO(ctypes.Structure):
+    _fields_ = [("CreationTime", ctypes.c_int64), ("LastAccessTime", ctypes.c_int64),
+                ("LastWriteTime", ctypes.c_int64), ("ChangeTime", ctypes.c_int64), ("FileAttributes", wintypes.DWORD)]
+
+
+class _FILE_ID_INFO(ctypes.Structure):
+    _fields_ = [("VolumeSerialNumber", ctypes.c_uint64), ("FileId", ctypes.c_ubyte * 16)]
+
+
+class _FILE_ID_DESCRIPTOR(ctypes.Structure):
+    _fields_ = [("dwSize", wintypes.DWORD), ("Type", ctypes.c_int), ("ExtendedFileId", ctypes.c_ubyte * 16)]
+
+
+class _UNICODE_STRING(ctypes.Structure):
+    _fields_ = [("Length", wintypes.USHORT), ("MaximumLength", wintypes.USHORT), ("Buffer", ctypes.c_void_p)]
+
+
+class _OBJECT_ATTRIBUTES(ctypes.Structure):
+    _fields_ = [("Length", wintypes.ULONG), ("RootDirectory", wintypes.HANDLE),
+                ("ObjectName", ctypes.POINTER(_UNICODE_STRING)), ("Attributes", wintypes.ULONG),
+                ("SecurityDescriptor", ctypes.c_void_p), ("SecurityQualityOfService", ctypes.c_void_p)]
+
+
+class _IO_STATUS_BLOCK(ctypes.Structure):
+    _fields_ = [("Status", ctypes.c_void_p), ("Information", ctypes.c_size_t)]
+
+
+kernel32.GetFinalPathNameByHandleW.argtypes = [wintypes.HANDLE, wintypes.LPWSTR, wintypes.DWORD, wintypes.DWORD]
+kernel32.GetLongPathNameW.argtypes = [wintypes.LPCWSTR, wintypes.LPWSTR, wintypes.DWORD]
+kernel32.SetFileInformationByHandle.argtypes = [wintypes.HANDLE, ctypes.c_int, wintypes.LPVOID, wintypes.DWORD]
+kernel32.OpenFileById.restype = wintypes.HANDLE
+kernel32.OpenFileById.argtypes = [wintypes.HANDLE, ctypes.POINTER(_FILE_ID_DESCRIPTOR), wintypes.DWORD,
+                                  wintypes.DWORD, wintypes.LPVOID, wintypes.DWORD]
+ntdll.NtCreateFile.restype = ctypes.c_long
+ntdll.NtCreateFile.argtypes = [ctypes.POINTER(wintypes.HANDLE), wintypes.DWORD, ctypes.POINTER(_OBJECT_ATTRIBUTES),
+                               ctypes.POINTER(_IO_STATUS_BLOCK), ctypes.c_void_p, wintypes.ULONG, wintypes.ULONG,
+                               wintypes.ULONG, wintypes.ULONG, ctypes.c_void_p, wintypes.ULONG]
+ntdll.RtlNtStatusToDosError.argtypes = [ctypes.c_long]
+ntdll.RtlNtStatusToDosError.restype = wintypes.ULONG
+
+
+def final_path(handle: int) -> str:
+    """Настоящий путь открытого файла ('\\\\?\\C:\\...'): ссылки в пути раскрыты, имена 8.3 — длинные."""
+    size = 1024
+    while True:
+        buf = ctypes.create_unicode_buffer(size)
+        n = kernel32.GetFinalPathNameByHandleW(handle, buf, size, 0)    # FILE_NAME_NORMALIZED | VOLUME_NAME_DOS
+        if not n:
+            raise win_error(ctypes.get_last_error())
+        if n < size:
+            return buf.value
+        size = n + 1
+
+
+def long_name(path: str) -> str:
+    """Имена 8.3 → длинные; ссылки, в отличие от final_path, не раскрываются. Пути нет → как есть."""
+    buf = ctypes.create_unicode_buffer(32768)
+    return buf.value if kernel32.GetLongPathNameW(path, buf, len(buf)) else path
+
+
+def opened_elsewhere(handle: int, long_path: str) -> str:
+    """'' — дескриптор открыт ровно по long_path ('\\\\?\\...'); иначе настоящий путь: путь шёл через ссылку."""
+    real = final_path(handle)
+    return "" if os.path.normcase(real) == os.path.normcase(long_name(long_path)) else real
+
+
+def basic_info(handle: int) -> FILE_BASIC_INFO:
+    info = FILE_BASIC_INFO()
+    if not kernel32.GetFileInformationByHandleEx(handle, FileBasicInfo, ctypes.byref(info), ctypes.sizeof(info)):
+        raise win_error(ctypes.get_last_error())
+    return info
+
+
+def set_basic(handle: int, atime_ns: int = 0, mtime_ns: int = 0, attrs: int = 0) -> None:
+    """Время доступа и изменения (нс от 1970) и атрибуты по дескриптору; 0 — не менять."""
+    ft = lambda ns: ns // 100 + EPOCH_AS_FILETIME if ns else 0
+    info = FILE_BASIC_INFO(0, ft(atime_ns), ft(mtime_ns), 0, attrs)
+    if not kernel32.SetFileInformationByHandle(handle, FileBasicInfo, ctypes.byref(info), ctypes.sizeof(info)):
+        raise win_error(ctypes.get_last_error())
+
+
+def filetime_ns(ft: int) -> int:
+    return (ft - EPOCH_AS_FILETIME) * 100
+
+
+def wrap(h: int, mode: str = "rb"):
+    """Дескриптор → файловый объект (дескриптор закроется вместе с ним)."""
+    try:
+        fd = msvcrt.open_osfhandle(h, (os.O_RDONLY if mode == "rb" else os.O_WRONLY) | os.O_BINARY)
+    except OSError:
+        kernel32.CloseHandle(h)
+        raise
+    return open(fd, mode, buffering=0)
+
+
+def delete_by_handle(handle: int) -> None:
+    """Удалить файл, открытый с правом DELETE: имя исчезает, когда дескриптор закрыт, даже если файл держат другие
+    (POSIX-семантика). Атрибут «только чтение» не мешает. Запущенный образ так не удалить — OSError."""
+    ex = wintypes.DWORD(0x1 | 0x2 | 0x10)       # DELETE | POSIX_SEMANTICS | IGNORE_READONLY_ATTRIBUTE
+    if kernel32.SetFileInformationByHandle(handle, FileDispositionInfoEx, ctypes.byref(ex), 4):
+        return
+    err = ctypes.get_last_error()
+    if err not in (1, 50, 87):                  # FAT, exFAT, сетевые диски: только старая форма — без «только чтение»
+        raise win_error(err)
+    attrs = basic_info(handle).FileAttributes
+    if attrs & FILE_ATTRIBUTE_READONLY:
+        set_basic(handle, attrs=(attrs & ~FILE_ATTRIBUTE_READONLY) or FILE_ATTRIBUTE_NORMAL)
+    if kernel32.SetFileInformationByHandle(handle, FileDispositionInfo, ctypes.byref(ctypes.c_ubyte(1)), 1):
+        return
+    err = ctypes.get_last_error()
+    if attrs & FILE_ATTRIBUTE_READONLY:
+        set_basic(handle, attrs=attrs)
+    raise win_error(err)
+
+
+def file_key(handle: int) -> bytes:
+    """Серийный номер тома (8 байт) + 128-битный ID файла (FileIdInfo): ID с номером последовательности, после
+    удаления файла не повторяется. Одинаковый ключ у двух дескрипторов — это один и тот же файл."""
+    info = _FILE_ID_INFO()
+    if not kernel32.GetFileInformationByHandleEx(handle, FileIdInfo, ctypes.byref(info), ctypes.sizeof(info)):
+        raise win_error(ctypes.get_last_error())
+    return bytes(info)
+
+
+def file_id(handle: int) -> bytes:
+    return file_key(handle)[8:]
+
+
+def open_by_id(volume_handle: int, fid: bytes, access: int) -> int:
+    """Открыть файл по ID (file_id) на томе, где открыт volume_handle: пути нет — подменять нечего. Удалить или
+    переименовать файл, открытый по ID, NTFS не даёт (87) — для этого он открывается заново по final_path."""
+    desc = _FILE_ID_DESCRIPTOR(ctypes.sizeof(_FILE_ID_DESCRIPTOR), 2, (ctypes.c_ubyte * 16)(*fid))  # ExtendedFileIdType
+    h = kernel32.OpenFileById(volume_handle, ctypes.byref(desc), access, SHARE_ALL, None, FILE_FLAG_BACKUP_SEMANTICS)
+    if h in (None, INVALID_HANDLE_VALUE):
+        raise win_error(ctypes.get_last_error())
+    return h
+
+
+def open_at(directory: int, name: str, access: int, disposition: int, options: int) -> int:
+    """Открыть или создать name — один компонент пути — внутри открытой папки directory. По ссылкам не идёт:
+    FILE_OPEN_REPARSE_POINT открывает саму ссылку, FILE_CREATE не перезаписывает ничего, что уже есть."""
+    if not name or "\\" in name or "/" in name or name in (".", ".."):
+        raise ValueError(f"не имя файла: {name!r}")
+    buf = ctypes.create_unicode_buffer(name)
+    n = len(name.encode("utf-16-le"))
+    us = _UNICODE_STRING(n, n, ctypes.addressof(buf))
+    oa = _OBJECT_ATTRIBUTES(ctypes.sizeof(_OBJECT_ATTRIBUTES), directory, ctypes.pointer(us), 0x40, None, None)
+    h, iosb = wintypes.HANDLE(), _IO_STATUS_BLOCK()                  # 0x40 — OBJ_CASE_INSENSITIVE
+    status = ntdll.NtCreateFile(ctypes.byref(h), access | SYNCHRONIZE, ctypes.byref(oa), ctypes.byref(iosb), None,
+                                FILE_ATTRIBUTE_NORMAL, SHARE_ALL, disposition,
+                                options | 0x20 | 0x200000, None, 0)  # SYNCHRONOUS_IO_NONALERT | OPEN_REPARSE_POINT
+    if status < 0:
+        raise win_error(ntdll.RtlNtStatusToDosError(status), name)
+    return h.value
+
+
+# --- кто может менять файл или папку. Процесс администратора доверяет только тому, что не мог записать никто,
+# кроме SYSTEM, администраторов и TrustedInstaller: иначе ВПО с правами пользователя подложит, например,
+# скомпилированные правила YARA (yara.load разбирает их без проверок) и выполнит свой код с правами администратора.
+READ_CONTROL, WRITE_DAC, WRITE_OWNER, GENERIC_ALL = 0x20000, 0x40000, 0x80000, 0x10000000
+FILE_FLAG_OPEN_REPARSE_POINT, FILE_ATTRIBUTE_REPARSE_POINT = 0x00200000, 0x400
+FILE_DELETE_CHILD = 0x40
+# изменить содержимое (у папки — добавить файл или папку), удалить, сменить права или владельца
+WRITE_MASK = 0x2 | 0x4 | FILE_DELETE_CHILD | DELETE | WRITE_DAC | WRITE_OWNER | GENERIC_WRITE | GENERIC_ALL
+# у папок на пути к папке программы: удалить или переименовать её саму или вложенное, сменить права
+REPLACE_MASK = FILE_DELETE_CHILD | DELETE | WRITE_DAC | WRITE_OWNER | GENERIC_ALL
+TRUSTED_SIDS = {"S-1-5-18", "S-1-5-32-544", "S-1-3-0",     # SYSTEM, Администраторы, CREATOR OWNER (права создателя)
+                "S-1-5-80-956008885-3418522649-1831038044-1853292631-2271478464"}   # TrustedInstaller
+
+advapi32.GetSecurityInfo.argtypes = [wintypes.HANDLE, ctypes.c_int, wintypes.DWORD, ctypes.POINTER(ctypes.c_void_p),
+                                     ctypes.POINTER(ctypes.c_void_p), ctypes.POINTER(ctypes.c_void_p),
+                                     ctypes.POINTER(ctypes.c_void_p), ctypes.POINTER(ctypes.c_void_p)]
+advapi32.GetSecurityInfo.restype = wintypes.DWORD
+advapi32.ConvertSidToStringSidW.argtypes = [ctypes.c_void_p, ctypes.POINTER(wintypes.LPWSTR)]
+advapi32.GetAce.argtypes = [ctypes.c_void_p, wintypes.DWORD, ctypes.POINTER(ctypes.c_void_p)]
+kernel32.LocalFree.argtypes = [ctypes.c_void_p]
+
+
+def _sid_text(psid) -> str:
+    out = wintypes.LPWSTR()
+    if not advapi32.ConvertSidToStringSidW(psid, ctypes.byref(out)):
+        raise win_error(ctypes.get_last_error())
+    try:
+        return out.value
+    finally:
+        kernel32.LocalFree(out)
+
+
+def only_admins_write(handle: int, mask: int = WRITE_MASK) -> bool:
+    """Владелец — SYSTEM, администраторы или TrustedInstaller, и ни одна разрешающая запись DACL не даёт прав из mask
+    никому другому. Нет DACL (доступ всем) или запись незнакомого вида — False."""
+    owner, dacl, sd = ctypes.c_void_p(), ctypes.c_void_p(), ctypes.c_void_p()
+    err = advapi32.GetSecurityInfo(handle, 1, 0x1 | 0x4, ctypes.byref(owner), None, ctypes.byref(dacl), None,
+                                   ctypes.byref(sd))           # SE_FILE_OBJECT; OWNER | DACL
+    if err:
+        raise win_error(err)
+    try:
+        if _sid_text(owner) not in TRUSTED_SIDS or not dacl.value:
+            return False
+        for i in range(ctypes.cast(dacl, ctypes.POINTER(ctypes.c_ushort))[2]):    # ACL.AceCount
+            ace = ctypes.c_void_p()
+            if not advapi32.GetAce(dacl, i, ctypes.byref(ace)):
+                raise win_error(ctypes.get_last_error())
+            kind = ctypes.cast(ace, ctypes.POINTER(ctypes.c_ubyte))[0]
+            if kind in (1, 6, 10, 12):                         # запрещающие — прав не дают
+                continue
+            if kind not in (0, 9):                             # ACCESS_ALLOWED(_CALLBACK): заголовок, маска, SID
+                return False
+            if ctypes.c_uint32.from_address(ace.value + 4).value & mask and _sid_text(ace.value + 8) not in TRUSTED_SIDS:
+                return False
+        return True
+    finally:
+        kernel32.LocalFree(sd)
+
+
+def path_only_admins_write(path: str, mask: int = WRITE_MASK) -> bool:
+    """only_admins_write для пути; ссылка (junction, symlink) — False: подменить можно её саму."""
+    h = open_handle(path, READ_CONTROL | FILE_READ_ATTRIBUTES, FILE_FLAG_BACKUP_SEMANTICS | FILE_FLAG_OPEN_REPARSE_POINT)
+    try:
+        return not basic_info(h).FileAttributes & FILE_ATTRIBUTE_REPARSE_POINT and only_admins_write(h, mask)
+    finally:
+        kernel32.CloseHandle(h)
+
+
+FILE_ADD_FILE = 0x2
+
+
+class _GENERIC_MAPPING(ctypes.Structure):
+    _fields_ = [("GenericRead", wintypes.DWORD), ("GenericWrite", wintypes.DWORD),
+                ("GenericExecute", wintypes.DWORD), ("GenericAll", wintypes.DWORD)]
+
+
+advapi32.AccessCheck.argtypes = [ctypes.c_void_p, wintypes.HANDLE, wintypes.DWORD, ctypes.POINTER(_GENERIC_MAPPING),
+                                 ctypes.c_void_p, ctypes.POINTER(wintypes.DWORD), ctypes.POINTER(wintypes.DWORD),
+                                 ctypes.POINTER(wintypes.BOOL)]
+
+
+def _limited_token():
+    """Ограниченный токен UAC этого процесса (уровень «идентификация» — годится для AccessCheck) или None: процесс
+    не повышен или ограниченной половины нет (UAC выключен, встроенный Администратор)."""
+    import win32api
+    import win32security
+    tok = win32security.OpenProcessToken(win32api.GetCurrentProcess(), 0x8)          # TOKEN_QUERY
+    if win32security.GetTokenInformation(tok, win32security.TokenElevationType) != 2:  # TokenElevationTypeFull
+        return None
+    return win32security.GetTokenInformation(tok, win32security.TokenLinkedToken)
+
+
+def user_could(handle: int, access: int, token=None) -> bool:
+    """Получил бы access к открытому файлу или папке сам пользователь, без повышения прав: AccessCheck по
+    ограниченному токену UAC, с владельцем, DACL и меткой целостности. Монитор работает с наивысшими правами, а
+    папки документов (и пути к ним — в HKCU) меняет пользователь: создавать там что-то можно, только если
+    пользователь мог создать это и сам, — иначе ВПО его руками положит файл в системную папку. Процесс не повышен
+    или ограниченного токена нет — True: «сам пользователь» и есть этот процесс. token — для тестов."""
+    token = token if token is not None else _limited_token()
+    if token is None:
+        return True
+    sd = ctypes.c_void_p()
+    err = advapi32.GetSecurityInfo(handle, 1, 0x1 | 0x2 | 0x4 | 0x10, None, None, None, None, ctypes.byref(sd))
+    if err:                                                     # OWNER | GROUP | DACL | LABEL — AccessCheck нужны все
+        raise win_error(err)
+    try:
+        privs, size = (ctypes.c_byte * 1024)(), wintypes.DWORD(1024)
+        granted, ok = wintypes.DWORD(), wintypes.BOOL()
+        mapping = _GENERIC_MAPPING(0x120089, 0x120116, 0x1200A0, 0x1F01FF)   # FILE_GENERIC_*, FILE_ALL_ACCESS
+        if not advapi32.AccessCheck(sd, int(token), access, ctypes.byref(mapping), privs, ctypes.byref(size),
+                                    ctypes.byref(granted), ctypes.byref(ok)):
+            raise win_error(ctypes.get_last_error())
+        return bool(ok.value)
+    finally:
+        kernel32.LocalFree(sd)
+
+
+def system_dir(windows: bool = False) -> str:
+    """Настоящие System32 или папка Windows (GetSystemDirectoryW/GetWindowsDirectoryW), не из переменных окружения.
+    Программы запускаются по полному пути: голое имя ищется и в папке программы, и в текущей папке."""
+    buf = ctypes.create_unicode_buffer(260)
+    n = (kernel32.GetWindowsDirectoryW if windows else kernel32.GetSystemDirectoryW)(buf, len(buf))
+    if not n:
+        raise win_error(ctypes.get_last_error())
+    return buf.value
+
+
+def system_exe(name: str) -> str:
+    return os.path.join(system_dir(), name)

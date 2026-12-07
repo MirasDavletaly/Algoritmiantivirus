@@ -134,28 +134,116 @@ def test_alternate_data_stream(qenv):
 
 
 def test_locked_file_is_copied_not_lost(qenv):
-    q, _, tmp = qenv
+    """Занятый файл: копия в карантине, удаление откладывается до следующего запуска (по ID файла, не по пути)."""
+    q, db, tmp = qenv
     path = tmp / "busy.bin"
     path.write_bytes(b"busy")
     with open(path, "rb"):                                  # открыт без FILE_SHARE_DELETE — удалить нельзя
         r = q.add_file(str(path), "тест", kill=lambda procs: pytest.fail("здесь нет процесса с этим образом"))
-    assert path.exists()
-    if is_admin():
-        assert r.state == "pending_reboot" and "перезагрузке" in r.message
-    else:
-        assert r.state == "copied" and "администратора" in r.message
-        assert "не удалялся" in q.restore(r.id)
+        assert r.state == "pending_delete" and "следующем запуске" in r.message
+        assert q.finish_pending() == [] and path.exists()   # всё ещё занят — ждёт
+    assert path.exists() and "file_id" in json.loads(db.q_get(r.id)["detail"])
+    assert "выполнено" in q.finish_pending()[0] and not path.exists() and db.q_get(r.id)["state"] == "quarantined"
+    q.restore(r.id)
+    assert path.read_bytes() == b"busy"
+    with open(path, "rb"):
+        r2 = q.add_file(str(path), "тест")
+    assert "отменено" in q.restore(r2.id) and path.exists()            # оригинал на месте — удаление отменено
+    assert q.finish_pending() == [] and path.exists()
 
 
-@pytest.mark.skipif(not is_admin(), reason="чтение занятого файла через MFT и удаление при перезагрузке — администратор")
+def test_pending_delete_checks_identity(qenv):
+    """Отложенное удаление не трогает другой файл: подменённое содержимое — не удаляется, файла нет — запись закрыта."""
+    q, db, tmp = qenv
+    a, b = tmp / "a.bin", tmp / "b.bin"
+    for p in (a, b):
+        p.write_bytes(p.name.encode())
+    with open(a, "rb"), open(b, "rb"):
+        ra, rb = q.add_file(str(a), "тест"), q.add_file(str(b), "тест")
+    assert ra.state == rb.state == "pending_delete"
+    a.write_bytes(b"changed after quarantine")              # тот же файл (ID), другое содержимое
+    b.unlink()
+    b.write_bytes(b"b.bin")                                 # новый файл с тем же именем — другой ID
+    out = q.finish_pending()
+    assert any("изменился" in line for line in out) and any("уже нет" in line for line in out)
+    assert a.exists() and b.exists() and db.q_get(ra.id)["state"] == "copied"
+
+
+def test_junction_in_path_is_refused(qenv):
+    """Путь через ссылку (junction) — отказ: удаление от администратора ушло бы туда, куда ведёт ссылка."""
+    import _winapi
+    q, db, tmp = qenv
+    (tmp / "victim").mkdir()
+    victim = tmp / "victim" / "important.dll"
+    victim.write_bytes(b"not malware")
+    _winapi.CreateJunction(str(tmp / "victim"), str(tmp / "planted"))
+    with pytest.raises(Q.QuarantineError, match="ссылк"):
+        q.add_file(str(tmp / "planted" / "important.dll"), "тест")
+    assert victim.read_bytes() == b"not malware" and q.items() == []
+
+
+def test_delete_goes_through_handle_not_path(qenv):
+    """Подмена после открытия: на месте оригинала — другой файл. Удаляется открытый и скопированный оригинал, а не то,
+    что теперь лежит по пути (папку с открытым файлом не переименовать — подменяется сам файл)."""
+    q, db, tmp = qenv
+    path = tmp / "evil.dll"
+    path.write_bytes(b"malware body")
+    src = Q._open_checked(str(path), Q.FULL)
+    os.rename(path, tmp / "evil.moved")                     # FILE_SHARE_DELETE даёт переименовать открытый файл
+    path.write_bytes(b"victim")
+    state, _, _ = q._delete(src, str(path), False, hashlib.sha256(b"malware body").digest(), None, None)
+    assert state == "quarantined" and path.read_bytes() == b"victim" and not (tmp / "evil.moved").exists()
+
+
+def test_restore_never_follows_links(qenv):
+    """Папку оригинала подменили ссылкой — восстановление отказывает и ничего не пишет туда, куда она ведёт; на месте
+    файла ссылка — перезапись её не проходит."""
+    import _winapi
+    q, db, tmp = qenv
+    (tmp / "user").mkdir()
+    (tmp / "system").mkdir()
+    path = tmp / "user" / "version.dll"
+    path.write_bytes(b"planted dll")
+    r = q.add_file(str(path), "тест")
+    os.rmdir(tmp / "user")
+    _winapi.CreateJunction(str(tmp / "system"), str(tmp / "user"))
+    with pytest.raises(Q.QuarantineError, match="ссылка"):
+        q.restore(r.id)
+    assert list((tmp / "system").iterdir()) == [] and db.q_get(r.id)["state"] == "quarantined"
+    os.rmdir(tmp / "user")                                  # снимает только ссылку
+    (tmp / "user").mkdir()
+    _winapi.CreateJunction(str(tmp / "system"), str(path))  # ссылка на месте самого файла
+    with pytest.raises(Q.QuarantineError):
+        q.restore(r.id, overwrite=True)
+    assert list((tmp / "system").iterdir()) == []
+    os.rmdir(path)
+    msg = q.restore(r.id)
+    assert path.read_bytes() == b"planted dll" and "восстановлен" in msg
+
+
+def test_restore_recreates_missing_folders(qenv):
+    q, _, tmp = qenv
+    path = tmp / "gone" / "deeper" / "tool.exe"
+    path.parent.mkdir(parents=True)
+    path.write_bytes(b"tool")
+    r = q.add_file(str(path), "тест")
+    shutil.rmtree(tmp / "gone")
+    q.restore(r.id)
+    assert path.read_bytes() == b"tool"
+
+
+@pytest.mark.skipif(not is_admin(), reason="чтение занятого файла через MFT — администратор")
 def test_exclusively_locked_file_via_mft(qenv, monkeypatch):
     """С SeBackupPrivilege занятый без общего доступа файл открывается и так; путь через MFT — для того, что не
     открывается никак (кусты реестра, файлы, запертые драйвером), поэтому обычное открытие здесь «отказывает»."""
     from avcore.winapi import GENERIC_READ, INVALID_HANDLE_VALUE, OPEN_EXISTING, kernel32
+    real = Q._open_checked
 
-    def busy(path):
+    def busy(path, access):
+        if access == Q.FILE_READ_ATTRIBUTES:                # ID файла читается и у занятого
+            return real(path, access)
         raise OSError(13, "файл занят", path, 32)
-    monkeypatch.setattr(Q, "open_shared", busy)
+    monkeypatch.setattr(Q, "_open_checked", busy)
     q, db, tmp = qenv
     path = tmp / "locked.bin"
     content = os.urandom(70_000)
@@ -166,7 +254,9 @@ def test_exclusively_locked_file_via_mft(qenv, monkeypatch):
         r = q.add_file(str(path), "тест")
     finally:
         kernel32.CloseHandle(h)
-    assert r.state == "pending_reboot" and json.loads(db.q_get(r.id)["detail"])["read_via"] == "mft"
+    assert r.state == "pending_delete" and json.loads(db.q_get(r.id)["detail"])["read_via"] == "mft"
+    monkeypatch.setattr(Q, "_open_checked", real)
+    assert q.finish_pending() and not path.exists()
     (tmp / "out").mkdir()
     q.restore(r.id, to=str(tmp / "out"))
     assert (tmp / "out" / "locked.bin").read_bytes() == content
@@ -183,7 +273,7 @@ def test_kill_process_holding_file(qenv, monkeypatch):
         monkeypatch.setattr(Q, "processes_with_image", lambda p: [(pid, "agent.exe")])
         asked = []
         r = q.add_file(str(path), "тест", kill=lambda procs: asked.append(procs) or False)
-        assert r.state in ("copied", "pending_reboot") and asked == [[(pid, "agent.exe")]] and psutil.pid_exists(pid)
+        assert r.state == "pending_delete" and asked == [[(pid, "agent.exe")]] and psutil.pid_exists(pid)
         r = q.add_file(str(path), "тест", kill=lambda procs: True)
         assert r.state == "quarantined" and "agent.exe" in r.message and not path.exists()
     finally:

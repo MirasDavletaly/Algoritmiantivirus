@@ -277,8 +277,12 @@ class Style(QProxyStyle):
         super().drawPrimitive(element, option, p, widget)
 
 
-def label(text: str = "", name: str | None = None, wrap: bool = False) -> QLabel:
+def label(text: str = "", name: str | None = None, wrap: bool = False, rich: bool = False) -> QLabel:
+    """Метка. По умолчанию — только текст: у Qt формат «авто», и строка, похожая на HTML (имя значения реестра,
+    командная строка процесса), отрисовалась бы как HTML — например, тег img с сетевым путём UNC заставил бы
+    загрузить картинку по сети (подключение SMB, утечка хеша NTLM). HTML — только явно (rich), с экранированием."""
     w = QLabel(text)
+    w.setTextFormat(Qt.TextFormat.RichText if rich else Qt.TextFormat.PlainText)
     if name:
         w.setObjectName(name)
     w.setWordWrap(wrap)

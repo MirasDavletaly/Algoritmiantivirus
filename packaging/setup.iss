@@ -8,6 +8,12 @@
 #ifndef Dist
   #error Собирайте через packaging\build.ps1: он передаёт /DDist, /DAppVersion и /DIcon
 #endif
+; С 6.4 Setup с правами администратора создаёт {tmp} сразу с DACL «пользователю — только чтение и запуск»
+; (CreateTempDir, LimitCurrentUserSidAccess). В старых версиях процесс того же пользователя без повышения прав
+; успел бы подменить avscan.exe или DLL в {tmp}\Antivirus до запуска с правами администратора.
+#if VER < EncodeVer(6,4,0)
+  #error Нужен Inno Setup 6.4 или новее: в старых временная папка установщика доступна на запись без повышения прав
+#endif
 ; только для проверки без прав администратора: avscan install откажет, и видно, как setup.exe показывает ошибку
 #ifndef Privileges
   #define Privileges "admin"

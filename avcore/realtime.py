@@ -17,6 +17,7 @@ import ctypes
 import json
 import logging
 import math
+import msvcrt
 import os
 import queue
 import stat
@@ -39,12 +40,19 @@ import win32file
 from . import cmdline, config, etw, files, jobs, memory, persistence, processes, quarantine
 from .db import Database
 from .models import Finding, Severity
-from .winapi import is_admin, open_shared
+from .winapi import (DELETE, FILE_ADD_FILE, FILE_CREATE, FILE_FLAG_BACKUP_SEMANTICS, FILE_NON_DIRECTORY_FILE, FILE_OPEN,
+                     FILE_WRITE_ATTRIBUTES, GENERIC_READ, GENERIC_WRITE, delete_by_handle, is_admin, open_at, open_handle,
+                     open_shared, set_basic, user_could, wrap)
 
 log = logging.getLogger(__name__)
 kernel32 = ctypes.WinDLL("kernel32", use_last_error=True)
 ntdll = ctypes.WinDLL("ntdll")
-PROCESS_SUSPEND_RESUME = 0x0800
+PROCESS_TERMINATE, PROCESS_SUSPEND_RESUME = 0x0001, 0x0800
+kernel32.OpenProcess.restype = ctypes.c_void_p
+kernel32.OpenProcess.argtypes = [ctypes.c_uint32, ctypes.c_int, ctypes.c_uint32]
+kernel32.TerminateProcess.argtypes = [ctypes.c_void_p, ctypes.c_uint]
+kernel32.CloseHandle.argtypes = [ctypes.c_void_p]
+ntdll.NtSuspendProcess.argtypes = ntdll.NtResumeProcess.argtypes = [ctypes.c_void_p]
 
 SESSION = "AntivirusMonitor"
 TASK_NAME = "Antivirus Monitor"
@@ -149,22 +157,20 @@ def created(pid: int) -> float:
 
 def act(db: Database, a: Alert, action: str) -> str:
     """Решение пользователя по процессу события: kill | resume | suspend → что сделано. Процесса уже нет или PID
-    теперь у другого процесса → ProcessLookupError; нет прав → OSError."""
-    if not a.pid or not a.created or created(a.pid) != a.created:
+    теперь у другого процесса → ProcessLookupError; нет прав → PermissionError."""
+    if not a.pid or not a.created:
         raise ProcessLookupError(f"процесса PID {a.pid} из этого события уже нет")
     try:
         if action == "kill":
-            kill(a.pid)
+            kill(a.pid, a.created)
         elif action == "resume":
-            resume(a.pid)
+            resume(a.pid, a.created)
             trust_pid(db, a.pid)
         elif action == "suspend":
-            suspend(a.pid)
+            suspend(a.pid, a.created)
         else:
             raise ValueError(action)
-    except psutil.NoSuchProcess:
-        raise ProcessLookupError(f"процесса PID {a.pid} из этого события уже нет") from None
-    except psutil.AccessDenied:
+    except PermissionError:
         raise PermissionError(5, "нет прав — процесс запущен от администратора или системы") from None
     a.state = ACTED[action]
     db.ev_update(a.id, a.state)
@@ -221,31 +227,49 @@ def looks_encrypted(path: str, old_path: str = "", data: bytes | None = None) ->
     return f"{name}: новый файл с неизвестным расширением «{ext or 'без расширения'}» и случайным содержимым", WEAK_WEIGHT
 
 
-# ---------- процессы
+# ---------- процессы. Действие — через дескриптор, открытый ДО сверки времени запуска: пока он открыт, PID не
+# достанется другому процессу, и действие уйдёт тому, кого проверили (действие по PID после проверки — уже нет).
 
-def _call(pid: int, fn) -> None:
-    h = kernel32.OpenProcess(PROCESS_SUSPEND_RESUME, False, pid)
+def _with_process(pid: int, access: int, started: float | None, fn) -> None:
+    h = kernel32.OpenProcess(access, False, pid)
     if not h:
-        raise ctypes.WinError(ctypes.get_last_error())
+        err = ctypes.get_last_error()
+        if err == 87:                                    # ERROR_INVALID_PARAMETER — такого PID нет
+            raise ProcessLookupError(f"процесса PID {pid} из этого события уже нет")
+        raise ctypes.WinError(err)
     try:
-        st = fn(h)
-        if st < 0:
-            raise OSError(f"NTSTATUS 0x{st & 0xFFFFFFFF:08X}")
+        if started is not None and created(pid) != started:
+            raise ProcessLookupError(f"процесса PID {pid} из этого события уже нет")
+        fn(h)
     finally:
         kernel32.CloseHandle(h)
 
 
-def suspend(pid: int) -> None:
-    """Приостановить все потоки процесса (обратимо: resume)."""
-    _call(pid, ntdll.NtSuspendProcess)
+def _nt(fn):
+    def call(h) -> None:
+        st = fn(h)
+        if st < 0:
+            raise OSError(f"NTSTATUS 0x{st & 0xFFFFFFFF:08X}")
+    return call
 
 
-def resume(pid: int) -> None:
-    _call(pid, ntdll.NtResumeProcess)
+def _terminate(h) -> None:
+    if not kernel32.TerminateProcess(h, 1):
+        raise ctypes.WinError(ctypes.get_last_error())
 
 
-def kill(pid: int) -> None:
-    psutil.Process(pid).kill()
+def suspend(pid: int, started: float | None = None) -> None:
+    """Приостановить все потоки процесса (обратимо: resume). started — время запуска из события: у другого
+    процесса с тем же PID оно другое — ProcessLookupError, процесс не тронут."""
+    _with_process(pid, PROCESS_SUSPEND_RESUME, started, _nt(ntdll.NtSuspendProcess))
+
+
+def resume(pid: int, started: float | None = None) -> None:
+    _with_process(pid, PROCESS_SUSPEND_RESUME, started, _nt(ntdll.NtResumeProcess))
+
+
+def kill(pid: int, started: float | None = None) -> None:
+    _with_process(pid, PROCESS_TERMINATE, started, _terminate)
 
 
 def trust_pid(db: Database, pid: int) -> None:
@@ -309,35 +333,55 @@ def watch_roots(settings: config.Settings) -> tuple[list[str], list[str]]:
     return docs, tidy(drops, docs)
 
 
+def _open_dir(root: str) -> int:
+    return open_handle(files.to_long(root), GENERIC_READ, FILE_FLAG_BACKUP_SEMANTICS)
+
+
 def plant_decoys(roots: list[str]) -> set[str]:
-    """Скрытые файлы-приманки в папках документов (повторный вызов досоздаёт пропавшие) → их пути (normcase)."""
+    """Скрытые файлы-приманки в папках документов (повторный вызов досоздаёт пропавшие) → их пути (normcase).
+    Монитор работает с наивысшими правами, а папки документов (и пути к ним в HKCU) меняет пользователь: приманка
+    создаётся внутри открытой папки без перехода по ссылкам (open_at, FILE_CREATE — ничего не перезаписывает) и
+    только там, где пользователь мог создать её и сам (user_could), — иначе ВПО подставило бы ссылку или путь в
+    реестре, и монитор положил бы файл в системную папку."""
     out = set()
     for root in roots:
-        path = os.path.join(root, DECOY_NAME)
         try:
-            if not os.path.exists(path):
-                with open(path, "wb") as f:
-                    f.write(DECOY_DATA)
-                win32api.SetFileAttributes(path, win32con.FILE_ATTRIBUTE_HIDDEN)
-            out.add(os.path.normcase(path))
-        except (OSError, pywintypes.error) as e:
+            d = _open_dir(root)
+            try:
+                if not user_could(d, FILE_ADD_FILE):
+                    raise PermissionError(5, "пользователь без прав администратора сам не может создавать в ней файлы")
+                try:
+                    h = open_at(d, DECOY_NAME, GENERIC_WRITE | FILE_WRITE_ATTRIBUTES, FILE_CREATE, FILE_NON_DIRECTORY_FILE)
+                except FileExistsError:
+                    pass
+                else:
+                    with wrap(h, "wb") as f:
+                        f.write(DECOY_DATA)
+                        set_basic(h, attrs=win32con.FILE_ATTRIBUTE_HIDDEN)
+            finally:
+                kernel32.CloseHandle(d)
+            out.add(os.path.normcase(os.path.join(root, DECOY_NAME)))
+        except OSError as e:
             log.warning("Приманка в %s не создана: %s", root, e)
     return out
 
 
 def remove_decoys(roots: list[str]) -> int:
-    """Убрать приманки (только нетронутые — с нашим содержимым) → сколько удалено."""
+    """Убрать приманки → сколько удалено. Только нетронутые: обычный файл с нашим содержимым (ссылка на месте
+    приманки открывается сама — open_at по ссылкам не идёт — и не совпадает). Удаление — через тот же дескриптор."""
     n = 0
     for root in roots:
-        path = os.path.join(root, DECOY_NAME)
         try:
-            with open_shared(path) as f:
-                if f.read(len(DECOY_DATA) + 1) != DECOY_DATA:
-                    continue
-            win32api.SetFileAttributes(path, win32con.FILE_ATTRIBUTE_NORMAL)
-            os.remove(path)
-            n += 1
-        except (OSError, pywintypes.error):
+            d = _open_dir(root)
+            try:
+                f = wrap(open_at(d, DECOY_NAME, GENERIC_READ | DELETE, FILE_OPEN, FILE_NON_DIRECTORY_FILE))
+            finally:
+                kernel32.CloseHandle(d)
+            with f:
+                if f.read(len(DECOY_DATA) + 1) == DECOY_DATA:
+                    delete_by_handle(msvcrt.get_osfhandle(f.fileno()))
+                    n += 1
+        except OSError:
             continue
     return n
 

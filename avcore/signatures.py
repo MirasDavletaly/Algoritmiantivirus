@@ -1,6 +1,8 @@
 """Сигнатурный анализ: YARA-правила и их классификация (вердикт по файлу — в verdict.py)."""
 import hashlib
+import io
 import logging
+import msvcrt
 import os
 import re
 from pathlib import Path
@@ -8,12 +10,25 @@ from pathlib import Path
 import yara
 
 from .models import Severity
+from .winapi import FILE_SHARE_READ, GENERIC_READ, is_admin, only_admins_write, open_handle
 
 log = logging.getLogger(__name__)
 
 DEFAULT_SCORE = 70          # если в правиле нет meta score
 YARA_TIMEOUT = 60           # секунд на файл
 MAX_STRINGS_SHOWN = 5
+
+
+def _read_compiled(path: Path) -> bytes | None:
+    """Содержимое скомпилированных правил или None, если загружать их нельзя. yara.load разбирает двоичный формат без
+    проверок (документация YARA: не загружать чужие скомпилированные правила), поэтому процесс администратора берёт
+    только файл, который могли записать лишь администраторы. Проверка и чтение — через один дескриптор, открытый без
+    общего доступа на запись. Процессу без прав подмена ничего не даёт — ему проверка не нужна."""
+    if not is_admin():
+        return path.read_bytes()
+    h = open_handle(str(path), GENERIC_READ, share=FILE_SHARE_READ)
+    with open(msvcrt.open_osfhandle(h, os.O_RDONLY | os.O_BINARY), "rb") as f:
+        return f.read() if only_admins_write(h) else None
 
 
 class YaraEngine:
@@ -51,11 +66,13 @@ class YaraEngine:
         ver_lines = ver_path.read_text(encoding="utf-8").splitlines() if ver_path.exists() else []
         if compiled_path.exists() and ver_lines and ver_lines[0] == self.version:
             try:
-                with open(compiled_path, "rb") as f:
-                    rules = yara.load(file=f)
-                self.broken = [(ns, err) for ns, _, err in (line.partition("\t") for line in ver_lines[1:])]
-                return rules
-            except yara.Error as e:
+                data = _read_compiled(compiled_path)
+                if data is not None:
+                    rules = yara.load(file=io.BytesIO(data))
+                    self.broken = [(ns, err) for ns, _, err in (line.partition("\t") for line in ver_lines[1:])]
+                    return rules
+                log.warning("%s могли записать не только администраторы — не загружается, перекомпилирую", compiled_path)
+            except (yara.Error, OSError) as e:
                 log.warning("Скомпилированные правила повреждены, перекомпилирую: %s", e)
 
         rules = self._compile(sources)
