@@ -87,6 +87,24 @@ def test_hash_detection_cache_and_invalidation(env):
     assert r3.stats["scanned"] == 1 and r3.findings == []
 
 
+def test_cached_file_is_not_opened_for_reading(env, monkeypatch):
+    """Повторный скан берёт файл из кэша по дескриптору «только атрибуты»: открытие на чтение будит сканер другого
+    антивируса (≈10 мс на файл у Defender) — из-за него кэш ускорял полный скан лишь на четверть."""
+    db, engine, target = env
+    (target / "doc.txt").write_bytes(b"hello " + MARKER)
+    os.link(target / "doc.txt", target / "same.txt")                 # жёсткая ссылка — проверяется один раз
+    r1 = run(db, engine, target)
+    assert r1.stats["scanned"] == 1 and r1.stats["duplicate"] == 1 and len(r1.findings) == 1
+    reads, real = [], files.open_shared
+    monkeypatch.setattr(files, "open_shared", lambda path, flags=0, access=GENERIC_READ:
+                        (access == GENERIC_READ and reads.append(path)) or real(path, flags, access))
+    r2 = run(db, engine, target)
+    assert reads == [] and r2.stats["cached"] == 1 and r2.stats["duplicate"] == 1
+    assert [f.title for f in r2.findings] == ["YARA: AVTEST_Marker"]
+    (target / "doc.txt").write_bytes(b"other " + MARKER)            # изменён — читается заново (оба имени ссылки)
+    assert run(db, engine, target).stats["scanned"] == 1 and len(reads) == 2
+
+
 def test_yara_marker_detection_explains_itself(env):
     db, engine, target = env
     (target / "doc.txt").write_bytes(b"hello " + MARKER)

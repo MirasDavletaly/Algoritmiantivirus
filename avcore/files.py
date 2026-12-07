@@ -290,21 +290,18 @@ class FileScanner:
                 sniff = True
         if st.st_size > self.max_size:
             return self._too_big(shown, st.st_size)
+        if self.use_cache and not sniff:
+            cached = self._cached_by_attributes(path, shown)
+            if cached:
+                return cached
 
         try:
             with open_shared(path) as f:
                 fst = os.fstat(f.fileno())
                 fkey = file_key(fst)
-                if fkey and fst.st_nlink > 1 and self.dedup_links:            # жёсткие ссылки (WinSxS ↔ System32) — один раз
-                    with self._lock:
-                        if fkey in self._links_seen:
-                            return Outcome("duplicate")
-                        self._links_seen.add(fkey)
-                try:   # потоки ADS по уже открытому дескриптору — без лишнего открытия файла
-                    streams = winapi.handle_streams(msvcrt.get_osfhandle(f.fileno()))
-                except OSError as e:
-                    log.debug("Потоки %s не прочитаны: %s", shown, e)
-                    streams = []
+                if self._duplicate(fst, fkey):
+                    return Outcome("duplicate")
+                streams = self._streams(f, shown)
                 out = self._content(f, path, shown, fst.st_size, fst.st_mtime_ns, fkey, sniff)
                 out.streams = streams
                 return out
@@ -388,6 +385,42 @@ class FileScanner:
         if out.finding:
             out.finding.evidence["read_via"] = "теневая копия (VSS)" if via == "vss" else "MFT (сырое чтение тома)"
         return out
+
+    def _duplicate(self, fst, fkey: bytes | None) -> bool:
+        """Жёсткие ссылки (WinSxS ↔ System32) проверяются один раз."""
+        if not (fkey and fst.st_nlink > 1 and self.dedup_links):
+            return False
+        with self._lock:
+            if fkey in self._links_seen:
+                return True
+            self._links_seen.add(fkey)
+            return False
+
+    def _streams(self, f, shown: str) -> list:
+        try:   # потоки ADS по уже открытому дескриптору — без лишнего открытия файла
+            return winapi.handle_streams(msvcrt.get_osfhandle(f.fileno()))
+        except OSError as e:
+            log.debug("Потоки %s не прочитаны: %s", shown, e)
+            return []
+
+    def _cached_by_attributes(self, path: str, shown: str) -> Outcome | None:
+        """Файл из кэша — по дескриптору «только атрибуты». Открытие на чтение будит сканер другого антивируса
+        (Defender: ≈10 мс на файл, и на полном скане его кэш вердиктов вытесняется), а содержимое тут не нужно:
+        ключ, размер, время и потоки ADS читаются и так. Промах кэша — обычный путь с чтением."""
+        try:
+            f = open_shared(path, 0, winapi.FILE_READ_ATTRIBUTES)
+        except OSError:
+            return None
+        with f:
+            fst = os.fstat(f.fileno())
+            fkey = file_key(fst)
+            out = self._cached(fkey, fst.st_size, fst.st_mtime_ns, shown)
+            if out is None:
+                return None
+            if self._duplicate(fst, fkey):
+                return Outcome("duplicate")
+            out.streams = self._streams(f, shown)
+            return out
 
     def _cached(self, fkey: bytes | None, size: int, mtime: int, shown: str) -> Outcome | None:
         if not (self.use_cache and fkey):

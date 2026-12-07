@@ -69,7 +69,7 @@ def flush_volume(path: str) -> bool:
         kernel32.CloseHandle(h)
 
 
-def open_shared(path: str, flags: int = FILE_FLAG_SEQUENTIAL_SCAN):
+def open_shared(path: str, flags: int = FILE_FLAG_SEQUENTIAL_SCAN, access: int = GENERIC_READ):
     """Открыть файл только на чтение, разрешив другим процессам писать, переименовывать и удалять его.
 
     Встроенный open() не даёт FILE_SHARE_DELETE — сканер мешал бы установщикам и обновлениям.
@@ -77,7 +77,7 @@ def open_shared(path: str, flags: int = FILE_FLAG_SEQUENTIAL_SCAN):
     и файлы, которые права NTFS запрещают открывать, и файлы, которые другой процесс держит открытыми
     только на чтение без общего доступа. Без привилегии флаг ни на что не влияет.
     """
-    handle = open_handle(path, GENERIC_READ, flags | FILE_FLAG_BACKUP_SEMANTICS)
+    handle = open_handle(path, access, flags | FILE_FLAG_BACKUP_SEMANTICS)
     try:
         fd = msvcrt.open_osfhandle(handle, os.O_RDONLY | os.O_BINARY)
     except OSError:
