@@ -168,8 +168,6 @@ def evaluate(paths: list[str], services: dict, scanner: files.FileScanner, worke
                                "загружает, значит проверка подписи драйверов отключена или обойдена") if loaded else
                           (30, "у драйвера нет действительной подписи — 64-битная Windows загрузит его, только если "
                                "проверка подписи драйверов отключена или обойдена"))
-        if hit and hit["category"] == "vulnerable" and loaded:
-            forced.append((20, "этот уязвимый драйвер сейчас загружен в ядро — воспользоваться им можно немедленно"))
         if out is not None and out.skipped:
             skipped.append(out.skipped)
         finding, allowed = files.context_verdict(scanner, real, out, [], forced, driver_hit=hit)

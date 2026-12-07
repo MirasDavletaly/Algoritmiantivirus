@@ -211,9 +211,9 @@ def test_evaluate(tmp_path, db):
     assert inv[2]["lol"] == "evil.sys (вредоносный)"
 
     f = by[vuln]
-    # 40 (список) + 20 (загружен) + 30 (Temp); карантина нет: сам файл — лишь уязвимый драйвер с подписью Microsoft
-    assert f.severity == Severity.HIGH and f.action == "review"
-    assert any(r.startswith("+20: этот уязвимый драйвер сейчас загружен") for r in f.reasons)
+    # 40 (список) + 30 (Temp); карантина нет: сам файл — лишь уязвимый драйвер с подписью Microsoft. Без Temp было бы
+    # 40 — «Низкий»: уязвимый драйвер производителя железа сам по себе не угроза (слабый признак, не показывается)
+    assert f.severity == Severity.MEDIUM and f.action == "review" and f.evidence["score"] == 70
     assert inv[3]["lol"] == "vuln.sys (уязвимый)" and not inv[3]["ms"]
 
 

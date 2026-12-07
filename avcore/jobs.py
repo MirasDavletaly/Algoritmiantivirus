@@ -11,7 +11,7 @@ from pathlib import Path
 
 from . import boot, config, crossview, drivers, files, network, persistence, processes, rawdisk, updater, vss
 from .db import Database
-from .models import ScanResult
+from .models import SEVERITY_RU, ScanResult, Severity
 from .signatures import YaraEngine
 from .winapi import enable_privilege, is_admin
 
@@ -178,7 +178,7 @@ def run(kind: str, data: Path, settings: config.Settings, db: Database, opts: Op
         warnings.append(f"Теневая копия не создана ({e}) — занятые файлы прочитаны напрямую через MFT.")
         warn(warnings[-1])
     result.info = {"Доступ": access, **db_info(db, engine), **result.info, "warnings": warnings}
-    return result
+    return hide_weak(result, settings)
 
 
 def offline_targets() -> tuple[list[str], list[str]]:
@@ -248,6 +248,27 @@ def run_offline(root: str, data: Path, settings: config.Settings, db: Database, 
     result.info = {"Доступ": "администратор" if admin else "обычный пользователь",
                    "Загрузка": "WinPE (флешка)" if offline.is_winpe() else "работающая Windows, целевой диск подключён",
                    **info, **db_info(db, engine), **result.info, "warnings": warnings}
+    return hide_weak(result, settings)
+
+
+WEAK_VERDICTS = {SEVERITY_RU[Severity.INFO], SEVERITY_RU[Severity.LOW]}
+
+
+def hide_weak(result: ScanResult, settings: config.Settings) -> ScanResult:
+    """Слабые признаки (уровни «Низкий» и «Инфо») — не тревога: среди них бывают ложные срабатывания на обычных
+    программах. Они уходят только в журнал, а в результате (окно, консоль, отчёт, лечение) — угрозы от «Среднего».
+    Показать их: настройка show_weak («Показывать слабые признаки»)."""
+    if settings.show_weak:
+        return result
+    weak = [f for f in result.findings if f.severity < Severity.MEDIUM]
+    for f in weak:
+        log.info("Слабый признак не показан: %s — %s (%s)", f.title, f.path, "; ".join(f.reasons[:4]))
+    result.findings = [f for f in result.findings if f.severity >= Severity.MEDIUM]
+    result.stats["findings"], result.stats["weak_hidden"] = len(result.findings), len(weak)
+    for rows in result.inventory.values():
+        for row in rows if isinstance(rows, list) else []:
+            if isinstance(row, dict) and row.get("verdict") in WEAK_VERDICTS:
+                row["verdict"] = ""
     return result
 
 

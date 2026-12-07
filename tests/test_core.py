@@ -211,3 +211,36 @@ def test_html_report_escapes_untrusted_names():
                    findings=[Finding("files", "YARA: <b>x</b>", evil, Severity.HIGH, 90, ["<img src=x>"])])
     html = report.render_html(r)
     assert "&lt;script&gt;" in html and "<script>alert" not in html and "<img src=x>" not in html
+
+
+def test_weak_findings_hidden_unless_asked():
+    """Уровни «Низкий» и «Инфо» — не тревога: в результате только угрозы от «Среднего», если не включено show_weak."""
+    from avcore import config, jobs
+
+    def result():
+        mk = lambda sev: Finding("files", f"f{int(sev)}", rf"C:\x{int(sev)}.exe", sev, 50, ["причина"])
+        return ScanResult("quick", datetime.now(), findings=[mk(Severity.INFO), mk(Severity.LOW), mk(Severity.MEDIUM),
+                                                            mk(Severity.CRITICAL)],
+                          inventory={"autoruns": [{"verdict": "Низкий"}, {"verdict": "Средний"}, {"verdict": ""}]})
+    r = jobs.hide_weak(result(), config.Settings())
+    assert [f.severity for f in r.findings] == [Severity.MEDIUM, Severity.CRITICAL]
+    assert r.stats == {"findings": 2, "weak_hidden": 2}
+    assert [i["verdict"] for i in r.inventory["autoruns"]] == ["", "Средний", ""]
+    assert len(jobs.hide_weak(result(), config.Settings(show_weak=True)).findings) == 4
+
+
+def test_monitor_hides_weak_alerts(tmp_path):
+    from avcore import config, realtime
+    seen = []
+    m = realtime.Monitor.__new__(realtime.Monitor)
+    m.settings, m.db, m.on_alert = config.Settings(), Database(tmp_path / "av.db"), seen.append
+    try:
+        assert not m._emit(realtime.Alert("autorun", Severity.INFO, "новая запись автозапуска"))
+        assert not m._emit(realtime.Alert("file", Severity.LOW, "слабый признак"))
+        assert m._emit(realtime.Alert("file", Severity.MEDIUM, "угроза"))
+        assert m._emit(realtime.Alert("status", Severity.INFO, "Монитор запущен"))
+        assert [a.title for a in seen] == ["угроза", "Монитор запущен"]
+        m.settings.show_weak = True
+        assert m._emit(realtime.Alert("file", Severity.LOW, "слабый признак"))
+    finally:
+        m.db.close()

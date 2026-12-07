@@ -26,6 +26,7 @@ class Settings:
     workers: int = 0               # 0 = авто
     monitor_folders: list = field(default_factory=list)   # монитор: свои папки (как «Документы»)
     monitor_decoys: bool = True    # монитор: скрытые файлы-приманки для шифровальщиков в папках документов
+    show_weak: bool = False        # показывать слабые признаки (уровень «Низкий»): среди них бывают ложные тревоги
 
     def worker_count(self) -> int:
         # libyara допускает не больше 32 одновременных сканов одним набором правил

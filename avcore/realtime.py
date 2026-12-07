@@ -456,7 +456,11 @@ class Monitor:
         t.start()
         self.threads.append(t)
 
-    def _emit(self, a: Alert) -> None:
+    def _emit(self, a: Alert) -> bool:
+        """Записать и показать событие → показано ли оно (слабые признаки — только в журнал, как jobs.hide_weak)."""
+        if a.kind != "status" and a.severity < Severity.MEDIUM and not self.settings.show_weak:
+            log.info("Монитор, слабый признак не показан: %s — %s", a.title, a.path)
+            return False
         a.at = datetime.now().isoformat(timespec="seconds")
         if a.pid and not a.created:
             a.created = created(a.pid)
@@ -469,6 +473,7 @@ class Monitor:
             self.on_alert(a)
         except Exception:
             log.exception("Ошибка обработчика события монитора")
+        return True
 
     def _heartbeat(self) -> None:
         if self.etw and not self.etw.alive() and not self.stop_event.is_set():
@@ -871,8 +876,8 @@ class Monitor:
             a = Alert("autorun", f.severity if f else Severity.INFO,
                       f"Новая запись автозапуска: {e.category} — {e.name or '(по умолчанию)'}", e.target or e.location,
                       reasons, 0, actions, finding, notify=bool(f) or not row["ms"])
-            self._emit(a)
-            out.append(a)
+            if self._emit(a):
+                out.append(a)
         return out
 
 

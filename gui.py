@@ -847,6 +847,9 @@ class SettingsPage(QWidget):
         self.decoys = QCheckBox("Файлы-приманки в папках документов (скрытые «!avdecoy-do-not-touch.docx»: шифровальщик "
                                 "трогает их первыми)")
         self.decoys.setChecked(s.monitor_decoys)
+        self.weak = QCheckBox("Показывать слабые признаки (уровень «Низкий»: среди них бывают ложные тревоги на обычных "
+                              "программах)")
+        self.weak.setChecked(s.show_weak)
         self.full = QCheckBox("Скачать полный дамп MalwareBazaar заново (сотни МБ)")
         self.update_button = button("Обновить базы", self.update, primary=True)
         self.log = QPlainTextEdit()
@@ -870,6 +873,7 @@ class SettingsPage(QWidget):
         form.addRow("Монитор: ещё папки с документами\n(кроме «Документов», Рабочего стола,\nЗагрузок, Изображений, "
                     "Видео, Музыки):", folders)
         form.addRow("", self.decoys)
+        form.addRow("", self.weak)
         lay = QVBoxLayout(self)
         lay.addWidget(title("Настройки"))
         lay.addLayout(form)
@@ -889,14 +893,15 @@ class SettingsPage(QWidget):
         s.abusech_key, s.yara_package = self.key.text().strip(), self.yara.currentText()
         s.max_file_size_mb, s.workers = self.max_size.value(), self.workers.value()
         monitor = ([self.folders.item(i).text() for i in range(self.folders.count())], self.decoys.isChecked())
-        changed = monitor != (s.monitor_folders, s.monitor_decoys)
+        changed = monitor != (s.monitor_folders, s.monitor_decoys) or s.show_weak != self.weak.isChecked()
+        s.show_weak = self.weak.isChecked()
         decoys_off = s.monitor_decoys and not monitor[1]
         s.monitor_folders, s.monitor_decoys = monitor
         config.save_settings(self.win.data, s)
         if decoys_off:
             realtime.remove_decoys(realtime.watch_roots(s)[0])
         self.win.statusBar().showMessage(f"Настройки сохранены в {self.win.data / 'settings.json'}" + (
-            "; папки и приманки монитора — после его перезапуска" if changed and realtime.state(self.win.db) else ""),
+            "; монитор применит их после перезапуска" if changed and realtime.state(self.win.db) else ""),
             8000)
 
     def add_folder(self) -> None:

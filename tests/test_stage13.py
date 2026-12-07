@@ -315,6 +315,9 @@ def test_autorun_diff_reports_new_run_value(mon, tmp_path):
                          winreg.KEY_SET_VALUE)
     winreg.SetValueEx(key, name, 0, winreg.REG_SZ, f'"{exe}" --silent')
     try:
+        assert not [a for a in m.autorun_diff() if name in a.title]       # слабый признак — по умолчанию не показан
+        m.autorun_base = {k for k in m.autorun_base if name.lower() not in str(k)}
+        m.settings.show_weak = True
         alerts = m.autorun_diff()
     finally:
         winreg.DeleteValue(key, name)
