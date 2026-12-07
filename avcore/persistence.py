@@ -153,8 +153,8 @@ def _utf16z(data: bytes, off: int) -> str:
 def _idlist_path(data: bytes, pos: int, end: int) -> str:
     """Путь из списка элементов оболочки (Компьютер → том → папки → файл). Элемент другого рода (пространство
     имён приложения, сеть) — пути нет, ""."""
-    parts = []
-    while pos + 2 <= end:
+    parts, end = [], min(end, len(data))              # длина списка — из файла, файл бывает обрезан
+    while pos + 3 <= end:
         size = struct.unpack_from("<H", data, pos)[0]
         if size < 3:
             break

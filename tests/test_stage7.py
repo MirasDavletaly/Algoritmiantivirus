@@ -7,6 +7,8 @@
 import ctypes
 import glob
 import os
+import random
+import struct
 import subprocess
 import sys
 import winreg
@@ -103,6 +105,38 @@ def test_marvin32_and_log_replay(tmp_path):
     assert hive.replay(old, [bytes(b) for b in torn])[1] == 0
     with pytest.raises(hive.HiveError):
         hive.Hive(b"\0" * 8192)
+
+
+def test_corrupted_hive_raises_only_hive_error(tmp_path):
+    """Испорченный куст (диск выключенной системы, подменённый файл) — только HiveError: её ловят офлайн-режим и
+    cross-view и пишут «куст повреждён». Сырой struct.error или бесконечная рекурсия обрывали проверку."""
+    path = tmp_path / "t.hiv"
+    h = app_hive(path)
+    for i in range(50):
+        with winreg.CreateKey(h, rf"Run\K{i:02d}") as k:
+            winreg.SetValueEx(k, "Путь", 0, winreg.REG_SZ, "C:\\x\\" + "y" * i)
+    winreg.CloseKey(h)
+    good = path.read_bytes()
+    rnd = random.Random(7)
+    for _ in range(3000):
+        b = bytearray(good)
+        for _ in range(rnd.randint(1, 8)):
+            i = rnd.randrange(hive.BASE, len(b) - 4)
+            b[i:i + 4] = rnd.choice([b"\xff\xff\xff\x7f", b"\x00\x00\x01\x00", rnd.randbytes(4)])
+        try:
+            hv = hive.Hive(bytes(b))
+            for k in hv.subkeys("Run") or []:
+                hv.items(rf"Run\{k}")
+        except hive.HiveError:
+            pass
+    nk = hive.BASE + struct.unpack_from("<I", good, 0x24)[0] + 4
+    lst = struct.unpack_from("<I", good, nk + 28)[0]
+    b = bytearray(good)
+    b[hive.BASE + lst + 4:hive.BASE + lst + 12] = b"ri" + struct.pack("<HI", 1, lst)   # список ссылается сам на себя
+    with pytest.raises(hive.HiveError):
+        hive.Hive(bytes(b)).subkeys("")
+    with pytest.raises(hive.HiveError):
+        hive.replay(b"regf", [])
 
 
 def test_diff_hive_finds_hidden_key_and_value(tmp_path):

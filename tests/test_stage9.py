@@ -188,6 +188,12 @@ def test_lnk_with_environment_block(tmp_path):
     assert path.lower() == r"%windir%\system32\cmd.exe" and args == "/c echo 1"
     with pytest.raises(ValueError):
         persistence.parse_lnk(b"MZ" + b"\0" * 100)
+    data = (tmp_path / "a.lnk").read_bytes()
+    for n in range(0x4C, len(data)):          # обрезанный ярлык в автозагрузке не обрывает сбор автозапуска
+        try:
+            persistence.parse_lnk(data[:n])
+        except (ValueError, persistence.struct.error):   # их ловит Collector: «ярлык не прочитан»
+            pass
 
 
 def test_offline_scan_finds_autoruns_and_drivers(target, tmp_path):

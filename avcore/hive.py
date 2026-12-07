@@ -46,7 +46,7 @@ def replay(primary: bytes, logs: list[bytes]) -> tuple[bytes, int]:
     Вторичный номер последовательности в заголовке куста — номер первой записи, ещё не перенесённой в файл;
     записи применяются подряд с этого номера (из обоих журналов), каждая сверяется по двум хешам Marvin32.
     Старые и недописанные записи пропускаются — по номеру и хешу."""
-    if primary[:4] != b"regf":
+    if primary[:4] != b"regf" or len(primary) < BASE:
         raise HiveError("нет сигнатуры regf")
     seq = struct.unpack_from("<I", primary, 8)[0]
     entries = {}
@@ -88,6 +88,12 @@ class Hive:
         self.root = struct.unpack_from("<I", data, 0x24)[0]
         self._kids: dict[int, dict[str, tuple[str, int]]] = {}    # кэш подразделов: в Classes\CLSID их десятки тысяч
 
+    def _u(self, fmt: str, pos: int) -> tuple:
+        try:
+            return struct.unpack_from(fmt, self.data, pos)
+        except struct.error as e:                    # счётчик или размер в ячейке больше самого куста
+            raise HiveError(f"повреждённая ячейка: {e}") from None
+
     def _cell(self, off: int, sig: bytes = b"") -> int:
         pos = BASE + off + 4
         if off == M32 or pos + 4 > len(self.data) or (sig and self.data[pos:pos + 2] != sig):
@@ -98,26 +104,26 @@ class Hive:
         raw = self.data[pos:pos + length]
         return raw.decode("latin-1") if ascii_ else raw.decode("utf-16-le", "replace")
 
-    def _list(self, off: int) -> list[int]:
+    def _list(self, off: int, nested: bool = False) -> list[int]:
         pos = self._cell(off)
-        sig, n = self.data[pos:pos + 2], struct.unpack_from("<H", self.data, pos + 2)[0]
+        sig, n = self.data[pos:pos + 2], self._u("<H", pos + 2)[0]
         if sig in (b"lf", b"lh"):
-            return list(struct.unpack_from(f"<{2 * n}I", self.data, pos + 4)[::2])
+            return list(self._u(f"<{2 * n}I", pos + 4)[::2])
         if sig == b"li":
-            return list(struct.unpack_from(f"<{n}I", self.data, pos + 4))
-        if sig == b"ri":
-            return [x for sub in struct.unpack_from(f"<{n}I", self.data, pos + 4) for x in self._list(sub)]
+            return list(self._u(f"<{n}I", pos + 4))
+        if sig == b"ri" and not nested:              # ri ссылается только на lf/lh/li — иначе петля
+            return [x for sub in self._u(f"<{n}I", pos + 4) for x in self._list(sub, True)]
         raise HiveError(f"неизвестный список подразделов {sig!r}")
 
     def _children(self, nk: int) -> dict[str, tuple[str, int]]:
         """{имя в нижнем регистре: (имя, смещение nk)} подразделов (хранимых в файле, без временных volatile)."""
         kids = self._kids.get(nk)
         if kids is None:
-            count, lst = struct.unpack_from("<I4xI", self.data, self._cell(nk, b"nk") + 20)
+            count, lst = self._u("<I4xI", self._cell(nk, b"nk") + 20)
             kids = {}
             for off in self._list(lst) if count else []:
                 p = self._cell(off, b"nk")
-                flags, length = struct.unpack_from("<H", self.data, p + 2)[0], struct.unpack_from("<H", self.data, p + 72)[0]
+                flags, length = self._u("<H", p + 2)[0], self._u("<H", p + 72)[0]
                 name = self._name(p + 76, length, flags & 0x20)
                 kids[name.lower()] = (name, off)
             self._kids[nk] = kids
@@ -145,8 +151,8 @@ class Hive:
             return b""
         pos = self._cell(off)
         if size > SEGMENT and self.data[pos:pos + 2] == b"db":
-            n, lst = struct.unpack_from("<HI", self.data, pos + 2)
-            parts = struct.unpack_from(f"<{n}I", self.data, self._cell(lst))
+            n, lst = self._u("<HI", pos + 2)
+            parts = self._u(f"<{n}I", self._cell(lst))
             return b"".join(self.data[self._cell(s):self._cell(s) + SEGMENT] for s in parts)[:size]
         return self.data[pos:pos + size]
 
@@ -157,11 +163,11 @@ class Hive:
         if off is None:
             return None
         d = self.data
-        count, lst = struct.unpack_from("<II", d, self._cell(off, b"nk") + 36)
+        count, lst = self._u("<II", self._cell(off, b"nk") + 36)
         out = []
-        for vk in struct.unpack_from(f"<{count}I", d, self._cell(lst)) if count else ():
+        for vk in self._u(f"<{count}I", self._cell(lst)) if count else ():
             p = self._cell(vk, b"vk")
-            length, size, data_off, typ, flags = struct.unpack_from("<HIIIH", d, p + 2)
+            length, size, data_off, typ, flags = self._u("<HIIIH", p + 2)
             raw = self._raw(size, data_off)
             if typ in (REG_SZ, REG_EXPAND_SZ):
                 data = raw.decode("utf-16-le", "replace").split("\0")[0]
