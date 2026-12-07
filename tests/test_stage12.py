@@ -151,6 +151,27 @@ def test_report_actions_allow_and_manual(win, tmp_path):
     assert "Автоматически здесь делать нечего" in win.said[-1] and win.task is None
 
 
+def test_standard_abusech_key(tmp_path, monkeypatch):
+    """Свой ключ (настройки, ABUSECH_AUTH_KEY) важнее стандартного; стандартный — abusech.key рядом с программой.
+    Обновление баз берёт ключ отсюда."""
+    std = tmp_path / "abusech.key"
+    monkeypatch.setattr(config, "builtin_key_file", lambda: std)
+    monkeypatch.delenv("ABUSECH_AUTH_KEY", raising=False)
+    s = config.Settings()
+    assert config.abusech_key(s) == ""
+    std.write_text("std-key\r\n", encoding="ascii")
+    assert config.abusech_key(s) == "std-key"
+    used = []
+    monkeypatch.setattr(jobs.updater, "update_hashes", lambda db, key, data, force_full: used.append(key) or
+                        {"file": "recent.csv", "records": 0, "added": 0, "total": 0})
+    monkeypatch.setattr(jobs.updater, "update_certs", lambda db, key, data: 0)
+    assert jobs.update(None, tmp_path, s, only="hashes") and used == ["std-key"]
+    monkeypatch.setenv("ABUSECH_AUTH_KEY", "env-key")
+    assert config.abusech_key(s) == "env-key"
+    s.abusech_key = "own-key"
+    assert config.abusech_key(s) == "own-key"
+
+
 def test_settings_save_and_update_thread(win, monkeypatch):
     sp = win.settings_page
     sp.key.setText(" key123 ")

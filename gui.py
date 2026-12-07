@@ -1103,7 +1103,8 @@ class SettingsPage(QWidget):
         s = win.settings
         self.key = QLineEdit(s.abusech_key)
         self.key.setEchoMode(QLineEdit.EchoMode.Password)
-        self.key.setPlaceholderText("Необязательно: Auth-Key с auth.abuse.ch для MalwareBazaar и ThreatFox")
+        self.key.setPlaceholderText("Пусто — стандартный ключ программы" if config.builtin_key() else
+                                    "Необязательно: Auth-Key с auth.abuse.ch для MalwareBazaar и ThreatFox")
         show = QCheckBox("показать")
         show.toggled.connect(lambda on: self.key.setEchoMode(QLineEdit.EchoMode.Normal if on else
                                                              QLineEdit.EchoMode.Password))

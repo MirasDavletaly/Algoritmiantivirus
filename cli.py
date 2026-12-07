@@ -414,7 +414,8 @@ def cmd_info(args, data: Path, settings: config.Settings, db: Database) -> int:
     print(f"YARA:                версия {engine.version}, файлы: {', '.join(engine.files) or 'нет'}")
     for ns, err in engine.broken:
         print(f"  пропущен {ns}: {err}")
-    print(f"Ключ abuse.ch:       {'задан' if settings.abusech_key or os.environ.get('ABUSECH_AUTH_KEY') else 'не задан'}")
+    own = settings.abusech_key or os.environ.get("ABUSECH_AUTH_KEY")
+    print(f"Ключ abuse.ch:       {'свой' if own else 'стандартный' if config.builtin_key() else 'не задан'}")
     return 0
 
 

@@ -145,7 +145,7 @@ pip install -e .[dev]
 
 | Команда | Что делает |
 |---|---|
-| `avscan update --key КЛЮЧ` | скачать правила YARA Forge, хеши MalwareBazaar, блок-лист сертификатов и список LOLDrivers; ключ сохраняется |
+| `avscan update [--key КЛЮЧ]` | скачать правила YARA Forge, хеши MalwareBazaar, блок-лист сертификатов и список LOLDrivers; свой ключ сохраняется |
 | `avscan update` | обновить (полный дамп хешей — раз в сутки, между ними — свежие за 48 ч) |
 | `avscan update --only loldrivers` | только список драйверов LOLDrivers (ключ не нужен; также `--only yara`, `--only hashes`, `--only network`) |
 | `avscan update --only network` | сетевые блок-листы: ThreatFox (с ключом) и Spamhaus DROP (без ключа, не чаще раза в сутки) |
@@ -180,9 +180,13 @@ pip install -e .[dev]
 Без `avscan` в PATH: `python cli.py …`. Запускайте **от администратора**, иначе системные папки
 и чужие профили попадут в «не удалось проверить».
 
-**Ключ abuse.ch** (бесплатно, нужен для базы хешей и ThreatFox): зарегистрируйтесь на https://auth.abuse.ch/,
-скопируйте Auth-Key, выполните `avscan update --key КЛЮЧ`. Без ключа работают YARA-правила, список LOLDrivers,
-Spamhaus DROP и встроенный EICAR.
+**Ключ abuse.ch** (нужен для базы хешей и ThreatFox). В собранной программе есть стандартный ключ — достаточно
+`avscan update` или кнопки «Обновить базы». Свой ключ (бесплатно: https://auth.abuse.ch/ → Auth-Key) — `avscan update
+--key КЛЮЧ` или поле в «Настройках»; он важнее стандартного. Стандартный ключ при сборке берётся из
+`%USERPROFILE%\AntivirusBuild\abusech.key` (в репозитории его нет — история git, OneDrive) и кладётся рядом с .exe;
+из исходников — тот же файл. Его может прочитать любой, у кого есть программа, а лимиты abuse.ch (полный дамп — 4
+раза в сутки на аккаунт) общие для всех установок: программа берёт полный дамп раз в сутки, между — свежие 48 часов.
+Без ключа работают YARA-правила, список LOLDrivers, Spamhaus DROP и встроенный EICAR.
 
 ## Сборка в .exe, установка, запуск от администратора
 
@@ -235,7 +239,7 @@ Antivirus\
 
 ```powershell
 & "$env:USERPROFILE\AntivirusBuild\dist\Antivirus\avscan.exe" install
-& "C:\Program Files\Antivirus\avscan.exe" update --key КЛЮЧ     # базы (ключ abuse.ch — см. выше)
+& "C:\Program Files\Antivirus\avscan.exe" update               # базы (стандартный ключ abuse.ch — см. выше)
 ```
 
 `install` делает:

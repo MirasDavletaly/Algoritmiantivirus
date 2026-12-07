@@ -62,8 +62,8 @@ def prepare(data: Path, db: Database) -> tuple[YaraEngine, list[str], bool]:
     elif not enable_privilege("SeBackupPrivilege"):
         warnings.append("Не удалось включить SeBackupPrivilege: папки с запрещающими правами не будут прочитаны.")
     if not db.get_meta("mb_full_at"):
-        warnings.append("База хешей MalwareBazaar не загружена — обновите базы с ключом abuse.ch (в окне: «Настройки», "
-                        "в консоли: avscan update --key КЛЮЧ)")
+        warnings.append("База хешей MalwareBazaar не загружена — обновите базы (в окне: «Обновить базы», "
+                        "в консоли: avscan update)")
     if not db.driver_count():
         warnings.append("Список уязвимых и вредоносных драйверов LOLDrivers не загружен — обновите базы (avscan update)")
     if not db.net_count():
@@ -287,7 +287,7 @@ def update(db: Database, data: Path, settings: config.Settings, only: str | None
            say: Callable[[str, bool], None] = lambda text, ok: None) -> bool:
     """Обновить базы (only — один источник: hashes, yara, loldrivers, network). say(строка, успех) — о каждом
     источнике. → все ли обновились."""
-    key = settings.abusech_key or os.environ.get("ABUSECH_AUTH_KEY", "")
+    key = config.abusech_key(settings)
     ok = True
 
     def step(name: str, fn: Callable[[], str]) -> None:

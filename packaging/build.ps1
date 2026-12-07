@@ -10,6 +10,8 @@
   <Out>\Antivirus-Setup.exe (packaging\setup.iss): двойной щелчок → UAC → avscan.exe install.
   Права администратора для сборки не нужны. По умолчанию сборка идёт вне OneDrive: синхронизация тысяч мелких
   файлов замедляет её и может держать файлы занятыми.
+  Стандартный ключ abuse.ch (если пользователь не задал свой) берётся из <Out>\abusech.key и кладётся рядом с .exe.
+  В репозитории его нет: он попал бы в историю git и в OneDrive. Нет файла — программа без стандартного ключа.
 
 .EXAMPLE
   .\packaging\build.ps1
@@ -44,12 +46,16 @@ $env:AV_ICON = $icon
 if ($LASTEXITCODE) { throw "Сборка PyInstaller не удалась (код $LASTEXITCODE)" }
 
 $app = Join-Path $dist "Antivirus"
+$key = Join-Path $Out "abusech.key"
+if (Test-Path $key) { Copy-Item $key (Join-Path $app "abusech.key") -Force -ErrorAction Stop }
+else { Write-Host "Нет $key — программа собирается без стандартного ключа abuse.ch" }
 # Проверка сборки: avscan.exe запускается, видит встроенные правила и базу (отдельная папка данных — не трогать
 # настоящую %ProgramData%\Antivirus)
 $smoke = Join-Path $work "smoke-data"
 $info = & (Join-Path $app "avscan.exe") --data-dir $smoke info
 if ($LASTEXITCODE) { throw "avscan.exe info завершился с кодом $LASTEXITCODE" }
 if (-not ($info -match "eicar")) { throw "В собранной программе нет встроенных правил (rules\eicar.yar):`n$($info -join "`n")" }
+if ((Test-Path $key) -and -not ($info -match "Ключ abuse.ch:\s+стандартный")) { throw "Собранная программа не видит abusech.key" }
 
 if (-not $Iscc) {
     $Iscc = "HKLM:\SOFTWARE\WOW6432Node\Microsoft\Windows\CurrentVersion\Uninstall\Inno Setup 6_is1",

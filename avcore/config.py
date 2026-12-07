@@ -46,6 +46,26 @@ def load_settings(directory: Path) -> Settings:
     return Settings(**{k: v for k, v in raw.items() if k in known})
 
 
+def builtin_key_file() -> Path:
+    """Стандартный ключ abuse.ch: в собранной программе — abusech.key рядом с .exe (его кладёт packaging\\build.ps1),
+    из исходников — тот же файл в папке сборки. В репозитории ключа нет: иначе он попал бы в историю git и в OneDrive."""
+    if getattr(sys, "frozen", False):
+        return Path(sys.executable).with_name("abusech.key")
+    return Path.home() / "AntivirusBuild" / "abusech.key"
+
+
+def builtin_key() -> str:
+    try:
+        return builtin_key_file().read_text(encoding="ascii").strip()
+    except (OSError, UnicodeDecodeError):
+        return ""
+
+
+def abusech_key(settings: Settings) -> str:
+    """Свой ключ из настроек или ABUSECH_AUTH_KEY, иначе стандартный."""
+    return settings.abusech_key or os.environ.get("ABUSECH_AUTH_KEY", "") or builtin_key()
+
+
 def save_settings(directory: Path, settings: Settings) -> None:
     path = directory / "settings.json"
     tmp = path.with_suffix(".tmp")
