@@ -422,7 +422,7 @@ def test_monitor_page_events_and_cure(win, tmp_path):
     assert w.db.ev_list()[1]["state"] == "обезврежено"
     page.table.selectRow(0)
     assert not page.acts["seen"].isEnabled()                              # служебное событие
-    assert "Монитор" in [n for n, _ in w.pages]
+    assert "Защита" in [n for n, _ in w.pages]
 
 
 def test_host_window_decision_resumes_process(win, monkeypatch):
@@ -459,7 +459,7 @@ def test_tray_icons_and_status(win):
     w.monitor_page.refresh()
     assert not w.monitor_page.on_button.isEnabled() and not w.monitor_page.off_button.isEnabled()
     w.overview.refresh_monitor()
-    assert "работает" in w.overview.monitor.text()
+    assert "Работает в ограниченном режиме" in w.overview.monitor.text()
 
 
 def test_settings_monitor_folders(win, tmp_path):

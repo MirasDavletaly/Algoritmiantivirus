@@ -49,7 +49,7 @@ def victim(tmp_path, win):
 
 
 def test_window_pages(win):
-    assert [n for n, _ in win.pages] == ["Обзор", "Проверка", "Находки", "Карантин", "Монитор", "Настройки"]
+    assert [n for n, _ in win.pages] == ["Главная", "Проверка", "Угрозы", "Карантин", "Защита", "Настройки"]
     assert win.nav.count() == win.stack.count() == 6
     assert "Проверок ещё не было" in win.overview.headline.text()
     labels = [win.overview.bases.itemAt(i, gui.QFormLayout.ItemRole.LabelRole).widget().text()
@@ -78,7 +78,7 @@ def test_scan_cure_restore_allow(win, tmp_path):
     assert fp.table.item(0, 0).text() == "Критично" and fp.table.item(0, 4).text() == str(bad)
     fp.table.selectRow(0)
     assert "Test.Harmless" in fp.detail.toPlainText() and "Почему это подозрительно" in fp.detail.toPlainText()
-    assert "находок 1" in win.overview.headline.text()
+    assert "Найдено угроз: 1" in win.overview.headline.text() and win.nav.item(2).data(gui.design.BADGE) == 1
 
     fp.cure()
     assert "в карантин: " + str(bad) in win.said[-1]
@@ -98,7 +98,7 @@ def test_scan_cure_restore_allow(win, tmp_path):
 
     win.scan_page.start("scan")
     wait(win)
-    assert fp.findings == [] and "угроз не найдено" in win.overview.headline.text()
+    assert fp.findings == [] and "Угроз не найдено" in win.overview.headline.text()
 
 
 def test_restore_conflict_asks_overwrite(win, tmp_path):
@@ -122,7 +122,7 @@ def test_cancel_marks_interrupted(win, tmp_path):
     win.scan_page.cancel()
     wait(win)
     assert "ПРЕРВАНО" in win.scan_page.log.toPlainText()
-    assert "(прервана)" in win.findings_page.summary.text()
+    assert "прервана" in win.findings_page.summary.text() and "(прервана)" in win.findings_page.report.currentText()
 
 
 def test_report_actions_allow_and_manual(win, tmp_path):

@@ -1,9 +1,11 @@
-"""Антивирус — графический интерфейс (PySide6): обзор, проверки, находки и лечение, карантин, монитор, настройки.
+"""Антивирус — графический интерфейс (PySide6): главная, проверка, угрозы и лечение, карантин, защита в реальном
+времени, настройки.
 
 Логика та же, что у avscan (cli.py): проверки — avcore.jobs, лечение — avcore.quarantine, монитор —
 avcore.realtime. Долгие операции (проверка, обновление баз, точка восстановления) идут в отдельном потоке, окно не
 замирает. Ничего не меняется без подтверждения: перед лечением — список действий и точка восстановления, всё можно
-вернуть из карантина.
+вернуть из карантина. Оформление — design.py: светлая или тёмная тема, как в Windows; главное на виду, подробности —
+по щелчку.
 
 С --tray — монитор в реальном времени со значком в трее (так его запускает задача планировщика при входе); окно
 открывается из меню значка, закрытие окна его только прячет.
@@ -21,24 +23,25 @@ import threading
 from datetime import datetime
 from pathlib import Path
 
-from PySide6.QtCore import QObject, QPointF, Qt, QThread, QTimer, QUrl, Signal
-from PySide6.QtGui import QAction, QColor, QDesktopServices, QIcon, QPainter, QPainterPath, QPen, QPixmap, QPolygonF
-from PySide6.QtWidgets import (QAbstractItemView, QApplication, QCheckBox, QComboBox, QFileDialog, QFormLayout,
-                               QHBoxLayout, QHeaderView, QLabel, QLineEdit, QListWidget, QMainWindow, QMenu,
-                               QMessageBox, QPlainTextEdit, QProgressBar, QPushButton, QSpinBox, QSplitter,
-                               QStackedWidget, QSystemTrayIcon, QTableWidget, QTableWidgetItem, QTextBrowser,
-                               QVBoxLayout, QWidget)
+from PySide6.QtCore import QObject, Qt, QThread, QTimer, QUrl, Signal
+from PySide6.QtGui import QAction, QDesktopServices, QIcon, QPixmap
+from PySide6.QtWidgets import (QAbstractItemView, QApplication, QButtonGroup, QCheckBox, QFileDialog,
+                               QFormLayout, QFrame, QHBoxLayout, QHeaderView, QLabel, QLayout, QLineEdit, QListWidget,
+                               QListWidgetItem, QMainWindow, QMenu, QMessageBox, QPlainTextEdit, QProgressBar,
+                               QPushButton, QScrollArea, QSizePolicy, QSplitter, QStackedWidget,
+                               QSystemTrayIcon, QTableWidget, QTableWidgetItem, QTextBrowser, QVBoxLayout, QWidget)
 
+import design
 from avcore import config, files, jobs, quarantine, realtime, report, restorepoint, updater
 from avcore.db import Database
 from avcore.models import SEVERITY_RU, Severity
 from avcore.winapi import is_admin
+from design import T, Disclosure, EmptyState, card, label, styled
 
 log = logging.getLogger("avgui")
 PROFILE = {**jobs.KINDS, "offline": "Офлайн-проверка"}
 MODULE = {"files": "Файлы", "autoruns": "Автозапуск", "processes": "Процессы", "memory": "Память",
           "drivers": "Драйверы", "crossview": "Скрытое", "rootkit": "Скрытое", "boot": "Загрузка", "network": "Сеть"}
-SEV_COLOR = {"CRITICAL": "#b71c1c", "HIGH": "#d32f2f", "MEDIUM": "#e65100", "LOW": "#b8860b", "INFO": "#607d8b"}
 SHOWN = 15            # сколько строк списка показывать в окне подтверждения
 TRAY = {"full": ("#2e7d32", "защита включена"),
         "limited": ("#f9a825", "защита включена, но ограниченно: без прав администратора"),
@@ -46,24 +49,24 @@ TRAY = {"full": ("#2e7d32", "защита включена"),
         "off": ("#78909c", "защита в реальном времени выключена")}
 KIND_RU = {"file": "Новый файл", "ransomware": "Шифровальщик", "process": "Процесс", "autorun": "Автозапуск",
            "status": "Монитор"}
-STYLE = """
-QListWidget#nav { background: #1f2933; color: #cbd2d9; border: none; font-size: 15px; padding-top: 16px; outline: 0; }
-QListWidget#nav::item { padding: 11px 20px; }
-QListWidget#nav::item:selected { background: #2f6fdb; color: white; }
-QLabel#title { font-size: 22px; font-weight: 600; margin-bottom: 4px; }
-QLabel#headline { font-size: 16px; padding: 14px 16px; border-radius: 6px; }
-QLabel#headline[state="clean"] { background: #e3f4e8; color: #1b5e20; }
-QLabel#headline[state="threats"] { background: #fde7e7; color: #8e1b1b; }
-QLabel#headline[state="none"] { background: #eef2f7; color: #334e68; }
-QLabel#headline[state="warn"] { background: #fff4e0; color: #7a4a00; }
-QLabel#muted { color: #627d98; }
-QTableWidget { selection-background-color: #cfe0fb; selection-color: #102a43; }
-QPushButton { padding: 6px 14px; }
-QPushButton#primary { background: #2f6fdb; color: white; border: none; border-radius: 4px; padding: 8px 18px;
-                      font-weight: 600; }
-QPushButton#primary:hover { background: #255fc0; }
-QPushButton#primary:disabled { background: #a8c0e8; }
-"""
+SCAN_CARDS = [("quick", "Быстрая", "Рекомендуется", "Автозапуск, процессы и память, драйверы, загрузочные области, "
+               "сеть и папки, где обычно прячутся угрозы. Несколько минут."),
+              ("full", "Полная", "", "Все диски целиком, всё из быстрой и поиск скрытого. Может занять час и больше."),
+              ("scan", "Файлы и папки", "", "Только то, что вы выберете.")]
+KIND_HINT = {
+    "autoruns": "Всё, что запускается вместе с Windows: службы, задачи планировщика, записи реестра, папки "
+                "автозагрузки.",
+    "memory": "Запущенные процессы и их память — в том числе угрозы, у которых нет файла на диске.",
+    "drivers": "Драйверы ядра, среди них — уязвимые, которыми пользуются злоумышленники.",
+    "rootkit": "Сравнение того, что показывает Windows, с тем, что есть на самом деле: скрытые процессы, перехваты, "
+               "службы, задачи, файлы и записи реестра.",
+    "boot": "Загрузочные области дисков (MBR, GPT, VBR), раздел EFI и записи загрузки UEFI.",
+    "network": "Соединения, открытые порты, файл hosts, DNS и прокси — связь с известными вредоносными адресами.",
+    "offline": "Windows, которая сейчас не запущена: диск другого компьютера, подключённый к этому, или вторая "
+               "установленная система. Её руткит не работает и ничего не скроет. С загрузочной флешки WinPE эта "
+               "проверка запускается из консольного меню.",
+}
+STATE_LOOK = {"clean": ("safe", "check"), "threats": ("danger", "!"), "warn": ("warn", "!"), "none": ("accent", None)}
 
 
 # ---------- общие мелочи
@@ -81,51 +84,99 @@ def listing(lines: list[str]) -> str:
 
 
 def title(text: str) -> QLabel:
-    label = QLabel(text)
-    label.setObjectName("title")
-    return label
+    return label(text, "title")
 
 
-def button(text: str, slot, primary: bool = False) -> QPushButton:
+def button(text: str, slot, primary: bool = False, kind: str | None = None) -> QPushButton:
+    """Кнопка; kind — "link" (как ссылка) или "danger" (необратимое). Фокус — только с клавиатуры (Tab), чтобы
+    рамка фокуса была видна при работе с клавиатуры и не оставалась после щелчка мышью."""
     b = QPushButton(text)
     b.clicked.connect(slot)
-    if primary:
-        b.setObjectName("primary")
+    if primary or kind:
+        b.setObjectName("primary" if primary else kind)
+    b.setFocusPolicy(Qt.FocusPolicy.TabFocus)
+    if kind == "link":
+        b.setCursor(Qt.CursorShape.PointingHandCursor)
     return b
 
 
-def row(*widgets) -> QHBoxLayout:
+def row(*widgets, stretch: bool = True) -> QHBoxLayout:
     lay = QHBoxLayout()
+    lay.setSpacing(8)
     for w in widgets:
-        lay.addWidget(w)
-    lay.addStretch(1)
+        if w is None:
+            lay.addStretch(1)
+        else:
+            lay.addWidget(w)
+    if stretch:
+        lay.addStretch(1)
     return lay
+
+
+def column(*items, margins: int = 0, spacing: int = 8) -> QWidget:
+    """Виджет со столбцом виджетов и раскладок (для раскрывающихся блоков и вкладышей)."""
+    w = QWidget()
+    lay = QVBoxLayout(w)
+    lay.setContentsMargins(margins, margins, margins, margins)
+    lay.setSpacing(spacing)
+    for it in items:
+        lay.addLayout(it) if isinstance(it, QLayout) else lay.addWidget(it)
+    return w
+
+
+def page_layout(page: QWidget) -> QVBoxLayout:
+    lay = QVBoxLayout(page)
+    lay.setContentsMargins(36, 28, 36, 20)
+    lay.setSpacing(14)
+    return lay
+
+
+def scroll_page(page: QWidget, max_width: int | None = None) -> tuple[QVBoxLayout, QVBoxLayout]:
+    """Страница с прокруткой (раскрытые подробности не сжимают её) → (раскладка содержимого, внешняя раскладка)."""
+    inner = QWidget()
+    if max_width:
+        inner.setMaximumWidth(max_width)
+    lay = page_layout(inner)
+    scroll = QScrollArea()
+    scroll.setObjectName("plain")
+    scroll.setWidgetResizable(True)
+    scroll.setFrameShape(QFrame.Shape.NoFrame)
+    scroll.setWidget(inner)
+    outer = QVBoxLayout(page)
+    outer.setContentsMargins(0, 0, 0, 0)
+    outer.setSpacing(0)
+    outer.addWidget(scroll, 1)
+    return lay, outer
 
 
 def table(heads: list[str]) -> QTableWidget:
     t = QTableWidget(0, len(heads))
     t.setHorizontalHeaderLabels(heads)
     t.verticalHeader().hide()
+    t.verticalHeader().setDefaultSectionSize(40)
+    t.setShowGrid(False)
     t.setSelectionBehavior(QAbstractItemView.SelectionBehavior.SelectRows)
     t.setEditTriggers(QAbstractItemView.EditTrigger.NoEditTriggers)
     t.setWordWrap(False)
-    t.horizontalHeader().setSectionResizeMode(QHeaderView.ResizeMode.ResizeToContents)
-    t.horizontalHeader().setStretchLastSection(True)
+    t.setTextElideMode(Qt.TextElideMode.ElideMiddle)
+    head = t.horizontalHeader()
+    head.setDefaultAlignment(Qt.AlignmentFlag.AlignLeft | Qt.AlignmentFlag.AlignVCenter)
+    head.setHighlightSections(False)
+    head.setSectionResizeMode(QHeaderView.ResizeMode.ResizeToContents)
+    head.setStretchLastSection(True)
     return t
 
 
-def fill(t: QTableWidget, rows: list[list[str]], colors: list[str | None] | None = None) -> None:
+def fill(t: QTableWidget, rows: list[list[str]], sevs: list[str | None] | None = None, col: int = 0) -> None:
+    """Строки таблицы; sevs — имена уровней для колонки col (её рисует design.ChipDelegate)."""
     t.setRowCount(0)
     t.setRowCount(len(rows))
     for i, values in enumerate(rows):
         for j, v in enumerate(values):
             item = QTableWidgetItem(v)
             item.setToolTip(v)
-            if j == 0 and colors and colors[i]:
-                item.setForeground(QColor(colors[i]))
-                font = item.font()
-                font.setBold(True)
-                item.setFont(font)
+            if j == col and sevs and sevs[i]:
+                item.setData(Qt.ItemDataRole.UserRole, sevs[i])
             t.setItem(i, j, item)
 
 
@@ -138,10 +189,13 @@ def reports(data: Path) -> list[Path]:
     return sorted((data / "reports").glob("scan-*.json"), key=lambda p: p.stat().st_mtime, reverse=True)
 
 
+def started_at(d: dict) -> str:
+    return datetime.fromisoformat(d["started"]).strftime("%d.%m.%Y %H:%M") if d.get("started") else "?"
+
+
 def report_label(d: dict) -> str:
-    started = datetime.fromisoformat(d["started"]).strftime("%d.%m.%Y %H:%M") if d.get("started") else "?"
     n = len(d.get("findings", []))
-    return (f"{started} — {PROFILE.get(d.get('profile'), d.get('profile'))} — "
+    return (f"{started_at(d)} — {PROFILE.get(d.get('profile'), d.get('profile'))} — "
             + (f"находок {n}" if n else "угроз не найдено") + (" (прервана)" if d.get("interrupted") else ""))
 
 
@@ -149,19 +203,45 @@ def fmt(v) -> str:
     return v if isinstance(v, str) else json.dumps(v, ensure_ascii=False)
 
 
-def detail_html(f: dict) -> str:
-    e = html.escape
-    sev = f["severity"]
+def local_time(v) -> datetime | None:
+    """Отметка времени из базы (ISO, с поясом или без) → местное время без пояса; не дата → None."""
+    try:
+        d = datetime.fromisoformat(str(v))
+    except ValueError:
+        return None
+    return d.astimezone().replace(tzinfo=None) if d.tzinfo else d
+
+
+def chip_html(severity: str) -> str:
+    fg, bg = design.chip(severity)
+    return (f"<span style='background:{bg};color:{fg};font-weight:600'>&nbsp;"
+            f"{html.escape(SEVERITY_RU[Severity[severity]])}&nbsp;</span>")
+
+
+def detail_html(f: dict, tech: bool = False) -> str:
+    """Находка простыми словами: что это и что делать, почему подозрительно; технические сведения — по ссылке."""
+    e, muted = html.escape, T["muted"]
     action = ("рекомендуется карантин: «Обезвредить…» покажет, что будет сделано, и спросит подтверждение; всё можно "
               "вернуть на странице «Карантин»." if f["action"] == "quarantine" else
               "проверьте сами — это может быть обычная программа. Если это угроза — «Обезвредить…» (запись "
               "автозапуска будет отключена), если ложное срабатывание — «Разрешить файл».")
-    ev = "".join(f"<tr><td style='color:#627d98;padding-right:12px'>{e(str(k))}</td><td>{e(fmt(v)[:600])}</td></tr>"
+    ev = "".join(f"<tr><td style='color:{muted};padding:2px 14px 2px 0'>{e(str(k))}</td><td>{e(fmt(v)[:600])}</td></tr>"
                  for k, v in f.get("evidence", {}).items())
-    return (f"<h3 style='color:{SEV_COLOR.get(sev, '#000')}'>{e(SEVERITY_RU[Severity[sev]])}, уверенность "
-            f"{f['confidence']}% — {e(f['title'])}</h3><p><code>{e(f['path'])}</code></p>"
+    more = ""
+    if ev:
+        more = (f"<p><a href='#tech'>{'Скрыть' if tech else 'Показать'} технические сведения</a></p>"
+                + (f"<table>{ev}</table>" if tech else ""))
+    return (f"<p>{chip_html(f['severity'])}&nbsp; <span style='color:{muted}'>уверенность {f['confidence']}% · "
+            f"{e(MODULE.get(f['module'], f['module']))}</span></p>"
+            f"<p style='font-size:18px;font-weight:600;margin:6px 0 2px 0'>{e(f['title'])}</p>"
+            f"<p style='font-family:\"{design.family('mono')}\";color:{muted}'>{e(f['path'])}</p>"
+            f"<p><b>Что делать:</b> {e(action)}</p>"
             f"<p><b>Почему это подозрительно:</b></p><ul>{''.join(f'<li>{e(r)}</li>' for r in f['reasons'])}</ul>"
-            f"<p><b>Что делать:</b> {e(action)}</p>" + (f"<p><b>Сведения</b></p><table>{ev}</table>" if ev else ""))
+            + more)
+
+
+def hint_html(text: str) -> str:
+    return f"<p style='color:{T['muted']}'>{html.escape(text)}</p>"
 
 
 def elevate(data: Path, *extra: str) -> bool:
@@ -174,30 +254,16 @@ def elevate(data: Path, *extra: str) -> bool:
 def shield_icon(state: str, size: int = 64) -> QIcon:
     """Значок монитора: щит цвета состояния (TRAY), с галочкой, когда защита работает, с «!» — когда ждёт решения.
     Рисуется в координатах 64×64 и масштабируется (значок .exe — packaging/make_icon.py)."""
-    pm = QPixmap(size, size)
-    pm.fill(Qt.GlobalColor.transparent)
-    p = QPainter(pm)
-    p.setRenderHint(QPainter.RenderHint.Antialiasing)
-    p.scale(size / 64, size / 64)
-    shield = QPainterPath()
-    shield.moveTo(32, 3)
-    shield.lineTo(58, 12)
-    shield.cubicTo(58, 38, 48, 52, 32, 61)
-    shield.cubicTo(16, 52, 6, 38, 6, 12)
-    shield.closeSubpath()
-    p.fillPath(shield, QColor(TRAY[state][0]))
-    p.setPen(QPen(QColor("white"), 7, Qt.PenStyle.SolidLine, Qt.PenCapStyle.RoundCap, Qt.PenJoinStyle.RoundJoin))
-    if state == "alert":
-        p.drawLine(32, 16, 32, 36)
-        p.drawPoint(32, 48)
-    elif state != "off":
-        p.drawPolyline(QPolygonF([QPointF(19, 32), QPointF(28, 41), QPointF(45, 23)]))
-    p.end()
-    return QIcon(pm)
+    return QIcon(design.shield_pixmap(TRAY[state][0], {"alert": "!", "off": None}.get(state, "check"), size))
+
+
+def state_shield(state: str, size: int, widget: QWidget) -> QPixmap:
+    color, mark = STATE_LOOK[state]
+    return design.shield_pixmap(T[color], mark, size, widget.devicePixelRatioF(), T["ink"])
 
 
 def event_html(a: realtime.Alert) -> str:
-    e = html.escape
+    e, muted = html.escape, T["muted"]
     sev = Severity(a.severity)
     hint = {"kill": "«Завершить процесс» — если вы его не запускали", "resume": "«Возобновить — это я» — если это вы "
             "(например, шифруете архив или пакетно обрабатываете фото)", "suspend": "«Приостановить» — остановить "
@@ -205,9 +271,10 @@ def event_html(a: realtime.Alert) -> str:
             "план и спросит)", "disable": "«Обезвредить…» — отключить запись автозапуска (покажет план и спросит)",
             "allow": "«Разрешить файл» — если это ложное срабатывание"}
     todo = [hint[x] for x in a.actions if x in hint]
-    return (f"<h3 style='color:{SEV_COLOR.get(sev.name, '#000')}'>{e(a.title)}</h3>"
-            f"<p style='color:#627d98'>{e(a.at.replace('T', ' '))} · {e(SEVERITY_RU[sev])} · {e(a.state)}</p>"
-            + (f"<p><code>{e(a.path)}</code></p>" if a.path else "")
+    return (f"<p>{chip_html(sev.name)}&nbsp; <span style='color:{muted}'>{e(KIND_RU.get(a.kind, a.kind))} · "
+            f"{e(a.at.replace('T', ' '))} · {e(a.state)}</span></p>"
+            f"<p style='font-size:18px;font-weight:600;margin:6px 0 2px 0'>{e(a.title)}</p>"
+            + (f"<p style='font-family:\"{design.family('mono')}\";color:{muted}'>{e(a.path)}</p>" if a.path else "")
             + f"<ul>{''.join(f'<li>{e(r)}</li>' for r in a.reasons)}</ul>"
             + (f"<p><b>Что можно сделать:</b></p><ul>{''.join(f'<li>{e(t)}</li>' for t in todo)}</ul>" if todo else ""))
 
@@ -282,130 +349,255 @@ class Task(QThread):
 # ---------- страницы
 
 class Overview(QWidget):
+    """Главная: итог последней проверки крупно и одно главное действие; защита, базы и карантин — карточками."""
+
     def __init__(self, win: "MainWindow"):
         super().__init__()
         self.win = win
-        self.headline = QLabel()
-        self.headline.setObjectName("headline")
-        self.headline.setWordWrap(True)
-        self.access = QLabel()
-        self.access.setWordWrap(True)
-        self.elevate = button("Перезапустить от имени администратора", win.relaunch_admin)
-        self.bases = QFormLayout()
+        self.hero, hero = card("hero", (32, 28, 32, 28))
+        self.shield = QLabel()
+        self.headline = label("", "heroTitle", wrap=True)
+        self.when = label("", "muted", wrap=True)
+        self.to_threats = button("Показать угрозы", lambda: win.go(win.findings_page), primary=True)
         self.actions = [button("Быстрая проверка", lambda: win.scan_page.start("quick"), primary=True),
                         button("Полная проверка", lambda: win.scan_page.start("full")),
                         button("Обновить базы", win.settings_page.update)]
-        self.monitor = QLabel()
-        lay = QVBoxLayout(self)
-        lay.addWidget(title("Обзор"))
-        lay.addWidget(self.headline)
-        lay.addLayout(row(*self.actions))
-        lay.addSpacing(10)
-        lay.addLayout(row(self.monitor, button("Монитор…", lambda: win.go(win.monitor_page))))
-        lay.addSpacing(6)
-        lay.addWidget(self.access)
-        lay.addLayout(row(self.elevate))
-        lay.addSpacing(10)
-        lay.addWidget(QLabel("<b>Базы</b>"))
-        lay.addLayout(self.bases)
+        text = QVBoxLayout()
+        text.setSpacing(6)
+        text.addWidget(self.headline)
+        text.addWidget(self.when)
+        text.addSpacing(14)
+        text.addLayout(row(self.to_threats, *self.actions[:2]))
+        top = QHBoxLayout()
+        top.setSpacing(28)
+        top.addWidget(self.shield, 0, Qt.AlignmentFlag.AlignTop)
+        top.addLayout(text, 1)
+        hero.addLayout(top)
+
+        self.banner, ban = card("banner", (16, 12, 16, 12))
+        self.access = label("", wrap=True)
+        self.elevate = button("Перезапустить от имени администратора", win.relaunch_admin)
+        ban.addLayout(row(label(design.GLYPH["info"], "glyph"), self.access, self.elevate, stretch=False))
+        self.access.setSizePolicy(QSizePolicy.Policy.Expanding, QSizePolicy.Policy.Preferred)
+
+        prot, pl = card()
+        self.monitor = label("", wrap=True)
+        self.monitor_on = button("Включить", win.start_monitor)
+        for w in (label("Защита в реальном времени", "section"), self.monitor):
+            pl.addWidget(w)
+        pl.addStretch(1)
+        pl.addLayout(row(self.monitor_on, button("Открыть", lambda: win.go(win.monitor_page), kind="link")))
+
+        bases, bl = card()
+        self.bases_sum = label("", wrap=True)
+        self.bases = QFormLayout()
+        self.bases.setRowWrapPolicy(QFormLayout.RowWrapPolicy.WrapAllRows)
+        self.bases.setVerticalSpacing(6)
+        box = column(self.bases)
+        for w in (label("Базы угроз", "section"), self.bases_sum, Disclosure("Подробнее", box), box):
+            bl.addWidget(w)
+        bl.addStretch(1)
+        bl.addLayout(row(self.actions[2]))
+
+        quar, ql = card()
+        self.qcount = label("", wrap=True)
+        for w in (label("Карантин", "section"), self.qcount):
+            ql.addWidget(w)
+        ql.addStretch(1)
+        ql.addLayout(row(button("Открыть", lambda: win.go(win.quarantine_page), kind="link")))
+
+        cards = QHBoxLayout()
+        cards.setSpacing(14)
+        for c in (prot, bases, quar):
+            cards.addWidget(c, 1)
+        lay = scroll_page(self)[0]
+        lay.addWidget(self.hero)
+        lay.addWidget(self.banner)
+        lay.addLayout(cards)
         lay.addStretch(1)
 
     def refresh(self) -> None:
         last = reports(self.win.data)
-        state, text = "none", "Проверок ещё не было — начните с быстрой проверки."
+        state, head, n = "none", "Проверок ещё не было", 0
+        when = "Начните с быстрой проверки — она займёт несколько минут."
         if last:
             try:
                 d = json.loads(last[0].read_text(encoding="utf-8"))
-                state = "threats" if d.get("findings") else "clean"
-                text = "Последняя проверка: " + report_label(d)
+                n = len(d.get("findings", []))
+                when = f"Последняя проверка: {started_at(d)} · {PROFILE.get(d.get('profile'), d.get('profile'))}"
+                if n:
+                    state, head = "threats", f"Найдено угроз: {n}"
+                elif d.get("interrupted"):
+                    state, head = "warn", "Проверка прервана"
+                    when += ". До остановки угроз не найдено — запустите проверку снова."
+                else:
+                    state, head = "clean", "Угроз не найдено"
             except (OSError, ValueError, KeyError) as e:
-                text = f"Последний отчёт не прочитан: {e}"
-        self.headline.setText(text)
-        self.headline.setProperty("state", state)
-        self.headline.style().polish(self.headline)
+                state, head, when = "warn", "Отчёт не прочитан", f"Последний отчёт не прочитан: {e}"
+        self.headline.setText(head)
+        self.when.setText(when)
+        styled(self.hero, state=state)
+        styled(self.headline, state=state)
+        self.shield.setPixmap(state_shield(state, 84, self))
+        self.to_threats.setVisible(state == "threats")
+        self.actions[0].setObjectName("" if state == "threats" else "primary")
+        styled(self.actions[0])
+        self.win.set_badge(self.win.findings_page, n)
         self.refresh_monitor()
-        self.access.setText("Запущено от имени администратора: проверяются системные папки, память всех процессов, "
-                            "загрузочные области и кэш DNS." if self.win.admin else
-                            "Запущено без прав администратора: системные папки, занятые файлы, память служб, "
+        self.refresh_quarantine()
+        self.access.setText("Запущено без прав администратора: системные папки, занятые файлы, память служб, "
                             "загрузочные области и кэш DNS не проверяются — они попадут в «не удалось проверить».")
+        self.banner.setVisible(not self.win.admin)
         self.elevate.setVisible(not self.win.admin)
         while self.bases.rowCount():
             self.bases.removeRow(0)
-        for k, v in jobs.db_info(self.win.db, None).items():
-            value = QLabel(str(v) if v != "никогда" else "не загружено — «Обновить базы»")
+        info = jobs.db_info(self.win.db, None)
+        dates = []
+        for k, v in info.items():
+            at = local_time(v) if k.startswith("Обновление") else None
+            dates += [at] if at else []
+            value = label(f"{at:%d.%m.%Y %H:%M}" if at else str(v) if v != "никогда" else "не загружено", wrap=True)
             if v in ("никогда", 0):
-                value.setStyleSheet("color: #b71c1c")
+                value.setObjectName("danger")
             self.bases.addRow(k + ":", value)
+        hashes = info["Хешей в базе"]
+        self.bases_sum.setObjectName("" if dates else "danger")
+        styled(self.bases_sum)
+        self.bases_sum.setText(f"Хешей в базе: {hashes:,}".replace(",", " ") + f"\nОбновлены: {max(dates):%d.%m.%Y}"
+                               if dates else "Базы не загружены — обновите их, это несколько минут.")
 
     def refresh_monitor(self) -> None:
         state, head, _ = monitor_status(self.win.db, self.win.monitor)
-        color = {"clean": "#1b5e20", "warn": "#7a4a00"}.get(state, "#627d98")
-        self.monitor.setText(f"<span style='color:{color}'>●</span> {html.escape(head)}")
+        color = {"clean": T["safe"], "warn": T["warn"]}.get(state, T["faint"])
+        short = head.removeprefix("Защита в реальном времени ").split(" (")[0]     # заголовок карточки это уже говорит
+        short = short[:1].upper() + short[1:] + (" в ограниченном режиме" if state == "warn" else "")
+        self.monitor.setText(f"<span style='color:{color}'>●</span>&nbsp; {html.escape(short)}")
+        self.monitor_on.setVisible(not (self.win.monitor or realtime.state(self.win.db)))
+
+    def refresh_quarantine(self) -> None:
+        n = sum(1 for r in self.win.quarantine.items() if r["state"] != "restored")
+        self.qcount.setText(f"Объектов в карантине: {n}" if n else "Пусто. Сюда попадают обезвреженные файлы — их "
+                                                                   "можно вернуть.")
 
 
 class ScanPage(QWidget):
     def __init__(self, win: "MainWindow"):
         super().__init__()
         self.win = win
-        self.kind = QComboBox()
+        self.kind = design.Combo()
         for k, name in PROFILE.items():
             self.kind.addItem(name, k)
+        self.kind.setMinimumWidth(300)
         self.kind.currentIndexChanged.connect(self.kind_changed)
-        self.target = QComboBox()
-        self.target.setMinimumWidth(460)
+        self.choices = QButtonGroup(self)
+        cards = QHBoxLayout()
+        cards.setSpacing(14)
+        for kind, name, tag, text in SCAN_CARDS:
+            b = self.choice(name, tag, text)
+            b.clicked.connect(lambda _=False, k=kind: self.kind.setCurrentIndex(self.kind.findData(k)))
+            self.choices.addButton(b)
+            b.setProperty("kind", kind)
+            cards.addWidget(b, 1)
+
+        self.target = design.Combo()
+        self.target.setMinimumWidth(420)
         self.targets_found = False
-        offline_hint = QLabel("Проверка Windows, которая сейчас не запущена: диск другого компьютера, подключённый к "
-                              "этому, или вторая установленная система. Её руткит не работает и ничего не скроет. "
-                              "С загрузочной флешки WinPE эта проверка запускается из консольного меню.")
-        offline_hint.setWordWrap(True)
-        offline_hint.setObjectName("muted")
-        self.offline_box = QWidget()
-        box = QVBoxLayout(self.offline_box)
-        box.setContentsMargins(0, 0, 0, 0)
-        box.addWidget(offline_hint)
-        box.addLayout(row(QLabel("Система:"), self.target, button("Найти установки Windows", self.find_targets),
-                          button("Выбрать диск или папку…", self.pick_target)))
+        self.offline_box = column(row(label("Система:"), self.target, stretch=False),
+                                  row(button("Найти установки Windows", self.find_targets),
+                                      button("Выбрать диск или папку…", self.pick_target)))
+        self.hint = label("", "muted", wrap=True)
+        other = column(row(label("Проверка:"), self.kind), self.hint, self.offline_box)
+        self.other = Disclosure("Другие проверки", other)
+
         self.paths = QListWidget()
-        self.paths.setMaximumHeight(110)
+        self.paths.setMaximumHeight(120)
         self.path_buttons = [button("Добавить папку…", self.add_folder), button("Добавить файл…", self.add_file),
                              button("Убрать", lambda: [self.paths.takeItem(self.paths.row(i))
                                                        for i in self.paths.selectedItems()])]
+        self.paths_box, pl = card(margins=(18, 14, 18, 14))
+        pl.addWidget(label("Что проверить", "section"))
+        pl.addWidget(self.paths)
+        pl.addLayout(row(*self.path_buttons))
+
         self.no_cache = QCheckBox("Перепроверить всё заново, без кэша проверенных файлов")
         self.deep = QCheckBox("Память: ещё и YARA по данным процессов (дольше)")
+        options = column(self.no_cache, self.deep, spacing=6)
+        self.options = Disclosure("Параметры", options)
+
         self.start_button = button("Начать проверку", lambda: self.start(), primary=True)
         self.cancel_button = button("Остановить", self.cancel)
         self.cancel_button.setEnabled(False)
+        self.cancel_button.hide()
         self.bar = QProgressBar()
         self.bar.setRange(0, 0)
         self.bar.setTextVisible(False)
         self.bar.hide()
-        self.state = QLabel("")
-        self.state.setObjectName("muted")
+        self.state = label("", "section", wrap=True)
+        self.current = label("", "mono")
+        self.current.setTextFormat(Qt.TextFormat.PlainText)
+        self.run_card, rl = card()
+        for w in (self.state, self.bar, self.current):
+            rl.addWidget(w)
+        self.run_card.hide()
         self.log = QPlainTextEdit()
         self.log.setReadOnly(True)
         self.log.setMaximumBlockCount(5000)
-        form = QFormLayout()
-        form.addRow("Что проверить:", self.kind)
-        lay = QVBoxLayout(self)
+        self.log_toggle = Disclosure("Журнал проверки", self.log)
+
+        lay = page_layout(self)
         lay.addWidget(title("Проверка"))
-        lay.addLayout(form)
-        lay.addWidget(self.offline_box)
-        lay.addWidget(self.paths)
-        lay.addLayout(row(*self.path_buttons))
-        lay.addWidget(self.no_cache)
-        lay.addWidget(self.deep)
+        lay.addLayout(cards)
+        for w in (self.other, other, self.paths_box, self.options, options):
+            lay.addWidget(w)
         lay.addLayout(row(self.start_button, self.cancel_button))
-        lay.addWidget(self.bar)
-        lay.addWidget(self.state)
-        lay.addWidget(self.log, 1)
+        lay.addWidget(self.run_card)
+        lay.addWidget(self.log_toggle)
+        lay.addWidget(self.log, 10)
+        lay.addStretch(1)
         self.kind_changed()
+
+    @staticmethod
+    def choice(name: str, tag: str, text: str) -> QPushButton:
+        """Крупная карточка выбора проверки (кнопка с заголовком и пояснением)."""
+        b = QPushButton()
+        b.setObjectName("choice")
+        b.setCheckable(True)
+        b.setFocusPolicy(Qt.FocusPolicy.TabFocus)
+        b.setCursor(Qt.CursorShape.PointingHandCursor)
+        b.setMinimumHeight(132)
+        b.setSizePolicy(QSizePolicy.Policy.Expanding, QSizePolicy.Policy.Minimum)
+        head = QHBoxLayout()
+        parts = [label(name, "choiceTitle"), *([label(tag, "tag")] if tag else [])]
+        lay = QVBoxLayout(b)
+        lay.setContentsMargins(18, 16, 18, 16)
+        lay.setSpacing(6)
+        body = label(text, "choiceText", wrap=True)
+        for w in (*parts, body):
+            w.setAttribute(Qt.WidgetAttribute.WA_TransparentForMouseEvents)
+        for w in parts:
+            head.addWidget(w)
+        head.addStretch(1)
+        lay.addLayout(head)
+        lay.addWidget(body)
+        lay.addStretch(1)
+        return b
 
     def kind_changed(self) -> None:
         kind = self.kind.currentData()
-        for w in [self.paths, *self.path_buttons]:
+        self.choices.setExclusive(False)
+        for b in self.choices.buttons():
+            b.setChecked(b.property("kind") == kind)
+        self.choices.setExclusive(True)
+        if kind not in {k for k, *_ in SCAN_CARDS} and not self.other.isChecked():
+            self.other.setChecked(True)             # выбрана проверка из списка — список должно быть видно
+        self.hint.setText(KIND_HINT.get(kind, ""))
+        self.hint.setVisible(kind in KIND_HINT)
+        for w in [self.paths, self.paths_box, *self.path_buttons]:
             w.setVisible(kind == "scan")
         self.deep.setVisible(kind in ("quick", "full", "memory"))
         self.no_cache.setVisible(kind != "offline")          # офлайн кэш не используется никогда
+        self.options.setVisible(kind != "offline")
+        self.options.body.setVisible(kind != "offline" and self.options.isChecked())
         self.offline_box.setVisible(kind == "offline")
         if kind == "offline" and not self.targets_found:
             self.find_targets()
@@ -474,25 +666,35 @@ class ScanPage(QWidget):
             finally:
                 win.db.close()          # соединение этого потока
 
-        task = win.run_task(work, self.finished, line=self.log.appendPlainText, progress=self.progress)
+        task = win.run_task(work, self.finished, line=self.on_line, progress=self.progress)
         if task:
             win.go(self)
             self.log.clear()
-            self.state.setText("")
+            self.run_card.show()
+            self.state.setText(f"{PROFILE[kind]}…")
+            self.current.setText("")
             self.log.appendPlainText(f"{PROFILE[kind]} — начало {datetime.now():%H:%M:%S}")
+
+    def on_line(self, text: str) -> None:
+        self.log.appendPlainText(text)
+        if not text.startswith("!"):
+            self.state.setText(text)
 
     def progress(self, s: dict, current: str) -> None:
         self.state.setText(f"Файлов {s.get('files', 0)} · проверено {s.get('scanned', 0)} · из кэша "
-                           f"{s.get('cached', 0)} · находок {s.get('findings', 0)}\n…{current[-110:]}")
+                           f"{s.get('cached', 0)} · находок {s.get('findings', 0)}")
+        self.current.setText(f"…{current[-110:]}")
 
     def cancel(self) -> None:
         if self.win.task and self.win.task.isRunning():
             self.win.task.cancel = True
             self.log.appendPlainText("Остановка… модуль, который уже идёт, доделывается.")
+            self.state.setText("Остановка…")
 
     def set_busy(self, busy: bool) -> None:
         self.start_button.setEnabled(not busy)
         self.cancel_button.setEnabled(busy)
+        self.cancel_button.setVisible(busy)
         self.bar.setVisible(busy)
 
     def finished(self, out) -> None:
@@ -501,6 +703,10 @@ class ScanPage(QWidget):
         for line in jobs.summaries(r):
             self.log.appendPlainText(line)
         self.log.appendPlainText(f"Отчёт: {json_path.with_suffix('.html')}")
+        n = len(r.findings)
+        self.state.setText((f"Найдено угроз: {n}" if n else "Угроз не найдено")
+                           + (" — проверка прервана" if r.interrupted else ""))
+        self.current.setText(jobs.headline(r))
         self.win.scan_done(json_path, bool(r.findings))
 
 
@@ -510,28 +716,36 @@ class FindingsPage(QWidget):
         self.win = win
         self.path: Path | None = None
         self.findings: list[dict] = []
-        self.report = QComboBox()
-        self.report.setMinimumWidth(420)
+        self.tech = False                   # показаны ли технические сведения находки
+        self.report = design.Combo()
+        self.report.setMinimumWidth(380)
         self.report.activated.connect(lambda i: self.load(self.report.itemData(i)))
-        self.summary = QLabel()
-        self.summary.setWordWrap(True)
-        self.summary.setObjectName("muted")
+        self.summary = label("", "muted", wrap=True)
         self.table = table(["Уровень", "Уверенность", "Модуль", "Что найдено", "Объект"])
+        self.table.setColumnHidden(1, True)         # уверенность и модуль — в подробностях
+        self.table.setColumnHidden(2, True)
+        self.table.setItemDelegateForColumn(0, design.ChipDelegate(self.table))
         self.table.itemSelectionChanged.connect(self.show_detail)
         self.detail = QTextBrowser()
         self.detail.setOpenLinks(False)
+        self.detail.anchorClicked.connect(self.toggle_tech)
         split = QSplitter(Qt.Orientation.Vertical)
         split.addWidget(self.table)
         split.addWidget(self.detail)
-        split.setSizes([330, 230])
+        split.setSizes([280, 300])
         self.cure_button = button("Обезвредить…", self.cure, primary=True)
-        lay = QVBoxLayout(self)
-        lay.addWidget(title("Находки"))
-        lay.addLayout(row(QLabel("Отчёт:"), self.report, button("Открыть HTML-отчёт", self.open_html),
-                          button("Обновить список", lambda: self.reload(self.path))))
+        content = column(split, row(self.cure_button, button("Разрешить файл", self.allow),
+                                    button("Показать в папке", self.reveal)), spacing=12)
+        content.layout().setStretch(0, 1)
+        self.empty = EmptyState("check", "", "", button("Быстрая проверка", lambda: win.scan_page.start("quick")))
+        self.body = QStackedWidget()
+        self.body.addWidget(content)
+        self.body.addWidget(self.empty)
+        lay = page_layout(self)
+        lay.addLayout(row(title("Угрозы"), None, label("Отчёт:", "muted"), self.report,
+                          button("HTML-отчёт", self.open_html, kind="link"), stretch=False))
         lay.addWidget(self.summary)
-        lay.addWidget(split, 1)
-        lay.addLayout(row(self.cure_button, button("Разрешить файл", self.allow), button("Показать в папке", self.reveal)))
+        lay.addWidget(self.body, 1)
 
     def reload(self, select: Path | None = None) -> None:
         """Список отчётов; открыть select (по умолчанию — самый новый)."""
@@ -548,6 +762,8 @@ class FindingsPage(QWidget):
             self.load(target)
         else:
             self.summary.setText("Отчётов нет — запустите проверку.")
+            self.empty.set("Проверок ещё не было", "Быстрая проверка займёт несколько минут.")
+            self.body.setCurrentWidget(self.empty)
 
     def load(self, path: Path | str) -> None:
         self.report.setCurrentIndex(self.report.findData(str(path)))
@@ -561,21 +777,33 @@ class FindingsPage(QWidget):
         self.findings = sorted(d.get("findings", []), key=lambda f: (-rank.get(f["severity"], 0), -f["confidence"],
                                                                       f["path"]))
         fill(self.table, [[SEVERITY_RU[rank[f["severity"]]], f"{f['confidence']}%", MODULE.get(f["module"], f["module"]),
-                           f["title"], f["path"]] for f in self.findings],
-             [SEV_COLOR.get(f["severity"]) for f in self.findings])
+                           f["title"], f["path"]] for f in self.findings], [f["severity"] for f in self.findings])
         warnings = (d.get("info") or {}).get("warnings") or []
-        self.summary.setText(report_label(d) + f"; не удалось проверить: {len(d.get('skipped', []))}"
-                             + (f"; предупреждений: {len(warnings)} (см. HTML-отчёт)" if warnings else ""))
-        self.detail.setHtml("<p style='color:#627d98'>Выберите находку — здесь будет объяснение, почему она "
-                            "подозрительна.</p>" if self.findings else "<p>Угроз не найдено.</p>")
+        self.summary.setText(f"Не удалось проверить: {len(d.get('skipped', []))}"
+                             + (f"; предупреждений: {len(warnings)} (см. HTML-отчёт)" if warnings else "")
+                             + ("; проверка прервана — проверено не всё" if d.get("interrupted") else ""))
+        if self.findings:
+            self.body.setCurrentIndex(0)
+            self.table.selectRow(0)
+            self.show_detail()
+        else:
+            self.empty.set(*(("Проверка прервана", "До остановки угроз не найдено — запустите проверку снова.")
+                             if d.get("interrupted") else
+                             ("Угроз не найдено", f"Проверка {started_at(d)} ничего опасного не нашла.")))
+            self.body.setCurrentWidget(self.empty)
 
     def selected(self) -> list[dict]:
         return [self.findings[i] for i in selected_rows(self.table)]
 
     def show_detail(self) -> None:
         sel = self.selected()
-        if sel:
-            self.detail.setHtml(detail_html(sel[0]))
+        self.detail.setHtml(detail_html(sel[0], self.tech) if sel else
+                            hint_html("Выберите угрозу — здесь будет объяснение, почему она подозрительна, и что "
+                                      "делать."))
+
+    def toggle_tech(self, _url=None) -> None:
+        self.tech = not self.tech
+        self.show_detail()
 
     def open_html(self) -> None:
         if self.path and self.path.with_suffix(".html").exists():
@@ -608,18 +836,21 @@ class QuarantinePage(QWidget):
         self.rows: list[dict] = []
         self.table = table(["№", "Состояние", "Добавлено", "Что", "Объект", "Причина"])
         self.allow = QCheckBox("Возвращённые файлы добавить в разрешённые (не находить снова)")
-        lay = QVBoxLayout(self)
+        content = column(self.table, self.allow,
+                         row(button("Вернуть", lambda: self.restore(False)),
+                             button("Вернуть в папку…", lambda: self.restore(True)), None,
+                             button("Удалить навсегда", self.delete, kind="danger"), stretch=False), spacing=12)
+        content.layout().setStretch(0, 1)
+        self.empty = EmptyState("quarantine", "Карантин пуст", "Сюда попадают обезвреженные файлы и записи "
+                                "автозапуска. Отсюда их можно вернуть.")
+        self.body = QStackedWidget()
+        self.body.addWidget(content)
+        self.body.addWidget(self.empty)
+        lay = page_layout(self)
         lay.addWidget(title("Карантин"))
-        hint = QLabel("Файлы хранятся зашифрованными (AES-256-GCM) и запуститься не могут. Записи автозапуска "
-                      "отключены, их прежние значения сохранены.")
-        hint.setWordWrap(True)
-        hint.setObjectName("muted")
-        lay.addWidget(hint)
-        lay.addWidget(self.table, 1)
-        lay.addWidget(self.allow)
-        lay.addLayout(row(button("Вернуть", lambda: self.restore(False)),
-                          button("Вернуть в папку…", lambda: self.restore(True)),
-                          button("Удалить навсегда", self.delete), button("Обновить", self.refresh)))
+        lay.addWidget(label("Файлы хранятся зашифрованными (AES-256-GCM) и запуститься не могут. Записи автозапуска "
+                            "отключены, их прежние значения сохранены.", "muted", wrap=True))
+        lay.addWidget(self.body, 1)
 
     def refresh(self) -> None:
         self.rows = self.win.quarantine.items()
@@ -627,6 +858,8 @@ class QuarantinePage(QWidget):
                            r["added"].replace("T", " ")[:16], quarantine.QKIND.get(r["kind"], r["kind"]),
                            r["original"] + (f" → {r['name']}" if r["name"] else ""),
                            (r["reason"] or "").splitlines()[0][:200] if r["reason"] else ""] for r in self.rows])
+        self.body.setCurrentIndex(0 if self.rows else 1)
+        self.win.overview.refresh_quarantine()
 
     def selected(self) -> list[dict]:
         return [self.rows[i] for i in selected_rows(self.table)]
@@ -684,53 +917,77 @@ class MonitorPage(QWidget):
         self.win = win
         self.alerts: list[realtime.Alert] = []
         self.top = -1                     # id самого нового события в таблице: новое — перечитать
-        self.headline = QLabel()
-        self.headline.setObjectName("headline")
-        self.headline.setWordWrap(True)
-        self.details = QLabel()
-        self.details.setObjectName("muted")
-        self.details.setWordWrap(True)
+        self.status_icon = QLabel()
+        self.headline = label("", "statusTitle", wrap=True)
+        self.details = label("", "muted", wrap=True)
         self.details.setTextInteractionFlags(Qt.TextInteractionFlag.TextSelectableByMouse)
+        self.details_toggle = Disclosure("Подробнее", self.details)
         self.on_button = button("Включить защиту", win.start_monitor, primary=True)
         self.off_button = button("Выключить защиту", win.stop_monitor)
-        self.auto = QLabel()
-        self.auto.setWordWrap(True)
+        self.auto = label("", wrap=True)
         self.auto_on = button("Запускать при входе в Windows", lambda: self.autostart(True))
         self.auto_off = button("Не запускать при входе", lambda: self.autostart(False))
+        status, sl = card(margins=(22, 18, 22, 18))
+        head = QVBoxLayout()
+        head.setSpacing(2)
+        for w in (self.headline, self.details_toggle, self.details):
+            head.addWidget(w)
+        top = QHBoxLayout()
+        top.setSpacing(16)
+        top.addWidget(self.status_icon, 0, Qt.AlignmentFlag.AlignTop)
+        top.addLayout(head, 1)
+        top.addWidget(self.on_button, 0, Qt.AlignmentFlag.AlignTop)
+        top.addWidget(self.off_button, 0, Qt.AlignmentFlag.AlignTop)
+        sl.addLayout(top)
+        sl.addWidget(design.divider())
+        self.auto.setSizePolicy(QSizePolicy.Policy.Expanding, QSizePolicy.Policy.Preferred)
+        sl.addLayout(row(self.auto, self.auto_on, self.auto_off, stretch=False))
+
         self.table = table(["Время", "Уровень", "Событие", "Объект", "Состояние"])
+        self.table.setItemDelegateForColumn(1, design.ChipDelegate(self.table))
         self.table.itemSelectionChanged.connect(self.show_detail)
         self.detail = QTextBrowser()
         self.detail.setOpenLinks(False)
         split = QSplitter(Qt.Orientation.Vertical)
         split.addWidget(self.table)
         split.addWidget(self.detail)
-        split.setSizes([260, 200])
-        self.acts = {"kill": button("Завершить процесс", lambda: self.act("kill")),
+        split.setSizes([240, 220])
+        self.acts = {"kill": button("Завершить процесс", lambda: self.act("kill"), kind="danger"),
                      "resume": button("Возобновить — это я", lambda: self.act("resume")),
                      "suspend": button("Приостановить", lambda: self.act("suspend")),
-                     "cure": button("Обезвредить…", self.cure),
+                     "cure": button("Обезвредить…", self.cure, primary=True),
                      "allow": button("Разрешить файл", self.allow),
                      "seen": button("Просмотрено", self.seen)}
-        lay = QVBoxLayout(self)
-        lay.addWidget(title("Монитор в реальном времени"))
-        lay.addWidget(self.headline)
-        lay.addWidget(self.details)
-        lay.addLayout(row(self.on_button, self.off_button))
-        lay.addLayout(row(self.auto, self.auto_on, self.auto_off))
-        lay.addWidget(split, 1)
-        lay.addLayout(row(*self.acts.values(), button("Обновить", lambda: self.refresh(force=True))))
+        content = column(split, row(*self.acts.values()), spacing=12)
+        content.layout().setStretch(0, 1)
+        self.empty = EmptyState("shield", "Событий пока нет", "Здесь появятся новые опасные файлы, похожие на "
+                                "шифровальщик изменения документов, запуск подозрительных процессов и новые записи "
+                                "автозапуска.")
+        self.body = QStackedWidget()
+        self.body.addWidget(content)
+        self.body.addWidget(self.empty)
+        lay = page_layout(self)
+        lay.addWidget(title("Защита в реальном времени"))
+        lay.addWidget(status)
+        lay.addWidget(label("События", "section"))
+        lay.addWidget(self.body, 1)
         self.show_detail()
 
     def refresh(self, force: bool = False) -> None:
         state, head, details = monitor_status(self.win.db, self.win.monitor)
         self.headline.setText(head)
-        self.headline.setProperty("state", state)
-        self.headline.style().polish(self.headline)
+        styled(self.headline, state=state)
+        self.status_icon.setPixmap(design.shield_pixmap(
+            T["safe"] if state == "clean" else T["warn"] if state == "warn" else T["faint"],
+            "check" if state == "clean" else "!" if state == "warn" else None, 40, self.devicePixelRatioF(), T["ink"]))
         self.details.setText(details)
-        self.details.setVisible(bool(details))
+        self.details_toggle.setVisible(bool(details))
+        self.details.setVisible(bool(details) and self.details_toggle.isChecked())
         running = bool(self.win.monitor or realtime.state(self.win.db))
         self.on_button.setEnabled(not running)
         self.off_button.setEnabled(bool(self.win.monitor))
+        self.on_button.setVisible(not running)
+        self.off_button.setVisible(running)
         self.off_button.setToolTip("" if self.win.monitor or not running else
                                    "Монитор работает в другом процессе: выключите его в меню значка в трее")
         rows = self.win.db.ev_list(300)
@@ -741,10 +998,11 @@ class MonitorPage(QWidget):
         keep = self.current().id if self.current() else None
         self.alerts = [realtime.Alert.from_row(r) for r in rows]
         fill(self.table, [[a.at.replace("T", " ")[5:16], SEVERITY_RU[Severity(a.severity)], a.title, a.path, a.state]
-                          for a in self.alerts], [SEV_COLOR.get(Severity(a.severity).name) for a in self.alerts])
+                          for a in self.alerts], [Severity(a.severity).name for a in self.alerts], col=1)
         for i, a in enumerate(self.alerts):
             if a.id == keep:
                 self.table.selectRow(i)
+        self.body.setCurrentIndex(0 if self.alerts else 1)
         self.show_detail()
 
     def refresh_autostart(self) -> None:
@@ -754,11 +1012,13 @@ class MonitorPage(QWidget):
                               + ("" if info["enabled"] else " — задача ОТКЛЮЧЕНА в планировщике"))
             self.auto.setToolTip(f"Задача планировщика «{realtime.TASK_NAME}»: {info['command']}")
         else:
-            self.auto.setText("Запуск при входе в Windows: нет")
-            self.auto.setToolTip("Монитор работает, пока вы его не выключите или не выйдете из Windows. Запуск при "
-                                 "входе — с наивысшими правами (полный режим, события ETW) и без окна UAC.")
+            self.auto.setText("Запуск при входе в Windows: нет. Защита работает, пока вы её не выключите или не "
+                              "выйдете из Windows.")
+            self.auto.setToolTip("Запуск при входе — с наивысшими правами (полный режим, события ETW) и без окна UAC.")
         self.auto_on.setEnabled(not info)
         self.auto_off.setEnabled(bool(info))
+        self.auto_on.setVisible(not info)
+        self.auto_off.setVisible(bool(info))
 
     def autostart(self, on: bool) -> None:
         if self.win.admin:
@@ -778,17 +1038,18 @@ class MonitorPage(QWidget):
         return self.alerts[rows[0]] if rows and rows[0] < len(self.alerts) else None
 
     def show_detail(self) -> None:
+        """Подробности события и только те действия, которые к нему применимы."""
         a = self.current()
-        self.detail.setHtml(event_html(a) if a else
-                            "<p style='color:#627d98'>Здесь — события монитора: новые опасные файлы, похожие на "
-                            "шифровальщик изменения документов, запуск подозрительных процессов, новые записи "
-                            "автозапуска. Выберите событие — будет объяснение и что можно сделать.</p>")
+        self.detail.setHtml(event_html(a) if a else hint_html("Выберите событие — будет объяснение и что можно "
+                                                              "сделать."))
         acts = set(a.actions) if a else set()
         for key in ("kill", "resume", "suspend", "allow"):
             self.acts[key].setEnabled(key in acts)
         self.acts["cure"].setEnabled(bool(a and a.finding and acts & {"quarantine", "disable"}) and
                                      not (self.win.task and self.win.task.isRunning()))
         self.acts["seen"].setEnabled(bool(a and a.kind != "status" and a.state == "новое"))
+        for b in self.acts.values():
+            b.setVisible(b.isEnabled())
 
     def act(self, action: str) -> None:
         a = self.current()
@@ -826,24 +1087,24 @@ class SettingsPage(QWidget):
         s = win.settings
         self.key = QLineEdit(s.abusech_key)
         self.key.setEchoMode(QLineEdit.EchoMode.Password)
-        self.key.setPlaceholderText("Auth-Key с auth.abuse.ch — нужен для MalwareBazaar и ThreatFox")
+        self.key.setPlaceholderText("Необязательно: Auth-Key с auth.abuse.ch для MalwareBazaar и ThreatFox")
         show = QCheckBox("показать")
         show.toggled.connect(lambda on: self.key.setEchoMode(QLineEdit.EchoMode.Normal if on else
                                                              QLineEdit.EchoMode.Password))
-        self.yara = QComboBox()
+        self.yara = design.Combo()
         self.yara.addItems(updater.YARA_PACKAGES)
         self.yara.setCurrentText(s.yara_package)
-        self.max_size = QSpinBox()
+        self.max_size = design.SpinBox()
         self.max_size.setRange(1, 4096)
         self.max_size.setSuffix(" МБ")
         self.max_size.setValue(s.max_file_size_mb)
-        self.workers = QSpinBox()
+        self.workers = design.SpinBox()
         self.workers.setRange(0, 32)
         self.workers.setSpecialValueText("авто")
         self.workers.setValue(s.workers)
         self.folders = QListWidget()
         self.folders.addItems(s.monitor_folders)
-        self.folders.setMaximumHeight(70)
+        self.folders.setMaximumHeight(90)
         self.decoys = QCheckBox("Файлы-приманки в папках документов (скрытые «!avdecoy-do-not-touch.docx»: шифровальщик "
                                 "трогает их первыми)")
         self.decoys.setChecked(s.monitor_decoys)
@@ -851,41 +1112,70 @@ class SettingsPage(QWidget):
                               "программах)")
         self.weak.setChecked(s.show_weak)
         self.full = QCheckBox("Скачать полный дамп MalwareBazaar заново (сотни МБ)")
-        self.update_button = button("Обновить базы", self.update, primary=True)
+        self.update_button = button("Обновить базы", self.update)
         self.log = QPlainTextEdit()
         self.log.setReadOnly(True)
-        self.log.setMaximumHeight(130)
+        self.log.setMinimumHeight(140)
+        self.log.setMaximumHeight(220)
+        self.log_toggle = Disclosure("Журнал обновления", self.log)
         self.allowed = table(["SHA-256", "Добавлен", "Комментарий"])
+        self.allowed.setMinimumHeight(180)
         for w in (self.yara, self.max_size, self.workers):
-            w.setMaximumWidth(180)
+            w.setMinimumWidth(160)
+            w.setMaximumWidth(220)
+        for box in (self.decoys, self.weak):
+            box.setSizePolicy(QSizePolicy.Policy.Ignored, QSizePolicy.Policy.Preferred)   # длинный текст не растягивает
+
+        scan, l1 = card()
+        f1 = QFormLayout()
+        f1.addRow("Не проверять файлы больше:", self.max_size)
+        f1.addRow("Потоков проверки:", self.workers)
+        for it in (label("Проверка", "section"), f1, self.weak):
+            l1.addLayout(it) if isinstance(it, QLayout) else l1.addWidget(it)
+
+        prot, l2 = card()
+        for w in (label("Защита в реальном времени", "section"),
+                  label("Защита следит за шифрованием и новыми файлами в «Документах», на Рабочем столе, в Загрузках, "
+                        "Изображениях, Видео и Музыке. Другие папки с документами:", "muted", wrap=True),
+                  self.folders):
+            l2.addWidget(w)
+        l2.addLayout(row(button("Добавить папку…", self.add_folder), button(
+            "Убрать", lambda: [self.folders.takeItem(self.folders.row(i)) for i in self.folders.selectedItems()])))
+        l2.addWidget(self.decoys)
+
+        bases, l3 = card()
         key_row = QHBoxLayout()
         key_row.addWidget(self.key, 1)
         key_row.addWidget(show)
-        form = QFormLayout()
-        form.addRow("Ключ abuse.ch:", key_row)
-        form.addRow("Пакет правил YARA Forge:", self.yara)
-        form.addRow("Файлы больше этого не проверять:", self.max_size)
-        form.addRow("Потоков проверки:", self.workers)
-        folders = QVBoxLayout()
-        folders.addWidget(self.folders)
-        folders.addLayout(row(button("Добавить папку…", self.add_folder), button(
-            "Убрать", lambda: [self.folders.takeItem(self.folders.row(i)) for i in self.folders.selectedItems()])))
-        form.addRow("Монитор: ещё папки с документами\n(кроме «Документов», Рабочего стола,\nЗагрузок, Изображений, "
-                    "Видео, Музыки):", folders)
-        form.addRow("", self.decoys)
-        form.addRow("", self.weak)
-        lay = QVBoxLayout(self)
+        f3 = QFormLayout()
+        f3.addRow("Ключ abuse.ch:", key_row)
+        f3.addRow("Пакет правил YARA Forge:", self.yara)
+        l3.addWidget(label("Базы угроз", "section"))
+        l3.addWidget(label("MalwareBazaar, YARA Forge, LOLDrivers, ThreatFox и сетевые блок-листы.", "muted",
+                           wrap=True))
+        l3.addLayout(f3)
+        l3.addLayout(row(self.update_button, self.full))
+        l3.addWidget(self.log_toggle)
+        l3.addWidget(self.log)
+
+        allowed, l4 = card()
+        l4.addWidget(label("Разрешённые файлы", "section"))
+        l4.addWidget(label("Файлы, которые вы отметили как безопасные. Разрешение — по SHA-256 содержимого: изменённый "
+                           "файл проверяется заново.", "muted", wrap=True))
+        l4.addWidget(self.allowed)
+        l4.addLayout(row(button("Убрать из разрешённых", self.unallow), None,
+                         button("Открыть папку данных", lambda: QDesktopServices.openUrl(
+                             QUrl.fromLocalFile(str(win.data))), kind="link"), stretch=False))
+
+        lay, outer = scroll_page(self, 960)
         lay.addWidget(title("Настройки"))
-        lay.addLayout(form)
-        lay.addLayout(row(button("Сохранить", self.save)))
-        lay.addSpacing(8)
-        lay.addLayout(row(self.update_button, self.full))
-        lay.addWidget(self.log)
-        lay.addWidget(QLabel("<b>Разрешённые файлы</b> (ложные срабатывания)"))
-        lay.addWidget(self.allowed, 1)
-        lay.addLayout(row(button("Убрать из разрешённых", self.unallow),
-                          button("Открыть папку данных", lambda: QDesktopServices.openUrl(
-                              QUrl.fromLocalFile(str(win.data))))))
+        for c in (scan, prot, bases, allowed):
+            lay.addWidget(c)
+        lay.addStretch(1)
+        footer = row(button("Сохранить", self.save, primary=True))
+        footer.setContentsMargins(36, 10, 36, 16)
+        outer.addWidget(design.divider())
+        outer.addLayout(footer)
         self.refresh_allowed()
 
     def save(self) -> None:
@@ -921,6 +1211,7 @@ class SettingsPage(QWidget):
 
         if win.run_task(work, self.updated, line=self.log.appendPlainText):
             win.go(self)
+            self.log_toggle.setChecked(True)
             self.log.clear()
             self.log.appendPlainText("Обновление баз…")
 
@@ -965,33 +1256,59 @@ class MainWindow(QMainWindow):
         self.tray: QSystemTrayIcon | None = None
         self.host = host
         self.setWindowTitle("Антивирус" + (" — администратор" if self.admin else ""))
-        self.resize(1120, 740)
+        self.resize(1180, 800)
+        self.setMinimumSize(980, 660)
         self.settings_page = SettingsPage(self)
         self.scan_page = ScanPage(self)
         self.findings_page = FindingsPage(self)
         self.quarantine_page = QuarantinePage(self)
         self.monitor_page = MonitorPage(self)
         self.overview = Overview(self)
-        self.pages = [("Обзор", self.overview), ("Проверка", self.scan_page), ("Находки", self.findings_page),
-                      ("Карантин", self.quarantine_page), ("Монитор", self.monitor_page),
+        self.pages = [("Главная", self.overview), ("Проверка", self.scan_page), ("Угрозы", self.findings_page),
+                      ("Карантин", self.quarantine_page), ("Защита", self.monitor_page),
                       ("Настройки", self.settings_page)]
         self.nav = QListWidget()
         self.nav.setObjectName("nav")
-        self.nav.setFixedWidth(190)
+        self.nav.setItemDelegate(design.NavDelegate(self.nav))
+        self.nav.setMouseTracking(True)
+        self.nav.setFocusPolicy(Qt.FocusPolicy.TabFocus)
+        self.nav.setVerticalScrollBarPolicy(Qt.ScrollBarPolicy.ScrollBarAlwaysOff)
+        self.nav.setHorizontalScrollBarPolicy(Qt.ScrollBarPolicy.ScrollBarAlwaysOff)
         self.stack = QStackedWidget()
-        for name, page in self.pages:
-            self.nav.addItem(name)
-            page.layout().setContentsMargins(24, 18, 24, 18)
+        for (name, page), glyph in zip(self.pages, ("home", "scan", "threats", "quarantine", "shield", "settings")):
+            item = QListWidgetItem(name)
+            item.setData(design.GLYPH_ROLE, design.GLYPH[glyph])
+            self.nav.addItem(item)
             self.stack.addWidget(page)
-        self.nav.currentRowChanged.connect(self.stack.setCurrentIndex)
+        self.nav.currentRowChanged.connect(self.page_changed)
+        self.brand_icon = QLabel()
+        side = QFrame()
+        side.setObjectName("sidebar")
+        side.setFixedWidth(232)
+        sl = QVBoxLayout(side)
+        sl.setContentsMargins(0, 22, 0, 16)
+        sl.setSpacing(0)
+        brand = row(self.brand_icon, label("Антивирус", "brand"))
+        brand.setContentsMargins(22, 0, 16, 0)
+        brand.setSpacing(10)
+        sl.addLayout(brand)
+        sl.addSpacing(22)
+        sl.addWidget(self.nav, 1)
+        who = label("Администратор" if self.admin else "Обычный пользователь", "caption")
+        who.setToolTip(f"Данные: {data}")
+        who.setContentsMargins(22, 0, 16, 0)
+        sl.addWidget(who)
         central = QWidget()
         lay = QHBoxLayout(central)
         lay.setContentsMargins(0, 0, 0, 0)
         lay.setSpacing(0)
-        lay.addWidget(self.nav)
+        lay.addWidget(side)
         lay.addWidget(self.stack, 1)
         self.setCentralWidget(central)
-        self.statusBar().showMessage(f"{'Администратор' if self.admin else 'Обычный пользователь'} · данные: {data}")
+        self.statusBar().setSizeGripEnabled(False)
+        self.statusBar().messageChanged.connect(lambda text: self.statusBar().setVisible(bool(text)))
+        self.statusBar().hide()
+        self.paint_brand()
         self.overview.refresh()
         self.findings_page.reload()
         self.quarantine_page.refresh()
@@ -1001,14 +1318,38 @@ class MainWindow(QMainWindow):
         self.timer = QTimer(self)
         self.timer.timeout.connect(self.tick)
         self.timer.start(3000)
+        QApplication.styleHints().colorSchemeChanged.connect(self.retheme)
         if host and QSystemTrayIcon.isSystemTrayAvailable():
             self.make_tray()
+
+    def paint_brand(self) -> None:
+        self.brand_icon.setPixmap(design.shield_pixmap(T["accent"], "check", 24, self.devicePixelRatioF(), "#FFFFFF"))
+
+    def retheme(self, *_) -> None:
+        """Тема Windows сменилась: новые цвета и перерисовка того, что окно рисует само (HTML, значки)."""
+        design.apply(QApplication.instance())
+        self.paint_brand()
+        self.overview.refresh()
+        self.findings_page.show_detail()
+        self.monitor_page.refresh(force=True)
+        self.nav.viewport().update()
+
+    def set_badge(self, page: QWidget, n: int) -> None:
+        self.nav.item(self.stack.indexOf(page)).setData(design.BADGE, n)
+
+    def page_changed(self, i: int) -> None:
+        self.stack.setCurrentIndex(i)
+        page = self.stack.widget(i)
+        if page is self.overview:
+            self.overview.refresh()
+        elif page is self.quarantine_page:
+            self.quarantine_page.refresh()
 
     def make_tray(self) -> None:
         self.tray = QSystemTrayIcon(self)
         menu = QMenu(self)
         menu.addAction("Открыть антивирус", lambda: self.show_page(self.overview))
-        menu.addAction("События монитора", lambda: self.show_page(self.monitor_page))
+        menu.addAction("События защиты", lambda: self.show_page(self.monitor_page))
         menu.addSeparator()
         self.toggle_action = QAction("Включить защиту", self)
         self.toggle_action.triggered.connect(lambda: self.stop_monitor() if self.monitor else self.start_monitor())
@@ -1064,7 +1405,7 @@ class MainWindow(QMainWindow):
         if threats:
             self.go(self.findings_page)
 
-    # --- лечение (страницы «Находки» и «Монитор», окно решения из трея)
+    # --- лечение (страницы «Угрозы» и «Защита», окно решения из трея)
     def allow_files(self, sel: list[dict]) -> bool:
         """Добавить файлы находок в разрешённые → добавлен ли хоть один."""
         sel = [f for f in sel if os.path.isabs(f["path"]) and os.path.isfile(files.to_long(f["path"]))]
@@ -1314,9 +1655,8 @@ def main(argv: list[str] | None = None) -> int:
     fh.setFormatter(logging.Formatter("%(asctime)s %(levelname)s %(name)s: %(message)s"))
     logging.basicConfig(level=logging.INFO, handlers=[fh])
     app = QApplication.instance() or QApplication(sys.argv[:1])
-    app.setStyle("Fusion")
-    app.styleHints().setColorScheme(Qt.ColorScheme.Light)   # цвета уровней и плашек — под светлую тему
-    app.setStyleSheet(STYLE)
+    app.setStyle(design.Style())
+    design.apply(app)                       # светлая или тёмная — как в Windows; смену темы ловит MainWindow
     app.setWindowIcon(shield_icon("full"))
 
     def excepthook(tp, value, tb):
@@ -1324,7 +1664,7 @@ def main(argv: list[str] | None = None) -> int:
         inform(None, f"Ошибка: {value}\n\nПодробности — в {data / 'logs' / 'gui.log'}", error=True)
 
     sys.excepthook = excepthook
-    if args.autostart:                      # одно действие от администратора (кнопка на странице «Монитор»)
+    if args.autostart:                      # одно действие от администратора (кнопка на странице «Защита»)
         db = Database(data / "av.db")
         try:
             inform(None, set_autostart(data, db, args.autostart == "on"))
