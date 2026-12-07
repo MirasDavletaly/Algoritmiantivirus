@@ -77,6 +77,7 @@ CREATE TABLE IF NOT EXISTS events(  -- события монитора реал�
 
 
 SCHEMA_VERSION = 2   # при изменении таблицы cache она пересоздаётся (это только кэш)
+INT64 = range(-2**63, 2**63)   # что SQLite хранит как INTEGER
 
 
 @dataclass
@@ -295,8 +296,13 @@ class Database:
         return CacheEntry(*row) if row else None
 
     def cache_put_many(self, entries: list[CacheEntry]) -> None:
-        if not entries:
+        """INTEGER в SQLite — 64 бита со знаком: время изменения в наносекундах помещается только для 1678–2262 годов.
+        Файл с датой вне их (нулевая дата Windows — 1601 год, испорченная или подделанная ВПО дата) не кэшируется —
+        проверяется каждый раз — и не роняет всю проверку. Округлять время нельзя: разные даты совпали бы, и
+        изменённый файл взялся бы из кэша."""
+        rows = [(e.fkey, e.size, e.mtime, e.sha256, e.md5, e.ver, e.analysis) for e in entries
+                if e.size in INT64 and e.mtime in INT64]
+        if not rows:
             return
         with self._conn() as c:
-            c.executemany("INSERT OR REPLACE INTO cache VALUES(?, ?, ?, ?, ?, ?, ?)",
-                          [(e.fkey, e.size, e.mtime, e.sha256, e.md5, e.ver, e.analysis) for e in entries])
+            c.executemany("INSERT OR REPLACE INTO cache VALUES(?, ?, ?, ?, ?, ?, ?)", rows)

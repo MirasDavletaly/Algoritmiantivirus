@@ -12,7 +12,7 @@ import pytest
 
 from avcore import files, pe_heuristics as peh, winapi
 from avcore.config import BUNDLED_RULES
-from avcore.db import Database
+from avcore.db import INT64, Database
 from avcore.signatures import YaraEngine
 from avcore.winapi import GENERIC_READ, INVALID_HANDLE_VALUE, OPEN_EXISTING, is_admin, kernel32
 
@@ -113,6 +113,20 @@ def test_unusual_names(env):
     assert [p for p, _ in peh.path_rules(r"C:\x\nul.txt", False)] == [20]
     assert [p for p, _ in peh.path_rules("C:\\x\\a\x01b.dat", False)] == [25]
     assert peh.path_rules(r"C:\x\console.txt", False) == []
+
+
+def test_file_dated_outside_int64_ns_does_not_break_scan(env):
+    """Дата вне 1678–2262 годов (нулевая дата Windows — 1601, испорченная, подделанная) в наносекундах не помещается в
+    INTEGER SQLite: запись кэша роняла всю проверку («Python int too large to convert to SQLite INTEGER»). Теперь такой
+    файл проверяется, но не кэшируется."""
+    db, engine, target = env
+    for name, secs in (("future.txt", 10413792000), ("ancient.txt", -11644473600 + 86400)):   # 2300 год, 2 янв. 1601
+        p = target / name
+        p.write_text("x")
+        os.utime(p, (secs, secs))
+        assert os.stat(p).st_mtime_ns not in INT64
+    assert run(db, engine, target).stats["files"] == 2
+    assert run(db, engine, target).stats.get("cached", 0) == 0
 
 
 class FakeRaw:
