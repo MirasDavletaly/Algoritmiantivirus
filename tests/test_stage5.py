@@ -278,6 +278,43 @@ def test_memsim_detected(tmp_path, monkeypatch):
             proc.kill()
 
 
+def _memsim_reasons(tmp_path, mode: str) -> str:
+    proc = subprocess.Popen([sys.executable, str(ROOT / "testkit" / "memsim.py"), mode], stdin=subprocess.PIPE,
+                            stdout=subprocess.PIPE, text=True)
+    try:
+        line = proc.stdout.readline()
+        assert " ready " in line, line
+        pid = int(line.split()[1])
+        db = Database(tmp_path / "av.db")
+        try:
+            r = PR.scan(db, YaraEngine([BUNDLED_RULES], tmp_path / "rules.compiled"), max_size=64 * 2**20,
+                        workers=2, use_cache=False, pids=[pid])
+        finally:
+            db.close()
+        return "\n".join(x for f in r.findings if f.evidence.get("pid") == pid for x in f.reasons)
+    finally:
+        proc.stdin.close()
+        try:
+            proc.wait(15)
+        except subprocess.TimeoutExpired:
+            proc.kill()
+
+
+def test_self_remap_is_not_hollowing(tmp_path):
+    """Копия своего образа (как защита от читов Roblox Hyperion) — не подмена; чужой заголовок — подмена."""
+    text = _memsim_reasons(tmp_path, "remap")
+    for wrong in ("process hollowing", "поток(и) начали работу", "(RWX)"):
+        assert wrong not in text, text
+    assert "process hollowing" in _memsim_reasons(tmp_path, "hollow")
+
+
+def test_module_copy_is_not_injection(tmp_path):
+    """Точная копия кода DLL в памяти без файла (Hyperion так делает с ntdll) — не внедрение; копия с чужим кодом
+    на месте старта потока — внедрение."""
+    assert _memsim_reasons(tmp_path, "dllcopy") == ""
+    assert "поток(и) начали работу" in _memsim_reasons(tmp_path, "dllpatch")
+
+
 def test_full_scan_on_this_pc(tmp_path):
     """Все процессы живой системы: без внутренних ошибок; свой процесс не проверяется; отчёт строится."""
     db = Database(tmp_path / "av.db")

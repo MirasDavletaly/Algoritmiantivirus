@@ -36,3 +36,7 @@ packages = ["avcore"]
 [tool.pytest.ini_options]
 testpaths = ["tests"]
 pythonpath = ["."]
+# Тесты создают безвредные приманки (exe под видом .jpg, svchost.exe не на месте, потоки ADS) — не оставлять их,
+# иначе их находит проверка папки Temp: папка прошедшего теста удаляется сразу, после успешного прогона — все.
+# Остаются только папки упавших тестов (для отладки). Всё оставить: -o tmp_path_retention_policy=all
+tmp_path_retention_policy = "failed"

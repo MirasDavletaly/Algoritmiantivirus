@@ -167,11 +167,11 @@ def relocations(f, pe: pefile.PE) -> list[tuple[int, int]]:
     return sorted(out)
 
 
-def image_diff(read, base: int, f) -> tuple[int, int, int]:
+def image_diff(read, base: int, f, window: tuple[int, int] | None = None) -> tuple[int, int, int]:
     """Сравнить исполняемые неизменяемые секции образа в памяти с файлом f (открыт на чтение).
-    read(адрес, размер) → bytes. → (отличающихся байт, сравнено байт, мест с отличиями).
-    Поправки адресов применяются к байтам файла так же, как их применяет загрузчик; таблица импорта (IAT)
-    не сравнивается. Сравнивается не больше IMAGE_COMPARE_MAX байт кода."""
+    read(адрес, размер) → bytes. window — только этот диапазон RVA [от, до). → (отличающихся байт, сравнено байт,
+    мест с отличиями). Поправки адресов применяются к байтам файла так же, как их применяет загрузчик; таблица
+    импорта (IAT) не сравнивается. Сравнивается не больше IMAGE_COMPARE_MAX байт кода."""
     f.seek(0)
     pe = pefile.PE(data=f.read(0x10000), fast_load=True)     # заголовки и таблица секций
     delta = base - pe.OPTIONAL_HEADER.ImageBase
@@ -183,17 +183,20 @@ def image_diff(read, base: int, f) -> tuple[int, int, int]:
                 or s.Name.rstrip(b"\0") in LOADER_PATCHED:
             continue      # секции с правом записи распаковщики законно переписывают
         size = min(s.Misc_VirtualSize or s.SizeOfRawData, s.SizeOfRawData, IMAGE_COMPARE_MAX - compared)
-        if size <= 0:
+        lo, hi = s.VirtualAddress, s.VirtualAddress + size
+        if window:
+            lo, hi = max(lo, window[0]), min(hi, window[1])
+        if hi <= lo:
             continue
-        f.seek(s.PointerToRawData)
-        want = f.read(size)
-        got = read(base + s.VirtualAddress, len(want)) if want else b""
+        f.seek(s.PointerToRawData + lo - s.VirtualAddress)
+        want = f.read(hi - lo)
+        got = read(base + lo, len(want)) if want else b""
         if not want or len(got) != len(want):
             continue
         compared += len(want)
         if got == want:
             continue
-        lo, hi = s.VirtualAddress, s.VirtualAddress + len(want)
+        hi = lo + len(want)
         exp = bytearray(want)
         if delta:
             if relocs is None:
@@ -216,6 +219,73 @@ def image_diff(read, base: int, f) -> tuple[int, int, int]:
                         places += i - prev > 16
                         prev = i
     return changed, compared, places
+
+
+def _pe_identity(header: bytes) -> tuple:
+    """Что у копии образа должно совпасть с файлом: метка времени, размер образа, точка входа, контрольная сумма,
+    секции. ImageBase не сравнивается — загрузчик пишет в заголовок в памяти фактический адрес."""
+    pe = pefile.PE(data=header, fast_load=True)
+    o = pe.OPTIONAL_HEADER
+    return (pe.FILE_HEADER.TimeDateStamp, o.SizeOfImage, o.AddressOfEntryPoint, o.CheckSum,
+            tuple((s.Name, s.VirtualAddress, s.Misc_VirtualSize) for s in pe.sections))
+
+
+def self_remap(p: memory.Process, regions: list[memory.Region], exe: str) -> tuple[int, int] | None:
+    """Процесс переотобразил собственный образ (так делают защиты от читов и взлома — Roblox Hyperion): по адресу
+    из PEB отображённая память без файла с тем же PE-заголовком, что у файла процесса. → (начало, конец) копии
+    или None. Ограничение: подмену, сохранившую исходный заголовок, это не отличит — код сравнить нельзя, такие
+    защиты шифруют страницы кода."""
+    base = p.image_base() if exe else 0
+    r = memory.find_region(regions, base) if base else None
+    if r is None or r.type != memory.MEM_MAPPED:
+        return None
+    try:
+        with winapi.open_shared(files.to_long(exe)) as f:
+            disk = f.read(4096)
+        mine = p.read(base, 4096)
+        if not mine or _pe_identity(mine) != _pe_identity(disk):
+            return None
+    except (OSError, pefile.PEFormatError, struct.error, AttributeError):
+        return None
+    return base, base + _pe_identity(mine)[1]
+
+
+def module_copies(p: memory.Process, regions: list[memory.Region], mods: list[tuple[int, int, str]]) -> set[int]:
+    """Исполняемая память без файла внутри диапазона загруженного модуля, код которой совпадает с файлом модуля, —
+    его копия: защиты от читов и перехвата переотображают код системных DLL (Roblox Hyperion — ntdll, kernel32…).
+    → базы таких регионов. Допускаются только отличия размером с перехват: не больше 16 байт на место; хвосты
+    секций после данных файла до границы страницы должны быть нулями (там прячут код — «code cave»).
+    ponytail: внедрение кусками по 16 байт между нетронутыми байтами и код в секциях, которые правит загрузчик
+    (fothk), так не отличить — нужен разбор кода."""
+    by_mod = {}
+    for r in regions:
+        m = next((m for m in mods if m[0] <= r.base and r.base + r.size <= m[0] + m[1]), None)
+        if m:
+            by_mod.setdefault(m, []).append(r)
+    out = set()
+    for (base, _, path), rs in by_mod.items():
+        try:
+            with winapi.open_shared(files.to_long(path)) as f:
+                pe = pefile.PE(data=f.read(0x10000), fast_load=True)
+                for r in rs:
+                    lo, hi = r.base - base, r.base - base + r.size
+                    changed, compared, places = image_diff(p.read, base, f, (lo, hi))
+                    if compared and changed <= 16 * places and _tails_clean(p, base, pe, lo, hi):
+                        out.add(r.base)
+        except (OSError, pefile.PEFormatError, struct.error):
+            continue
+    return out
+
+
+def _tails_clean(p: memory.Process, base: int, pe: pefile.PE, lo: int, hi: int) -> bool:
+    """В образе после сравниваемых данных секции (image_diff) до конца её страниц — нули (выравнивание);
+    проверяется пересечение с [lo, hi)."""
+    for s in pe.sections:
+        a = max(lo, s.VirtualAddress + min(s.Misc_VirtualSize or s.SizeOfRawData, s.SizeOfRawData))
+        b = min(hi, (s.VirtualAddress + max(s.Misc_VirtualSize, s.SizeOfRawData) + 0xFFF) & ~0xFFF)
+        if a < b and p.read(base + a, b - a).strip(b"\0"):
+            return False
+    return True
 
 
 def hollowing(p: memory.Process, regions: list[memory.Region], exe: str) -> list[tuple[int, str]]:
@@ -265,10 +335,14 @@ def inspect(pid: int, name: str, exe: str, tids: list[int], engine, deep: bool =
     Бросает OSError, если процесс не открыть."""
     with memory.Process(pid, created) as p:
         regions = p.regions()
-        modules = [cmdline.normalize(m[2]) for m in p.modules()]
+        mods = p.modules()
+        modules = [cmdline.normalize(m[2]) for m in mods]
         jit = jit_process(name, modules)
-        unbacked = [r for r in regions if r.exec and (r.type == memory.MEM_PRIVATE or
-                                                      (r.type == memory.MEM_MAPPED and not p.mapped_file(r.base)))]
+        remap = self_remap(p, regions, exe)         # своя копия образа — как образ, а не «память без файла»
+        unbacked = [r for r in regions if r.exec and not (remap and remap[0] <= r.base < remap[1]) and
+                    (r.type == memory.MEM_PRIVATE or (r.type == memory.MEM_MAPPED and not p.mapped_file(r.base)))]
+        copies = module_copies(p, unbacked, mods)
+        unbacked = [r for r in unbacked if r.base not in copies]
         reasons, partial = [], ""
 
         marked = []
@@ -332,7 +406,7 @@ def inspect(pid: int, name: str, exe: str, tids: list[int], engine, deep: bool =
                                 ", ".join(f"TID {t} с адреса 0x{a:x}" for t, a in started[:5]) +
                                 " — так запускается внедрённый код (CreateRemoteThread, APC)"))
 
-        reasons += hollowing(p, regions, exe)
+        reasons += [] if remap else hollowing(p, regions, exe)
         summary = f"без файла: {len(unbacked)} исп. регион(ов), {total // 1024} КБ" + (" (JIT)" if jit else "") \
             if unbacked else "исполняемой памяти без файла нет"
         return {"reasons": reasons, "modules": modules, "jit": jit, "summary": summary, "partial": partial,
