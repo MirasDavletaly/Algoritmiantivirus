@@ -548,6 +548,7 @@ def scan(targets: list[Target], *, db: Database, yara_engine: YaraEngine, profil
                 stats["bytes"] += out.size
                 if out.finding:
                     result.findings.append(out.finding)
+                    stats["weak"] += out.finding.severity < Severity.MEDIUM   # см. jobs.shown_progress
                 if out.skipped:
                     result.skipped.append(out.skipped)
                 if out.cache:

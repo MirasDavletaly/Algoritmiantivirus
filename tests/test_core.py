@@ -227,6 +227,14 @@ def test_weak_findings_hidden_unless_asked():
     assert r.stats == {"findings": 2, "weak_hidden": 2}
     assert [i["verdict"] for i in r.inventory["autoruns"]] == ["", "Средний", ""]
     assert len(jobs.hide_weak(result(), config.Settings(show_weak=True)).findings) == 4
+    # счётчик во время проверки — тоже без слабых признаков, иначе обещает находки, которых в итоге не будет
+    from collections import Counter
+    live = Counter(files=10, findings=5, weak=3)
+    assert jobs.shown_progress(live, config.Settings()) == Counter(files=10, findings=2)
+    assert jobs.shown_progress(live, config.Settings(show_weak=True))["findings"] == 5
+    r = result()
+    r.stats = {"findings": 4, "weak": 2}
+    assert "weak" not in jobs.hide_weak(r, config.Settings(show_weak=True)).stats
 
 
 def test_monitor_hides_weak_alerts(tmp_path):

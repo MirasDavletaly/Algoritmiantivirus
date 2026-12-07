@@ -125,7 +125,7 @@ def run(kind: str, data: Path, settings: config.Settings, db: Database, opts: Op
             stopping = True
             raise Cancelled
         if progress:
-            progress(stats, current)
+            progress(shown_progress(stats, settings), current)
 
     steps = {
         "autoruns": ("Проверка автозапуска…", lambda: persistence.scan(db, engine, **common, locked=locked)),
@@ -220,7 +220,7 @@ def run_offline(root: str, data: Path, settings: config.Settings, db: Database, 
             stopping = True
             raise Cancelled
         if progress:
-            progress(stats, current)
+            progress(shown_progress(stats, settings), current)
 
     with offline.open_target(root, workers) as t:
         stage(f"Цель: {t.root} — {t.info['Система']}, компьютер {t.info['Имя компьютера']}")
@@ -254,10 +254,21 @@ def run_offline(root: str, data: Path, settings: config.Settings, db: Database, 
 WEAK_VERDICTS = {SEVERITY_RU[Severity.INFO], SEVERITY_RU[Severity.LOW]}
 
 
+def shown_progress(stats: Counter, settings: config.Settings) -> Counter:
+    """Прогресс для показа: «находок» — только то, что попадёт в результат. Иначе во время проверки счётчик
+    включает слабые признаки, которые hide_weak в конце уберёт, и находок «нет» там, где их обещали."""
+    if settings.show_weak:
+        return stats
+    out = Counter(stats)
+    out["findings"] -= out.pop("weak", 0)
+    return out
+
+
 def hide_weak(result: ScanResult, settings: config.Settings) -> ScanResult:
     """Слабые признаки (уровни «Низкий» и «Инфо») — не тревога: среди них бывают ложные срабатывания на обычных
     программах. Они уходят только в журнал, а в результате (окно, консоль, отчёт, лечение) — угрозы от «Среднего».
     Показать их: настройка show_weak («Показывать слабые признаки»)."""
+    result.stats.pop("weak", None)              # счётчик для прогресса (shown_progress), в отчёте не нужен
     if settings.show_weak:
         return result
     weak = [f for f in result.findings if f.severity < Severity.MEDIUM]

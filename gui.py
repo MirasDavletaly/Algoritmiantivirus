@@ -681,8 +681,10 @@ class ScanPage(QWidget):
             self.state.setText(text)
 
     def progress(self, s: dict, current: str) -> None:
+        n = s.get("findings", 0)        # без слабых признаков, если они скрыты (jobs.shown_progress)
         self.state.setText(f"Файлов {s.get('files', 0)} · проверено {s.get('scanned', 0)} · из кэша "
-                           f"{s.get('cached', 0)} · находок {s.get('findings', 0)}")
+                           f"{s.get('cached', 0)} · " + (f"находок {n} — список появится после проверки" if n else
+                                                        "находок нет"))
         self.current.setText(f"…{current[-110:]}")
 
     def cancel(self) -> None:
