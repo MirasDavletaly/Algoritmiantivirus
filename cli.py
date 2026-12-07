@@ -415,7 +415,7 @@ def cmd_info(args, data: Path, settings: config.Settings, db: Database) -> int:
     for ns, err in engine.broken:
         print(f"  пропущен {ns}: {err}")
     own = settings.abusech_key or os.environ.get("ABUSECH_AUTH_KEY")
-    print(f"Ключ abuse.ch:       {'свой' if own else 'стандартный' if config.builtin_key() else 'не задан'}")
+    print(f"Ключ abuse.ch:       {'свой' if own else 'стандартный (abusech.key)' if config.builtin_key() else 'не задан'}")
     return 0
 
 

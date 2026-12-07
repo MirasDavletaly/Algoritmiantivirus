@@ -55,7 +55,8 @@ $smoke = Join-Path $work "smoke-data"
 $info = & (Join-Path $app "avscan.exe") --data-dir $smoke info
 if ($LASTEXITCODE) { throw "avscan.exe info завершился с кодом $LASTEXITCODE" }
 if (-not ($info -match "eicar")) { throw "В собранной программе нет встроенных правил (rules\eicar.yar):`n$($info -join "`n")" }
-if ((Test-Path $key) -and -not ($info -match "Ключ abuse.ch:\s+стандартный")) { throw "Собранная программа не видит abusech.key" }
+# строка info «Ключ abuse.ch: стандартный (abusech.key)»; сверка по латинице — PowerShell 5.1 искажает кириллицу из вывода
+if ((Test-Path $key) -and -not ($info -match "\(abusech\.key\)")) { throw "Собранная программа не видит abusech.key" }
 
 if (-not $Iscc) {
     $Iscc = "HKLM:\SOFTWARE\WOW6432Node\Microsoft\Windows\CurrentVersion\Uninstall\Inno Setup 6_is1",
