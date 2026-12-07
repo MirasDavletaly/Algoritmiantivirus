@@ -88,7 +88,11 @@ def _lines(path: Path) -> Iterator[str]:
         with open(path, encoding="utf-8", errors="replace", newline="") as fh:
             yield from fh
         return
-    with zipfile.ZipFile(path) as zf:
+    try:
+        zf = zipfile.ZipFile(path)
+    except zipfile.BadZipFile:                     # страница ошибки или обрыв вместо архива — не роняет всё обновление
+        raise UpdateError(f"{path.name}: сервер прислал не zip-архив — повторите обновление позже") from None
+    with zf:
         member = next((n for n in zf.namelist() if n.lower().endswith((".csv", ".txt"))), None)
         if member is None:
             raise UpdateError(f"в архиве {path.name} нет CSV")

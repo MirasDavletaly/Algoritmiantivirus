@@ -247,6 +247,17 @@ def make_feeds(tmp_path):
     return zpath, tmp_path / "drop.json"
 
 
+def test_not_a_zip_is_update_error(tmp_path, monkeypatch):
+    """Страница ошибки вместо архива — «ThreatFox не обновлён», а не необработанный BadZipFile на всё обновление."""
+    monkeypatch.setattr(updater, "download", lambda url, dest, label: dest.write_text("<html>503</html>") and dest)
+    db = Database(tmp_path / "av.db")
+    try:
+        with pytest.raises(updater.UpdateError, match="не zip-архив"):
+            updater.update_network(db, "key", tmp_path)
+    finally:
+        db.close()
+
+
 def test_update_network(tmp_path, monkeypatch):
     zpath, drop = make_feeds(tmp_path)
     calls = []
