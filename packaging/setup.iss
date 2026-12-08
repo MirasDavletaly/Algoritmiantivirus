@@ -73,8 +73,9 @@ Name: "autostart"; Description: "{cm:AutostartTask}"
 Source: "{#Dist}\*"; DestDir: "{tmp}\Antivirus"; Flags: recursesubdirs createallsubdirs ignoreversion
 
 [Run]
-; setup.exe уже с правами администратора — окно программы откроется без второго запроса UAC
-Filename: "{code:InstallDir}\avgui.exe"; Description: "{cm:OpenApp}"; \
+; setup.exe уже с правами администратора — окно программы откроется без второго запроса UAC.
+; app — ссылка на текущую версию (версии рядом, этап 17): avgui.exe в корне папки установки нет
+Filename: "{code:InstallDir}\app\avgui.exe"; Description: "{cm:OpenApp}"; \
   Flags: postinstall nowait skipifsilent runascurrentuser; Check: Installed
 
 [Code]

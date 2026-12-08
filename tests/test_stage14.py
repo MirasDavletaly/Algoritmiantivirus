@@ -307,3 +307,9 @@ def test_install_moves_aside_untrusted_data_and_ignores_planted_links(monkeypatc
     assert not (data / "rules.compiled").exists() and not (data / "link").exists()
     assert set(_aces(data)[1]) == {"S-1-5-18", "S-1-5-32-544"}
     assert _aces(outside / "victim.txt") == before and list(admin_place.glob("data.untrusted-*"))
+
+
+def test_setup_runs_the_installed_program():
+    """Кнопка «Открыть» в конце установки — app\\avgui.exe (версии рядом, этап 17), а не avgui.exe в корне папки."""
+    iss = (Path(__file__).parent.parent / "packaging" / "setup.iss").read_text(encoding="utf-8")
+    assert r'Filename: "{code:InstallDir}\app\avgui.exe"' in iss
