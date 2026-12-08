@@ -41,10 +41,15 @@ def shortcut_path() -> Path:
     return folder / f"{app_name()}.lnk"
 
 
+def desktop_path() -> Path:
+    """Ярлык на общем рабочем столе — для всех пользователей, как и в «Пуске»."""
+    from win32com.shell import shell, shellcon
+    return Path(shell.SHGetFolderPath(0, shellcon.CSIDL_COMMON_DESKTOPDIRECTORY, None, 0)) / f"{app_name()}.lnk"
+
+
 def shortcut_paths() -> list[Path]:
-    """Ярлык на языке установки и его имена на других языках (остались от установки на другом языке)."""
-    cur = shortcut_path()
-    return [cur] + [cur.with_name(f"{n}.lnk") for n in APP_NAMES if f"{n}.lnk" != cur.name]
+    """Ярлыки в «Пуске» и на рабочем столе — с именами на всех языках (остались от установки на другом языке)."""
+    return [p.with_name(f"{n}.lnk") for p in (shortcut_path(), desktop_path()) for n in APP_NAMES]
 
 
 def registered_target() -> Path | None:
@@ -204,11 +209,12 @@ def running_from(folder: Path) -> list[psutil.Process]:
     return out
 
 
-def _shortcut(target: Path) -> None:
+def _shortcut(path: Path, target: Path) -> None:
     import win32com.client
-    for old in shortcut_paths()[1:]:
-        old.unlink(missing_ok=True)
-    lnk = win32com.client.Dispatch("WScript.Shell").CreateShortcut(str(shortcut_path()))
+    for n in APP_NAMES:                         # имя на другом языке — от прошлой установки
+        path.with_name(f"{n}.lnk").unlink(missing_ok=True)
+    path.parent.mkdir(parents=True, exist_ok=True)
+    lnk = win32com.client.Dispatch("WScript.Shell").CreateShortcut(str(path))
     app = program_dir(target)
     lnk.TargetPath, lnk.WorkingDirectory = str(app / "avgui.exe"), str(app)
     lnk.Description = tr("Антивирус: проверки, находки, карантин, монитор",
@@ -263,7 +269,8 @@ def _layout(source: Path, target: Path) -> list[str]:
 
 
 def install(source: Path | None = None, target: Path | None = None, data: Path | None = None, *,
-            autostart: bool = True, shortcut: bool = True, register: bool = True, language: str = "") -> list[str]:
+            autostart: bool = True, shortcut: bool = True, desktop: bool = True, register: bool = True,
+            language: str = "") -> list[str]:
     """→ строки о сделанном. language — язык программы из установщика (en | ru): сохраняется в настройках.
     Без прав администратора — PermissionError; ошибки — OSError/RuntimeError."""
     if not is_admin():
@@ -307,8 +314,11 @@ def install(source: Path | None = None, target: Path | None = None, data: Path |
                   f"(database, quarantine and its key, settings, logs) — administrators and SYSTEM only, users "
                   f"can read only the reports (reports)"))
     if shortcut:
-        _shortcut(target)
+        _shortcut(shortcut_path(), target)
         out.append(tr(f"Ярлык в меню «Пуск»: {shortcut_path()}", f"\"Start\" menu shortcut: {shortcut_path()}"))
+    if desktop:
+        _shortcut(desktop_path(), target)
+        out.append(tr(f"Ярлык на рабочем столе: {desktop_path()}", f"Desktop shortcut: {desktop_path()}"))
     if register:
         _register(target)
         out.append(tr("Запись в «Приложения и возможности» — удаление оттуда или avscan uninstall от администратора",
@@ -355,7 +365,7 @@ def uninstall(target: Path | None = None, data: Path | None = None) -> list[str]
     if lnks := [p for p in shortcut_paths() if p.exists()]:
         for p in lnks:
             p.unlink()
-        out.append(tr("Ярлык из меню «Пуск» удалён", "\"Start\" menu shortcut removed"))
+        out.append(tr("Ярлыки в меню «Пуск» и на рабочем столе удалены", "\"Start\" menu and desktop shortcuts removed"))
     try:
         winreg.DeleteKeyEx(winreg.HKEY_LOCAL_MACHINE, UNINSTALL_KEY, winreg.KEY_WOW64_64KEY)
         out.append(tr("Запись в «Приложения и возможности» удалена", "\"Apps & features\" entry removed"))

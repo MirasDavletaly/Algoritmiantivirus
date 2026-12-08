@@ -52,14 +52,16 @@ en.AppName=Antivirus
 ru.AppName=Антивирус
 en.ShortcutTask=Antivirus shortcut in the Start menu (for all users)
 ru.ShortcutTask=Ярлык «Антивирус» в меню «Пуск» (для всех пользователей)
+en.DesktopTask=Antivirus shortcut on the desktop (for all users)
+ru.DesktopTask=Ярлык «Антивирус» на рабочем столе (для всех пользователей)
 en.AutostartTask=Real-time monitor at Windows sign-in (tray icon)
 ru.AutostartTask=Монитор в реальном времени при входе в Windows (значок в трее)
 en.OpenApp=Open Antivirus
 ru.OpenApp=Открыть Антивирус
 en.NotStarted=avscan.exe did not start:
 ru.NotStarted=avscan.exe не запустился:
-en.Installing=Installing to %1: folder permissions, shortcut, monitor…
-ru.Installing=Установка в %1: права папок, ярлык, монитор…
+en.Installing=Installing to %1: folder permissions, shortcuts, monitor…
+ru.Installing=Установка в %1: права папок, ярлыки, монитор…
 en.InstallFailed=Installation failed:
 ru.InstallFailed=Установка не выполнена:
 en.NotInstalled=Antivirus is not installed
@@ -67,6 +69,7 @@ ru.NotInstalled=Антивирус не установлен
 
 [Tasks]
 Name: "shortcut"; Description: "{cm:ShortcutTask}"
+Name: "desktop"; Description: "{cm:DesktopTask}"
 Name: "autostart"; Description: "{cm:AutostartTask}"
 
 [Files]
@@ -110,6 +113,8 @@ begin
   Params := 'install --target "' + InstallDir('') + '" --lang ' + ActiveLanguage;
   if not WizardIsTaskSelected('shortcut') then
     Params := Params + ' --no-shortcut';
+  if not WizardIsTaskSelected('desktop') then
+    Params := Params + ' --no-desktop';
   if not WizardIsTaskSelected('autostart') then
     Params := Params + ' --no-autostart';
   Log('avscan.exe ' + Params);

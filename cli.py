@@ -430,7 +430,7 @@ def cmd_install(args, data: Path, settings: config.Settings, db: Database) -> in
     try:
         lines = (install.uninstall(target, data) if args.cmd == "uninstall" else
                  install.install(None, target, data, autostart=not args.no_autostart, shortcut=not args.no_shortcut,
-                                 language=lang or ""))
+                                 desktop=not args.no_desktop, language=lang or ""))
     except (OSError, RuntimeError) as e:
         print(tr(f"Не выполнено: {e}", f"Failed: {e}"), file=sys.stderr)
         return 2
@@ -658,9 +658,11 @@ def main(argv: list[str] | None = None) -> int:
     m.add_argument("--limit", type=int, default=30, help=tr("events: сколько событий показать",
                                                             "events: how many events to show"))
     i = sub.add_parser("install", help=tr(
-        "установить собранную программу: Program Files, папка данных только для администраторов, ярлык в «Пуск», "
+        "установить собранную программу: Program Files, папка данных только для администраторов, ярлыки в «Пуск» и "
+        "на рабочем столе, "
         "монитор при входе (от администратора)",
-        "install the built program: Program Files, data folder for administrators only, \"Start\" menu shortcut, "
+        "install the built program: Program Files, data folder for administrators only, \"Start\" menu and desktop "
+        "shortcuts, "
         "monitor at sign-in (as administrator)"))
     i.add_argument("--target", help=tr("куда установить (по умолчанию Program Files\\Antivirus)",
                                        "where to install (default Program Files\\Antivirus)"))
@@ -668,6 +670,8 @@ def main(argv: list[str] | None = None) -> int:
                                                                   "don't start the monitor at Windows sign-in"))
     i.add_argument("--no-shortcut", action="store_true", help=tr("без ярлыка в меню «Пуск»",
                                                                  "no shortcut in the \"Start\" menu"))
+    i.add_argument("--no-desktop", action="store_true", help=tr("без ярлыка на рабочем столе",
+                                                                "no shortcut on the desktop"))
     i.add_argument("--lang", choices=tuple(i18n.LANGS), help=tr(
         "язык программы: en — английский, ru — русский (сохраняется в настройках)",
         "program language: en — English, ru — Russian (saved in settings)"))

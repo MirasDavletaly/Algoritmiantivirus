@@ -309,7 +309,35 @@ def test_install_moves_aside_untrusted_data_and_ignores_planted_links(monkeypatc
     assert _aces(outside / "victim.txt") == before and list(admin_place.glob("data.untrusted-*"))
 
 
-def test_setup_runs_the_installed_program():
-    """Кнопка «Открыть» в конце установки — app\\avgui.exe (версии рядом, этап 17), а не avgui.exe в корне папки."""
+def test_shortcuts_start_menu_and_desktop(tmp_path):
+    """Ярлыки в «Пуске» и на рабочем столе (пути — во временной папке, conftest) ведут на app\avgui.exe; ярлык с
+    именем на другом языке (прошлая установка) заменяется; удаление ищет оба места и оба имени."""
+    import _winapi
+    import win32com.client
+    target = tmp_path / "Antivirus"
+    (target / "versions" / "1.0").mkdir(parents=True)
+    _winapi.CreateJunction(str(target / "versions" / "1.0"), str(target / "app"))
+    old = install.desktop_path().with_name("Antivirus.lnk" if install.desktop_path().name != "Antivirus.lnk"
+                                           else "Антивирус.lnk")
+    old.parent.mkdir(parents=True)
+    old.write_bytes(b"")
+    for path in (install.shortcut_path(), install.desktop_path()):
+        install._shortcut(path, target)
+        lnk = win32com.client.Dispatch("WScript.Shell").CreateShortcut(str(path))
+        assert lnk.TargetPath.lower() == str(target / "app" / "avgui.exe").lower()
+    assert not old.exists()
+    assert {install.shortcut_path(), install.desktop_path()} <= set(install.shortcut_paths())
+    assert old in install.shortcut_paths()
+
+
+def test_setup_runs_the_installed_program_and_known_flags():
+    """Кнопка «Открыть» в конце установки — app\avgui.exe (версии рядом, этап 17), а не avgui.exe в корне папки;
+    флаги, которые setup.exe передаёт avscan install, есть в avscan."""
+    import re
     iss = (Path(__file__).parent.parent / "packaging" / "setup.iss").read_text(encoding="utf-8")
     assert r'Filename: "{code:InstallDir}\app\avgui.exe"' in iss
+    flags = set(re.findall(r"' (--no-[a-z]+)'", iss))
+    assert flags >= {"--no-shortcut", "--no-desktop", "--no-autostart"}
+    r = subprocess.run([sys.executable, str(Path(__file__).parent.parent / "cli.py"), "install", "--help"],
+                       capture_output=True, timeout=60, env={**os.environ, "AV_UTF8_OUTPUT": "1"})
+    assert all(f in r.stdout.decode("utf-8") for f in flags)

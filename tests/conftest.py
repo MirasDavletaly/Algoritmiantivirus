@@ -41,6 +41,15 @@ def no_real_user_folders(tmp_path_factory, monkeypatch):
 
 
 @pytest.fixture(autouse=True)
+def no_real_shortcuts(tmp_path, monkeypatch):
+    """Ярлыки программы в «Пуске» и на рабочем столе — во временной папке теста: установка и удаление в тестах (от
+    администратора) иначе создали бы или стёрли настоящие ярлыки установленного антивируса."""
+    from avcore import install
+    monkeypatch.setattr(install, "shortcut_path", lambda: tmp_path / "start" / f"{install.app_name()}.lnk")
+    monkeypatch.setattr(install, "desktop_path", lambda: tmp_path / "desktop" / f"{install.app_name()}.lnk")
+
+
+@pytest.fixture(autouse=True)
 def no_real_update_channel(tmp_path, monkeypatch):
     """Канал обновлений сборки разработчика (avcore/update_root.json и update_mirrors.json после release.ps1 init)
     тестам не виден: иначе обновление баз в тестах пошло бы в настоящий канал вместо подставных источников."""
