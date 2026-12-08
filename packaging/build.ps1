@@ -12,6 +12,7 @@
   файлов замедляет её и может держать файлы занятыми.
   Стандартный ключ abuse.ch (если пользователь не задал свой) берётся из <Out>\abusech.key и кладётся рядом с .exe.
   В репозитории его нет: он попал бы в историю git и в OneDrive. Нет файла — программа без стандартного ключа.
+  Канал баз настроен (этап 16, release.ps1 bases-init) — ключ в сборку не кладётся: базы собирает GitHub Actions.
 
 .EXAMPLE
   .\packaging\build.ps1
@@ -47,7 +48,11 @@ if ($LASTEXITCODE) { throw "Сборка PyInstaller не удалась (код
 
 $app = Join-Path $dist "Antivirus"
 $key = Join-Path $Out "abusech.key"
-if (Test-Path $key) { Copy-Item $key (Join-Path $app "abusech.key") -Force -ErrorAction Stop }
+# Канал баз настроен (release.ps1 bases-init: в update_mirrors.json есть "bases") — ключ abuse.ch программе не нужен
+$mirrors = Join-Path $PSScriptRoot "..\avcore\update_mirrors.json"
+$channel = (Test-Path $mirrors) -and ((Get-Content $mirrors -Raw) -match '"bases"')
+if ($channel) { Write-Host "Канал баз настроен — abusech.key в сборку не кладётся" }
+elseif (Test-Path $key) { Copy-Item $key (Join-Path $app "abusech.key") -Force -ErrorAction Stop }
 else { Write-Host "Нет $key — программа собирается без стандартного ключа abuse.ch" }
 # Проверка сборки: avscan.exe запускается, видит встроенные правила и базу (отдельная папка данных — не трогать
 # настоящую %ProgramData%\Antivirus)
@@ -56,7 +61,7 @@ $info = & (Join-Path $app "avscan.exe") --data-dir $smoke info
 if ($LASTEXITCODE) { throw "avscan.exe info завершился с кодом $LASTEXITCODE" }
 if (-not ($info -match "eicar")) { throw "В собранной программе нет встроенных правил (rules\eicar.yar):`n$($info -join "`n")" }
 # строка info «Ключ abuse.ch: стандартный (abusech.key)»; сверка по латинице — PowerShell 5.1 искажает кириллицу из вывода
-if ((Test-Path $key) -and -not ($info -match "\(abusech\.key\)")) { throw "Собранная программа не видит abusech.key" }
+if (-not $channel -and (Test-Path $key) -and -not ($info -match "\(abusech\.key\)")) { throw "Собранная программа не видит abusech.key" }
 
 if (-not $Iscc) {
     $Iscc = "HKLM:\SOFTWARE\WOW6432Node\Microsoft\Windows\CurrentVersion\Uninstall\Inno Setup 6_is1",

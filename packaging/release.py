@@ -33,6 +33,8 @@ REPO_DIR = Path.home() / "AntivirusBuild" / "updates-repo"     # локальн�
 DIST = Path.home() / "AntivirusBuild" / "dist" / "Antivirus"
 SRC = Path(__file__).resolve().parent.parent                   # исходники антивируса (только для init/publish)
 REPO_NAME = "antivirus-updates"
+TOOLS = {"release.py": SRC / "packaging" / "release.py", "bases.py": SRC / "packaging" / "bases.py",
+         **{f"avcore/{n}": SRC / "avcore" / n for n in ("__init__.py", "i18n.py", "db.py", "updater.py")}}
 
 WORKFLOW = """\
 # Онлайн-подпись (snapshot, timestamp) и публикация на GitHub Pages. Ключ — секрет ONLINE_KEY.
@@ -78,6 +80,63 @@ jobs:
           path: .
       - id: deploy
         uses: actions/deploy-pages@v5
+"""
+
+BASES_WORKFLOW = """\
+# Базы угроз (этап 16): каждые 4 часа скачать источники, проверить, загрузить изменившиеся файлы в выпуск bases,
+# подписать bases.json ключом баз (BASES_KEY), snapshot и timestamp — онлайн-ключом (ONLINE_KEY), выложить на Pages.
+# Ключ баз подписывает только пути bases/*: его кража позволяет подделать базы, но не программу.
+name: bases
+on:
+  schedule:
+    - cron: "23 */4 * * *"
+  workflow_dispatch:
+permissions:
+  contents: write
+  pages: write
+  id-token: write
+concurrency:
+  group: sign
+  cancel-in-progress: false
+jobs:
+  bases:
+    runs-on: ubuntu-latest
+    timeout-minutes: 90
+    environment:
+      name: github-pages
+      url: ${{ steps.deploy.outputs.page_url }}
+    env:
+      GH_TOKEN: ${{ github.token }}
+    steps:
+      - uses: actions/checkout@v7
+      - uses: actions/setup-python@v7
+        with:
+          python-version: "3.12"
+      - run: pip install tuf==7.0.1 cryptography yara-python
+      - run: python tools/bases.py build --repo . --out out --base-url "https://github.com/${{ github.repository }}/releases/download"
+        env:
+          ABUSECH_KEY: ${{ secrets.ABUSECH_KEY }}
+          BASES_KEY: ${{ secrets.BASES_KEY }}
+          ONLINE_KEY: ${{ secrets.ONLINE_KEY }}
+      - run: |
+          if [ -n "$(ls -A out)" ]; then gh release upload bases out/* --clobber; fi
+          rm -rf out
+      - run: |
+          git config user.name "github-actions[bot]"
+          git config user.email "41898282+github-actions[bot]@users.noreply.github.com"
+          git add metadata bases-state.json
+          git diff --cached --quiet || (git commit -m "bases" && git pull --rebase && git push)
+      - uses: actions/configure-pages@v6
+      - uses: actions/upload-pages-artifact@v5
+        with:
+          path: .
+      - id: deploy
+        uses: actions/deploy-pages@v5
+      - run: |
+          python tools/bases.py keep --repo . > "$RUNNER_TEMP/keep.txt"
+          test -s "$RUNNER_TEMP/keep.txt"
+          gh release view bases --json assets -q '.assets[].name' > "$RUNNER_TEMP/all.txt"
+          grep -vxF -f "$RUNNER_TEMP/keep.txt" "$RUNNER_TEMP/all.txt" | while read -r name; do gh release delete-asset bases "$name" -y; done || true
 """
 
 REPO_README = """\
@@ -300,8 +359,15 @@ def _run(*cmd, cwd=None, input_text=None) -> str:
     return r.stdout
 
 
+def copy_tools(dest: Path) -> None:
+    """Инструменты для репозитория выпусков: release.py, сборщик баз и нужная ему часть avcore (без Windows)."""
+    for rel, src in TOOLS.items():
+        (dest / rel).parent.mkdir(parents=True, exist_ok=True)
+        shutil.copyfile(src, dest / rel)
+
+
 def _push(message: str) -> None:
-    shutil.copyfile(__file__, REPO_DIR / "tools" / "release.py")
+    copy_tools(REPO_DIR / "tools")
     _run("git", "add", "-A", cwd=REPO_DIR)
     _run("git", "commit", "-q", "-m", message, cwd=REPO_DIR)
     _run("git", "push", "-q", cwd=REPO_DIR)
@@ -324,10 +390,9 @@ def cmd_init(owner: str) -> None:
     (REPO_DIR / ".github" / "workflows").mkdir(parents=True)
     (REPO_DIR / ".github" / "workflows" / "sign.yml").write_text(WORKFLOW, encoding="utf-8", newline="\n")
     (REPO_DIR / "README.md").write_text(REPO_README, encoding="utf-8", newline="\n")
-    (REPO_DIR / "tools").mkdir()
     name = f"{owner}/{REPO_NAME}"
     _run("git", "init", "-q", "-b", "main", cwd=REPO_DIR)
-    shutil.copyfile(__file__, REPO_DIR / "tools" / "release.py")
+    copy_tools(REPO_DIR / "tools")
     _run("git", "add", "-A", cwd=REPO_DIR)
     _run("git", "commit", "-q", "-m", "repository of signed releases", cwd=REPO_DIR)
     _run("gh", "repo", "create", name, "--public", "--source", REPO_DIR, "--remote", "origin", "--push",
@@ -400,6 +465,46 @@ def cmd_prune(keep: int) -> None:
     print("Удалены выпуски: " + (", ".join(dropped) or "нет"))
 
 
+def cmd_bases_init() -> None:
+    """Канал баз (один раз после init; повтор — смена ключа баз): ключ баз и ключ abuse.ch — в секреты, делегирование
+    bases/* в targets.json (пароль ключей выпусков), выпуск bases, workflow bases.yml и первая сборка."""
+    if not shutil.which("gh"):
+        sys.exit("нужен GitHub CLI: winget install GitHub.cli, затем gh auth login")
+    _run("gh", "auth", "status")
+    if not (REPO_DIR / "metadata").is_dir():
+        sys.exit(f"нет {REPO_DIR} — сначала release.ps1 init")
+    keyfile = Path.home() / "AntivirusBuild" / "abusech.key"
+    try:
+        abuse = keyfile.read_text(encoding="utf-8").strip()
+    except OSError:
+        abuse = ""
+    if not abuse:
+        sys.exit(f"нет ключа abuse.ch в {keyfile} — он нужен сборке баз (секрет ABUSECH_KEY)")
+    _run("git", "pull", "-q", "--rebase", cwd=REPO_DIR)
+    name = _run("gh", "repo", "view", "--json", "nameWithOwner", "-q", ".nameWithOwner", cwd=REPO_DIR).strip()
+    signer = load_key(KEYS_DIR / "targets.pem", _ask_password(False))
+    from cryptography.hazmat.primitives import serialization as ser
+    key = new_key()                                  # ключ баз — только в секрете, на диск не пишется
+    pem = key.private_bytes(ser.Encoding.PEM, ser.PrivateFormat.PKCS8, ser.NoEncryption()).decode()
+    _run("gh", "secret", "set", "BASES_KEY", "--repo", name, input_text=pem)
+    _run("gh", "secret", "set", "ABUSECH_KEY", "--repo", name, input_text=abuse)
+    add_delegation(Repo(REPO_DIR), CryptoSigner(key).public_key, signer)
+    (REPO_DIR / ".github" / "workflows" / "bases.yml").write_text(BASES_WORKFLOW, encoding="utf-8", newline="\n")
+    if subprocess.run(["gh", "release", "view", "bases", "--repo", name], capture_output=True).returncode:
+        _run("gh", "release", "create", "bases", "--repo", name, "--title", "Базы угроз", "--latest=false",
+             "--notes", "Файлы баз угроз (этап 16). Подписи — metadata/N.bases.json на Pages, программа проверяет их сама.")
+    _push("bases channel: delegation to the database key")
+    _run("gh", "workflow", "run", "bases.yml", "--repo", name)
+    owner = name.split("/")[0]
+    mirror = {"metadata": f"https://{owner.lower()}.github.io/{REPO_NAME}",
+              "bases": f"https://github.com/{name}/releases/download"}
+    (SRC / "avcore" / "update_mirrors.json").write_text(json.dumps([mirror], indent=1) + "\n", encoding="utf-8")
+    print("Готово: ключ баз — в секрете BASES_KEY (на диске его нет), ключ abuse.ch — в секрете ABUSECH_KEY; первая\n"
+          "сборка баз идёт в GitHub Actions (10–20 минут). Закоммитьте avcore/update_mirrors.json и выпустите версию\n"
+          "(release.ps1 publish <версия>): с ней программа берёт базы из канала, abusech.key в сборку не кладётся.\n"
+          "Сменить ключ баз — снова release.ps1 bases-init.")
+
+
 def _online_signer() -> Signer:
     from cryptography.hazmat.primitives.serialization import load_pem_private_key
     pem = os.environ.get("ONLINE_KEY", "")
@@ -422,6 +527,7 @@ def main(argv: list[str] | None = None) -> int:
     sub.add_parser("refresh", help="переподписать targets.json (срок — год) без выпуска")
     r = sub.add_parser("prune", help="оставить последние N выпусков")
     r.add_argument("--keep", type=int, default=5)
+    sub.add_parser("bases-init", help="один раз после init: канал баз (ключ баз, секреты, сборка каждые 4 часа)")
     o = sub.add_parser("online", help="подписать snapshot/timestamp онлайн-ключом (GitHub Actions, ONLINE_KEY)")
     o.add_argument("--repo", default=".")
     args = ap.parse_args(argv)
@@ -435,6 +541,8 @@ def main(argv: list[str] | None = None) -> int:
         cmd_refresh()
     elif args.cmd == "prune":
         cmd_prune(args.keep)
+    elif args.cmd == "bases-init":
+        cmd_bases_init()
     return 0
 
 

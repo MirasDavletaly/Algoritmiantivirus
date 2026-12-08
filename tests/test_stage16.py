@@ -523,3 +523,17 @@ def test_window_shows_channel_state(tmp_path, monkeypatch):
         assert ov.bases_banner.isHidden() and "Собраны" in ov.bases_sum.text()
     finally:
         w.close()
+
+
+# ---------- задача 8: копия инструментов для репозитория выпусков
+
+def test_tools_run_without_sources(channel, tmp_path):
+    """tools/ репозитория выпусков работает сам по себе: bases.py находит avcore и release.py рядом с собой."""
+    release.copy_tools(tmp_path / "tools")
+    assert sorted(p.name for p in (tmp_path / "tools" / "avcore").glob("*.py")) == \
+           ["__init__.py", "db.py", "i18n.py", "updater.py"]
+    channel.build()
+    r = subprocess.run([sys.executable, "-I", str(tmp_path / "tools" / "bases.py"), "keep", "--repo",
+                        str(channel.repo.path)], capture_output=True, text=True, encoding="utf-8", cwd=tmp_path)
+    assert r.returncode == 0, r.stderr
+    assert set(r.stdout.split()) == builder.keep(channel.repo.path)

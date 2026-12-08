@@ -12,15 +12,20 @@
               публикуется. Онлайн-подпись и выкладка на Pages — GitHub Actions, несколько минут.
   refresh   — переподписать targets.json (срок — год) без выпуска: раз в год, иначе программы перестанут доверять.
   prune     — оставить последние -Keep выпусков (лимит GitHub Pages — 1 ГБ).
+  bases-init — один раз после init (повтор — смена ключа баз): базы угроз через подписанный канал (этап 16). Ключ
+              баз — в секрет BASES_KEY (на диск не пишется), %USERPROFILE%\AntivirusBuild\abusech.key — в секрет
+              ABUSECH_KEY, workflow bases.yml (сборка каждые 4 часа). Пишет avcore\update_mirrors.json — закоммитить
+              и выпустить версию: с ней программа берёт базы из канала.
 
 .EXAMPLE
   .\packaging\release.ps1 init -Owner mylogin
   .\packaging\release.ps1 publish 0.2.0 -Notes "Обновление из окна программы"
   .\packaging\release.ps1 publish 0.3.0 -Notes "Проба" -Channel beta
   .\packaging\release.ps1 prune -Keep 5
+  .\packaging\release.ps1 bases-init
 #>
 param(
-    [Parameter(Mandatory, Position = 0)][ValidateSet("init", "publish", "refresh", "prune")][string]$Command,
+    [Parameter(Mandatory, Position = 0)][ValidateSet("init", "publish", "refresh", "prune", "bases-init")][string]$Command,
     [Parameter(Position = 1)][string]$Version,
     [string]$Owner,
     [string]$Notes = "",
