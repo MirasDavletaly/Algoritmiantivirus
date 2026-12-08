@@ -420,7 +420,7 @@ def cmd_monitor(args, data: Path, settings: config.Settings, db: Database) -> in
     return 0
 
 
-def cmd_install(args, data: Path, settings: config.Settings, db: Database) -> int:
+def cmd_install(args, data: Path) -> int:
     """Установка собранной программы (Program Files, права папок, ярлык, монитор при входе) или удаление."""
     from avcore import install
     target = Path(args.target) if args.target else None
@@ -703,6 +703,12 @@ def main(argv: list[str] | None = None) -> int:
     if args.data_dir:
         os.environ["AV_DATA_DIR"] = args.data_dir
         choose_language()                          # язык — из настроек этой папки данных
+    if args.cmd in ("install", "uninstall"):
+        # До папки данных: установка сама создаёт её сразу с нужными правами, а недоверенную отодвигает в сторону.
+        # data_dir() создал бы её с правами ProgramData (писать могут все), а журнал и база в ней — открытые файлы,
+        # из-за которых папку не переименовать: на чистом компьютере установка не проходила никогда
+        logging.basicConfig(level=logging.DEBUG if args.verbose else logging.WARNING, format="%(levelname)s %(message)s")
+        return cmd_install(args, config.data_path())
     data = config.data_dir()
     if not config.writable(data):
         print(tr(f"Папка данных {data} доступна на запись только администраторам (так её закрывает установка) — "
@@ -713,7 +719,7 @@ def main(argv: list[str] | None = None) -> int:
     setup_logging(data, args.verbose)
     settings = config.load_settings(data)
     db = Database(data / "av.db")
-    handler = {**dict.fromkeys(jobs.KINDS, cmd_job), "offline": cmd_offline, "update": cmd_update, "allow": cmd_allow, "quarantine": cmd_quarantine, "monitor": cmd_monitor, "install": cmd_install, "uninstall": cmd_install,
+    handler = {**dict.fromkeys(jobs.KINDS, cmd_job), "offline": cmd_offline, "update": cmd_update, "allow": cmd_allow, "quarantine": cmd_quarantine, "monitor": cmd_monitor,
                "driver": cmd_driver, "info": cmd_info, "update-program": cmd_update_program,
                "selftest": cmd_selftest}[args.cmd]
     try:

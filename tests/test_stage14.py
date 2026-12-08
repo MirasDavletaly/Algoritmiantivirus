@@ -148,6 +148,18 @@ def test_only_admins_write_reads_owner_and_dacl(tmp_path):
     assert not path_only_admins_write(str(tmp_path / "j"), REPLACE_MASK)
 
 
+def test_cli_install_does_not_touch_data_folder_first(monkeypatch, tmp_path):
+    """Чистый компьютер: avscan install не создаёт папку данных и не открывает в ней журнал и базу до установки. Иначе
+    папка получала права ProgramData (писать могут все), а открытые в ней файлы не давали её отодвинуть — установка
+    не проходила никогда («переименовать её не вышло»)."""
+    import cli
+    from avcore import install
+    data, seen = tmp_path / "data", {}
+    monkeypatch.setattr(install, "install", lambda source, target, d, **kw: seen.update(exists=d.exists(), data=d) or [])
+    assert cli.main(["--data-dir", str(data), "install", "--target", str(tmp_path / "t")]) == 0
+    assert seen == {"exists": False, "data": data}
+
+
 def test_admin_loads_only_admin_written_compiled_rules(tmp_path, monkeypatch):
     """yara.load разбирает скомпилированные правила без проверок: процесс администратора не загружает файл, который
     мог записать пользователь, а компилирует правила из исходников заново."""
