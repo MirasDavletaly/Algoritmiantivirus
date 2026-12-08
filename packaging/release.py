@@ -461,6 +461,7 @@ def cmd_publish(version: str, notes: str, channel: str, min_version: str | None,
             sys.exit("сборка не удалась")
     import tempfile
     os.environ["AV_UTF8_OUTPUT"] = "1"              # вывод avscan в канал — UTF-8
+    os.environ["AV_LANG"] = "ru"                    # строка самопроверки ниже сверяется по-русски (по умолчанию — en)
     with tempfile.TemporaryDirectory() as data:     # собранная программа запускается и знает свою версию
         out = _run(DIST / "avscan.exe", "--data-dir", data, "selftest")
     if f"Антивирус {version}:" not in out:
