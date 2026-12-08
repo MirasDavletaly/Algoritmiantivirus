@@ -40,6 +40,8 @@ SolidCompression=yes
 ; программа: avscan install --lang (RunInstall)
 ShowLanguageDialog=yes
 LanguageDetectionMethod=none
+; прошлый язык Inno хранит в записи деинсталлятора, а её нет (Uninstallable=no); и AppId (= AppName) — с {cm:…}
+UsePreviousLanguage=no
 
 [Languages]
 Name: "en"; MessagesFile: "compiler:Default.isl"
