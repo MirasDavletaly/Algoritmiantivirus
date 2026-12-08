@@ -17,6 +17,7 @@ dependencies = [
     "dissect.cim>=3.13,<4",    # офлайн: WMI-подписки из файлов репозитория. Лицензия AGPL-3.0 — см. README
     "cryptography>=50,<60",    # карантин: AES-256-GCM. До 48.0.1 в колёсах уязвимая OpenSSL (GHSA-537c-gmf6-5ccf)
     "PySide6-Essentials>=6.8,<7",   # окно (GUI). Лицензия LGPL-3.0
+    "tuf==7.0.1",              # обновление программы: проверка подписей выпусков (Apache-2.0/MIT)
 ]
 
 [project.optional-dependencies]

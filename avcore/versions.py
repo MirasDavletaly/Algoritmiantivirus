@@ -133,7 +133,7 @@ def selftest(vdir: Path, data: Path) -> tuple[bool, str]:
     try:
         r = subprocess.run([str(vdir / "avscan.exe"), "--data-dir", str(data), "selftest"], capture_output=True,
                            text=True, encoding="utf-8", errors="replace", timeout=120,
-                           creationflags=subprocess.CREATE_NO_WINDOW)
+                           env={**os.environ, "AV_UTF8_OUTPUT": "1"}, creationflags=subprocess.CREATE_NO_WINDOW)
     except (OSError, subprocess.TimeoutExpired) as e:
         return False, str(e)
     return r.returncode == 0, (r.stdout + r.stderr).strip()[-2000:]

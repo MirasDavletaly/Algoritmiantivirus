@@ -385,10 +385,16 @@ def test_request_file(tmp_path):
 
 # ---------- задача 4: консоль
 
-def test_cli_selftest(tmp_path, capsys):
+def test_cli_selftest(site, tmp_path, capsys):
     import cli
-    assert cli.main(["--data-dir", str(tmp_path), "selftest"]) == 0
+    data = tmp_path / "data"
+    data.mkdir()
+    assert cli.main(["--data-dir", str(data), "selftest"]) == 0         # root из сайта: подпись проверяется
     assert "самопроверка пройдена" in capsys.readouterr().out
+    root = json.loads(updclient.ROOT_FILE.read_bytes())
+    root["signed"]["expires"] = "2099-01-01T00:00:00Z"                  # подпись больше не сходится
+    updclient.ROOT_FILE.write_text(json.dumps(root))
+    assert cli.main(["--data-dir", str(data), "selftest"]) == 2
 
 
 def test_cli_update_program_check(site, installed, capsys):
@@ -488,3 +494,43 @@ def test_gui_busy_flag(win):
     assert progupdate.busy(win.data)
     win.set_busy(False)
     assert not progupdate.busy(win.data)
+
+
+# ---------- задача 7: публикация
+
+def test_prune_keeps_recent_and_channel_releases(site):
+    site.publish("1.0.0")
+    site.publish("1.1.0", channel="beta")
+    site.publish("1.2.0")
+    site.publish("1.3.0")
+    blobs = site.repo.targets_dir / "blobs"
+    before = set(os.listdir(blobs))
+    dropped = release.prune(site.repo, 1, site.targets_key)
+    assert dropped == ["1.0.0", "1.2.0"]                         # 1.1.0 остаётся: на неё указывает beta
+    assert sorted(site.repo.releases()) == ["1.1.0", "1.3.0"]
+    needed = set()
+    for man in (site.repo.targets_dir / "releases").glob("*.json"):
+        needed |= {m["sha256"] for m in json.loads(man.read_bytes())["files"].values()}
+    assert set(os.listdir(blobs)) == needed and needed < before   # нужное оставшимся — на месте, лишнего нет
+    assert len(list((site.repo.targets_dir / "releases").glob("*.json"))) == 2
+    release.sign_online(site.repo.path, site.online_key)
+    assert updclient.check(site.path / "meta").version == "1.3.0"
+    assert updclient.check(site.path / "meta", "beta").version == "1.3.0"
+
+
+def test_signing_keys_encrypted_with_password(tmp_path):
+    key = release.new_key()
+    release.save_key(key, tmp_path / "targets.pem", "пароль-1234")
+    assert b"ENCRYPTED PRIVATE KEY" in (tmp_path / "targets.pem").read_bytes()
+    signer = release.load_key(tmp_path / "targets.pem", "пароль-1234")
+    assert signer.public_key.keyid == release.CryptoSigner(key).public_key.keyid
+    with pytest.raises(SystemExit, match="неверный пароль"):
+        release.load_key(tmp_path / "targets.pem", "другой")
+    with pytest.raises(SystemExit, match="init"):
+        release.load_key(tmp_path / "нет.pem", "пароль-1234")
+
+
+def test_workflow_template_is_valid_yaml_shape():
+    w = release.WORKFLOW
+    assert "${{ secrets.ONLINE_KEY }}" in w and "tools/release.py online --repo ." in w
+    assert "	" not in w and "actions/deploy-pages@v5" in w

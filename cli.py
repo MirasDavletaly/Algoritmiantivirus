@@ -434,6 +434,11 @@ def cmd_selftest(args, data: Path, settings: config.Settings, db: Database) -> i
     import gui  # noqa: F401 — PySide6, design и всё, что импортирует окно
     for m in pkgutil.iter_modules(avcore.__path__, "avcore."):
         importlib.import_module(m.name)
+    from tuf.api.metadata import Metadata, Root     # проверка подписей обновлений работает в этой сборке
+    from avcore import updclient
+    if updclient.ROOT_FILE.is_file():
+        md = Metadata[Root].from_bytes(updclient.ROOT_FILE.read_bytes())
+        md.signed.verify_delegate(Root.type, md.signed_bytes, md.signatures)
     db.hash_count()
     engine = YaraEngine([config.BUNDLED_RULES, data / "rules"], data / "rules.compiled")
     print(f"Антивирус {avcore.__version__}: самопроверка пройдена (YARA {engine.version}, "

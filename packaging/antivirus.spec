@@ -11,6 +11,10 @@ ICON = os.environ.get("AV_ICON") or None
 EXCLUDES = ["tkinter", "unittest", "pydoc_data", "pytest", "IPython", "matplotlib", "numpy"]
 # Встроенные правила: avcore.config.BUNDLED_RULES = <папка avcore>/../rules → _internal\rules
 DATAS = [(str(ROOT / "rules" / "eicar.yar"), "rules")]
+# Обновление программы: открытые ключи и зеркала (их пишет packagingelease.py init). Без них сборка обновляется
+# только установщиком
+DATAS += [(str(ROOT / "avcore" / n), "avcore") for n in ("update_root.json", "update_mirrors.json")
+          if (ROOT / "avcore" / n).is_file()]
 
 
 def analysis(script):
