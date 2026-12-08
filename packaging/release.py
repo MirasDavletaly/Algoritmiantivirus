@@ -18,6 +18,7 @@ import os
 import shutil
 import subprocess
 import sys
+import time
 from datetime import datetime, timedelta, timezone
 from pathlib import Path
 
@@ -366,6 +367,19 @@ def copy_tools(dest: Path) -> None:
         shutil.copyfile(src, dest / rel)
 
 
+def _dispatch(name: str, workflow: str) -> None:
+    """Запустить workflow. Только что загруженный GitHub находит не сразу (HTTP 404) — несколько попыток; не вышло —
+    подсказка, а не ошибка: всё остальное уже сделано."""
+    for _ in range(12):
+        r = subprocess.run(["gh", "workflow", "run", workflow, "--repo", name], capture_output=True, text=True,
+                           encoding="utf-8", errors="replace")
+        if not r.returncode:
+            return
+        time.sleep(5)
+    print(f"{workflow} не запущен ({(r.stderr or r.stdout).strip()}) — запустите сами: "
+          f"gh workflow run {workflow} --repo {name}")
+
+
 def _push(message: str) -> None:
     copy_tools(REPO_DIR / "tools")
     _run("git", "add", "-A", cwd=REPO_DIR)
@@ -413,7 +427,7 @@ def cmd_init(owner: str) -> None:
     mirror = f"https://{owner.lower()}.github.io/{REPO_NAME}"
     (SRC / "avcore" / "update_mirrors.json").write_text(json.dumps([mirror], indent=1) + "\n", encoding="utf-8")
     _run("gh", "api", "-X", "POST", f"repos/{name}/pages", "-f", "build_type=workflow")
-    _run("gh", "workflow", "run", "sign.yml", "--repo", name)
+    _dispatch(name, "sign.yml")
     print(f"Готово. Репозиторий https://github.com/{name}, зеркало {mirror}.\n"
           f"Ключи: {KEYS_DIR} (root.pem, targets.pem — сделайте копию на флешку, пароль не храните рядом).\n"
           f"Закоммитьте avcore/update_root.json и avcore/update_mirrors.json; выпуск — release.ps1 publish <версия>.")
@@ -503,7 +517,7 @@ def cmd_bases_init() -> None:
         _run("gh", "release", "create", "bases", "--repo", name, "--title", "Базы угроз", "--latest=false",
              "--notes", "Файлы баз угроз (этап 16). Подписи — metadata/N.bases.json на Pages, программа проверяет их сама.")
     _push("bases channel: delegation to the database key")
-    _run("gh", "workflow", "run", "bases.yml", "--repo", name)
+    _dispatch(name, "bases.yml")
     owner = name.split("/")[0]
     mirror = {"metadata": f"https://{owner.lower()}.github.io/{REPO_NAME}",
               "bases": f"https://github.com/{name}/releases/download"}
