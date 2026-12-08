@@ -14,9 +14,6 @@ import urllib.request
 from dataclasses import dataclass
 from pathlib import Path
 
-from tuf.api import exceptions as tuf_errors
-from tuf.ngclient import FetcherInterface, Updater
-
 from . import versions
 from .updater import USER_AGENT, UpdateError, _opener
 
@@ -40,28 +37,34 @@ def configured() -> bool:
     return ROOT_FILE.is_file() and bool(mirrors())
 
 
-class _Fetcher(FetcherInterface):
-    """Загрузчик TUF на urllib — как у обновления баз: системный прокси, только https при перенаправлении."""
+def _fetcher():
+    """Загрузчик TUF на urllib — как у обновления баз: системный прокси, только https при перенаправлении.
+    tuf импортируется здесь, а не при загрузке модуля: окно и монитор стартуют на ~0,25 с быстрее."""
+    from tuf.api import exceptions as tuf_errors
+    from tuf.ngclient import FetcherInterface
 
-    def _fetch(self, url: str):
-        req = urllib.request.Request(url, headers={"User-Agent": USER_AGENT})
-        try:
-            resp = _opener.open(req, timeout=30)
-        except urllib.error.HTTPError as e:
-            raise tuf_errors.DownloadHTTPError(f"HTTP {e.code}", e.code) from None
-        except TimeoutError as e:
-            raise tuf_errors.SlowRetrievalError from e
-        except (urllib.error.URLError, OSError, UpdateError) as e:
-            raise tuf_errors.DownloadError(str(getattr(e, "reason", e))) from e
+    class Fetcher(FetcherInterface):
+        def _fetch(self, url: str):
+            req = urllib.request.Request(url, headers={"User-Agent": USER_AGENT})
+            try:
+                resp = _opener.open(req, timeout=30)
+            except urllib.error.HTTPError as e:
+                raise tuf_errors.DownloadHTTPError(f"HTTP {e.code}", e.code) from None
+            except TimeoutError as e:
+                raise tuf_errors.SlowRetrievalError from e
+            except (urllib.error.URLError, OSError, UpdateError) as e:
+                raise tuf_errors.DownloadError(str(getattr(e, "reason", e))) from e
 
-        def chunks():
-            with resp:
-                try:
-                    while b := resp.read(65536):
-                        yield b
-                except OSError as e:
-                    raise tuf_errors.DownloadError(str(e)) from e
-        return chunks()
+            def chunks():
+                with resp:
+                    try:
+                        while b := resp.read(65536):
+                            yield b
+                    except OSError as e:
+                        raise tuf_errors.DownloadError(str(e)) from e
+            return chunks()
+
+    return Fetcher()
 
 
 @dataclass
@@ -105,9 +108,10 @@ def _release(man, version: str, mirror: str) -> Release:
 
 
 def _check(mirror: str, metadata_dir: Path, channel: str, root: bytes) -> Release:
+    from tuf.ngclient import Updater
     metadata_dir.mkdir(parents=True, exist_ok=True)
     with tempfile.TemporaryDirectory(dir=metadata_dir.parent) as tmp:
-        up = Updater(str(metadata_dir), f"{mirror}/metadata/", tmp, f"{mirror}/targets/", fetcher=_Fetcher(),
+        up = Updater(str(metadata_dir), f"{mirror}/metadata/", tmp, f"{mirror}/targets/", fetcher=_fetcher(),
                      bootstrap=root)
         up.refresh()
 

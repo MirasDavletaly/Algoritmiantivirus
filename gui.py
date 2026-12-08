@@ -32,7 +32,8 @@ from PySide6.QtWidgets import (QAbstractItemView, QApplication, QButtonGroup, QC
                                QSystemTrayIcon, QTableWidget, QTableWidgetItem, QTextBrowser, QVBoxLayout, QWidget)
 
 import design
-from avcore import config, files, jobs, quarantine, realtime, report, restorepoint, updater
+from avcore import __version__, config, files, jobs, progupdate, quarantine, realtime, report, restorepoint
+from avcore import updater, updclient
 from avcore.db import Database
 from avcore.models import SEVERITY_RU, Severity
 from avcore.winapi import is_admin, split_stream, system_dir
@@ -339,6 +340,15 @@ def decide_dialog(a: realtime.Alert) -> str | None:
     return choice.get(box.clickedButton())
 
 
+UPDATE_MODES = {"ask": "Спрашивать перед установкой", "auto": "Автоматически", "manual": "Только вручную"}
+UPDATE_CHANNELS = {"stable": "Стабильные выпуски", "beta": "Пробные (beta)"}
+
+
+def update_time(st: dict) -> str:
+    d = local_time(st.get("checked"))
+    return f"проверено {d:%d.%m.%Y %H:%M}" if d else "ещё не проверялось"
+
+
 class Task(QThread):
     """fn(task) в отдельном потоке. task.cancel — просьба прервать (её проверяет проверка файлов и модулей)."""
     line = Signal(str)
@@ -393,6 +403,12 @@ class Overview(QWidget):
         ban.addLayout(row(label(design.GLYPH["info"], "glyph"), self.access, self.elevate, stretch=False))
         self.access.setSizePolicy(QSizePolicy.Policy.Expanding, QSizePolicy.Policy.Preferred)
 
+        self.upd_banner, ub = card("banner", (16, 12, 16, 12))
+        self.upd_text = label("", wrap=True)
+        ub.addLayout(row(label(design.GLYPH["info"], "glyph"), self.upd_text,
+                         button("Подробнее и установка", lambda: win.go(win.settings_page)), stretch=False))
+        self.upd_text.setSizePolicy(QSizePolicy.Policy.Expanding, QSizePolicy.Policy.Preferred)
+
         prot, pl = card()
         self.monitor = label("", wrap=True, rich=True)          # цветная точка; текст экранирован
         self.monitor_on = button("Включить", win.start_monitor)
@@ -426,8 +442,17 @@ class Overview(QWidget):
         lay = scroll_page(self)[0]
         lay.addWidget(self.hero)
         lay.addWidget(self.banner)
+        lay.addWidget(self.upd_banner)
         lay.addLayout(cards)
         lay.addStretch(1)
+
+    def refresh_update(self) -> None:
+        avail = progupdate.load_state(self.win.data).get("available")
+        self.upd_banner.setVisible(bool(avail))
+        if avail:
+            notes = (avail.get("notes") or "").strip().splitlines()
+            self.upd_text.setText(f"Доступна новая версия программы — {avail['version']}"
+                                  + (f": {notes[0][:120]}" if notes else ""))
 
     def refresh(self) -> None:
         last = reports(self.win.data)
@@ -462,6 +487,7 @@ class Overview(QWidget):
                             "загрузочные области и кэш DNS не проверяются — они попадут в «не удалось проверить».")
         self.banner.setVisible(not self.win.admin)
         self.elevate.setVisible(not self.win.admin)
+        self.refresh_update()
         while self.bases.rowCount():
             self.bases.removeRow(0)
         info = jobs.db_info(self.win.db, None)
@@ -1138,6 +1164,18 @@ class SettingsPage(QWidget):
         self.log_toggle = Disclosure("Журнал обновления", self.log)
         self.allowed = table(["SHA-256", "Добавлен", "Комментарий"])
         self.allowed.setMinimumHeight(180)
+        self.upd_mode, self.upd_channel = design.Combo(), design.Combo()
+        for combo, items, value in ((self.upd_mode, UPDATE_MODES, s.update_mode),
+                                    (self.upd_channel, UPDATE_CHANNELS, s.update_channel)):
+            combo.addItems(list(items.values()))
+            combo.setCurrentIndex(list(items).index(value) if value in items else 0)
+            combo.setMinimumWidth(160)
+            combo.setMaximumWidth(260)
+        self.upd_status = label("", "muted", wrap=True)
+        self.upd_notes = label("", wrap=True)
+        self.upd_check = button("Проверить обновления", self.check_updates)
+        self.upd_install = button("Установить", self.install_update, primary=True)
+        self.upd_task: Task | None = None
         for w in (self.yara, self.max_size, self.workers):
             w.setMinimumWidth(160)
             w.setMaximumWidth(220)
@@ -1176,6 +1214,14 @@ class SettingsPage(QWidget):
         l3.addWidget(self.log_toggle)
         l3.addWidget(self.log)
 
+        prog, l5 = card()
+        f5 = QFormLayout()
+        f5.addRow("Устанавливать:", self.upd_mode)
+        f5.addRow("Канал:", self.upd_channel)
+        for it in (label("Обновления программы", "section"), self.upd_status, f5, self.upd_notes,
+                   row(self.upd_install, self.upd_check)):
+            l5.addLayout(it) if isinstance(it, QLayout) else l5.addWidget(it)
+
         allowed, l4 = card()
         l4.addWidget(label("Разрешённые файлы", "section"))
         l4.addWidget(label("Файлы, которые вы отметили как безопасные. Разрешение — по SHA-256 содержимого: изменённый "
@@ -1188,7 +1234,7 @@ class SettingsPage(QWidget):
 
         lay, outer = scroll_page(self, 960)
         lay.addWidget(title("Настройки"))
-        for c in (scan, prot, bases, allowed):
+        for c in (scan, prot, bases, prog, allowed):
             lay.addWidget(c)
         lay.addStretch(1)
         footer = row(button("Сохранить", self.save, primary=True))
@@ -1196,6 +1242,7 @@ class SettingsPage(QWidget):
         outer.addWidget(design.divider())
         outer.addLayout(footer)
         self.refresh_allowed()
+        self.refresh_update()
 
     def save(self) -> None:
         s = self.win.settings
@@ -1204,6 +1251,8 @@ class SettingsPage(QWidget):
         monitor = ([self.folders.item(i).text() for i in range(self.folders.count())], self.decoys.isChecked())
         changed = monitor != (s.monitor_folders, s.monitor_decoys) or s.show_weak != self.weak.isChecked()
         s.show_weak = self.weak.isChecked()
+        s.update_mode = list(UPDATE_MODES)[self.upd_mode.currentIndex()]
+        s.update_channel = list(UPDATE_CHANNELS)[self.upd_channel.currentIndex()]
         decoys_off = s.monitor_decoys and not monitor[1]
         s.monitor_folders, s.monitor_decoys = monitor
         config.save_settings(self.win.data, s)
@@ -1249,6 +1298,66 @@ class SettingsPage(QWidget):
         self.log.appendPlainText("Готово." if ok else "Готово, но не всё обновилось — см. строки с «!».")
         self.win.statusBar().showMessage("Базы обновлены" if ok else "Базы обновились не все — см. «Настройки»", 10000)
         self.win.overview.refresh()
+
+    def refresh_update(self) -> None:
+        st = progupdate.load_state(self.win.data)
+        avail = st.get("available") or {}
+        ready = updclient.configured()
+        checking = bool(self.upd_task and self.upd_task.isRunning())
+        parts = [f"Версия {__version__}", update_time(st)]
+        if not ready:
+            parts.append("источник обновлений в этой сборке не настроен — проверка недоступна")
+        elif st.get("error"):
+            parts.append(f"ошибка: {st['error']}")
+        elif st.get("result"):
+            parts.append(st["result"])
+        self.upd_status.setText("Проверяю обновления…" if checking else " · ".join(parts))
+        self.upd_check.setEnabled(ready and not checking)
+        self.upd_install.setVisible(bool(avail))
+        self.upd_install.setText(f"Установить {avail.get('version', '')}")
+        self.upd_notes.setVisible(bool(avail.get("notes")))
+        self.upd_notes.setText(f"Что нового в {avail.get('version')}:\n{avail.get('notes', '')}" if avail else "")
+
+    def check_updates(self) -> None:
+        self.save()
+        data, settings = self.win.data, self.win.settings
+        task = Task(lambda t: progupdate.run(data, settings, "check"), self)
+        task.done.connect(self.updates_checked)
+        task.failed.connect(lambda msg: self.updates_checked({"error": msg}))
+        task.finished.connect(self.refresh_update)
+        self.upd_task = task
+        task.start()
+        self.refresh_update()
+
+    def updates_checked(self, st: dict) -> None:
+        self.win.statusBar().showMessage(f"Обновления не проверены: {st['error']}" if st.get("error") else
+                                         st.get("result", ""), 10000)
+        self.win.overview.refresh_update()
+
+    def install_update(self) -> None:
+        avail = progupdate.load_state(self.win.data).get("available") or {}
+        if not avail:
+            return
+        if not progupdate.task_exists():
+            inform(self, "Обновление ставится только в установленной программе: установите её (Antivirus-Setup.exe), "
+                         "дальше новые версии — из этого окна.", error=True)
+            return
+        if self.win.task and self.win.task.isRunning():
+            inform(self, "Дождитесь окончания текущей операции: при установке обновления окно закроется.")
+            return
+        if not confirm(self, f"Установить версию {avail['version']}?\n\nОкно закроется, защита в реальном времени "
+                             "выключится на несколько секунд и запустится уже в новой версии. Если новая версия не "
+                             "запустится, вернётся текущая."):
+            return
+        progupdate.request(self.win.data, "install")
+        try:
+            progupdate.run_task()
+        except OSError as e:
+            inform(self, f"Установка не запущена: {e}", error=True)
+            return
+        self.upd_install.setEnabled(False)
+        self.upd_check.setEnabled(False)
+        self.upd_status.setText(f"Устанавливается версия {avail['version']} — окно закроется само")
 
     def refresh_allowed(self) -> None:
         self.allowed_rows = self.win.db.allow_list()
@@ -1407,7 +1516,11 @@ class MainWindow(QMainWindow):
         self.tray.show()
 
     def tick(self) -> None:
-        """Раз в 3 с: состояние монитора (он может работать в другом процессе) и новые события."""
+        """Раз в 3 с: состояние монитора (он может работать в другом процессе), новые события, итог обновления."""
+        if self.tray and (notice := progupdate.pop_notice(self.data)):
+            self.tray.showMessage("Антивирус", notice, QSystemTrayIcon.MessageIcon.Information, 10000)
+            self.settings_page.refresh_update()
+            self.overview.refresh_update()
         if self.isVisible():
             page = self.stack.currentWidget()
             if page is self.monitor_page:
@@ -1443,6 +1556,7 @@ class MainWindow(QMainWindow):
             after()
 
     def set_busy(self, busy: bool) -> None:
+        progupdate.set_busy(self.data, busy)        # автоматическая установка обновления ждёт конца операции
         for page in (self.scan_page, self.findings_page, self.settings_page, self.monitor_page):
             page.set_busy(busy)
         for b in self.overview.actions:

@@ -12,6 +12,8 @@ from pathlib import Path
 import pytest
 from securesystemslib.signer import CryptoSigner
 
+os.environ.setdefault("QT_QPA_PLATFORM", "offscreen")      # окно — без экрана
+
 from avcore import config, install, progupdate, updclient, versions
 from avcore.updater import UpdateError
 
@@ -432,3 +434,57 @@ def test_is_installed_accepts_version_folders(tmp_path, monkeypatch):
     assert install.is_installed(root / "versions" / "1.0.0")
     (tmp_path / "pfx").mkdir()
     assert not install.is_installed(tmp_path / "pfx") and not install.is_installed(tmp_path)
+
+
+# ---------- задача 6: окно
+
+@pytest.fixture
+def win(tmp_path, monkeypatch):
+    from PySide6.QtWidgets import QApplication
+    import gui
+    QApplication.instance() or QApplication([])
+    said = []
+    monkeypatch.setattr(gui, "confirm", lambda parent, text, title="": said.append(text) or True)
+    monkeypatch.setattr(gui, "inform", lambda parent, text, error=False: said.append(text))
+    data = tmp_path / "data"
+    data.mkdir()
+    w = gui.MainWindow(data)
+    w.said = said
+    yield w
+    w.close()
+
+
+def test_gui_update_card(win, monkeypatch):
+    page = win.settings_page
+    assert page.upd_mode.currentText() == "Спрашивать перед установкой"
+    assert page.upd_status.text().startswith(f"Версия {install.__version__}")
+    assert page.upd_install.isHidden() and win.overview.upd_banner.isHidden()
+    progupdate.save_state(win.data, {"available": {"version": "9.9.9", "notes": "Быстрее проверка\nИсправления"},
+                                     "result": "Доступна версия 9.9.9", "checked": "2026-12-08T12:00:00"})
+    page.refresh_update()
+    win.overview.refresh()
+    assert not page.upd_install.isHidden() and page.upd_install.text() == "Установить 9.9.9"
+    assert "Быстрее проверка" in page.upd_notes.text()
+    assert not win.overview.upd_banner.isHidden() and "9.9.9" in win.overview.upd_text.text()
+    page.upd_mode.setCurrentIndex(1)
+    page.upd_channel.setCurrentIndex(1)
+    page.save()
+    assert config.load_settings(win.data).update_mode == "auto"
+    assert config.load_settings(win.data).update_channel == "beta"
+    monkeypatch.setattr(progupdate, "task_exists", lambda: False)
+    page.install_update()
+    assert "только в установленной программе" in win.said[-1]
+    ran = []
+    monkeypatch.setattr(progupdate, "task_exists", lambda: True)
+    monkeypatch.setattr(progupdate, "run_task", lambda: ran.append(1))
+    page.install_update()
+    assert ran == [1] and progupdate.take_request(win.data) == "install"
+    assert "Окно закроется" in win.said[-1] and not page.upd_install.isEnabled()
+    assert "окно закроется само" in page.upd_status.text()
+
+
+def test_gui_busy_flag(win):
+    win.set_busy(True)
+    assert progupdate.busy(win.data)
+    win.set_busy(False)
+    assert not progupdate.busy(win.data)
