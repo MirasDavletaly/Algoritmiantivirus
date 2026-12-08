@@ -49,7 +49,7 @@ T = dict(LIGHT, scheme="light")     # текущая тема: apply() меня�
 GLYPH = {"home": "", "scan": "", "threats": "", "quarantine": "", "shield": "",
          "settings": "", "check": "", "info": "", "folder": "", "history": "",
          "warn": "", "bases": "", "sun": "", "moon": ""}
-GLYPH.update(power="\ue7e8")    # автозапуск
+GLYPH.update(bolt="\ue945", drive="\ueda2", power="\ue7e8")    # быстрая и полная проверка, автозапуск
 FAMILIES = {"ui": ("Segoe UI Variable Text", "Segoe UI"), "display": ("Segoe UI Variable Display", "Segoe UI"),
             "mono": ("Cascadia Mono", "Consolas", "Courier New"), "icons": ("Segoe Fluent Icons", "Segoe MDL2 Assets")}
 
@@ -159,6 +159,8 @@ QPushButton#ctaGhost:hover { background: $surface2; }
 QPushButton#cta:focus, QPushButton#ctaDanger:focus, QPushButton#ctaGhost:focus { border: 2px solid $text; }
 QPushButton#cta:disabled, QPushButton#ctaDanger:disabled, QPushButton#ctaGhost:disabled {
     background: $surface2; color: $faint; border-color: $border; }
+QPushButton#primary[big="true"] { border-radius: 10px; padding: 11px 28px; font-size: 15px; }
+QPushButton#primary[big="true"]:focus { padding: 10px 27px; }
 QPushButton#danger { color: $danger; }
 QPushButton#danger:disabled { color: $faint; }
 QPushButton#link { background: transparent; border: none; color: $accent_text; font-weight: 600; padding: 6px 2px; }
@@ -178,7 +180,14 @@ QPushButton#choice:checked { background: $accent_soft; border: 2px solid $accent
 QPushButton#choice:focus { border: 2px solid $focus; }
 QLabel#choiceTitle { font-size: 16px; font-weight: 600; background: transparent; }
 QLabel#choiceText { color: $muted; background: transparent; }
-QLabel#tag { color: $accent_text; font-size: 12px; font-weight: 600; background: transparent; }
+QLabel#tag { color: $accent_text; font-size: 12px; font-weight: 600; background: $accent_soft; border-radius: 9px;
+            padding: 1px 8px; }
+QLabel#choiceMeta { color: $muted; font-size: 12px; background: transparent; }
+QLabel#metaGlyph { font-family: "$icons"; font-size: 12px; color: $muted; background: transparent; }
+QLabel#choiceSmall { font-size: 14px; font-weight: 600; background: transparent; }
+QLabel#choiceIcon { font-family: "$icons"; font-size: 18px; color: $accent_text; background: $accent_soft;
+                    border-radius: 18px; min-width: 36px; max-width: 36px; min-height: 36px; max-height: 36px; }
+QLabel#choiceIcon[on="true"] { background: $accent; color: $on_accent; }
 QToolButton#disclosure { background: transparent; border: none; color: $accent_text; font-weight: 600;
                          padding: 4px 2px; }
 QToolButton#disclosure:hover { color: $accent_hover; }

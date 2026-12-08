@@ -89,19 +89,31 @@ def profiles() -> dict:
     return {**jobs.KINDS, "offline": tr("Офлайн-проверка", "Offline scan")}
 
 
-def scan_cards() -> list[tuple[str, str, str, str]]:
-    """Карточки выбора проверки: (вид, название, метка, описание)."""
+def scan_cards() -> list[tuple[str, str, str, str, str]]:
+    """Карточки выбора проверки: (вид, название, метка, описание, сколько идёт)."""
     return [("quick", tr("Быстрая", "Quick"), tr("Рекомендуется", "Recommended"),
              tr("Автозапуск, процессы и память, драйверы, загрузочные области, сеть и папки, где обычно прячутся "
-                "угрозы. Несколько минут.",
+                "угрозы.",
                 "Autorun, processes and memory, drivers, boot areas, network and the folders where threats usually "
-                "hide. A few minutes.")),
+                "hide."), tr("Несколько минут", "A few minutes")),
             ("full", tr("Полная", "Full"), "",
-             tr("Все диски целиком, всё из быстрой и поиск скрытого. Может занять час и больше.",
-                "All drives in full, everything from the quick scan, plus a search for hidden items. Can take an hour "
-                "or more.")),
+             tr("Все диски целиком, всё из быстрой и поиск скрытого.",
+                "All drives in full, everything from the quick scan, plus a search for hidden items."),
+             tr("Час и больше", "An hour or more")),
             ("scan", tr("Файлы и папки", "Files and folders"), "",
-             tr("Только то, что вы выберете.", "Only what you choose."))]
+             tr("Только то, что вы выберете.", "Only what you choose."), tr("Зависит от объёма", "Depends on the size"))]
+
+
+CARD_GLYPH = {"quick": "bolt", "full": "drive", "scan": "folder"}
+OTHER_LINE = Texts({     # плитки «Другие проверки» — одной строкой; подробно — KIND_HINT под выбранной
+    "autoruns": ("Службы, задачи, автозагрузка", "Services, tasks, startup"),
+    "memory": ("Запущенные процессы и их память", "Running processes and their memory"),
+    "drivers": ("Драйверы ядра, в том числе уязвимые", "Kernel drivers, vulnerable ones too"),
+    "rootkit": ("Скрытые процессы, файлы и перехваты", "Hidden processes, files and hooks"),
+    "boot": ("MBR, GPT, раздел EFI", "MBR, GPT, EFI partition"),
+    "network": ("Соединения, порты, hosts, DNS", "Connections, ports, hosts, DNS"),
+    "offline": ("Другая Windows: диск или папка", "Another Windows: a drive or folder"),
+})
 
 
 def threats_hint() -> str:
@@ -725,7 +737,7 @@ class Overview(QWidget):
         self.to_threats.setVisible(threats)           # при угрозах главное — разобраться с ними, проверка — вторая
         self.actions[0].setObjectName("ctaGhost" if threats else "cta")
         styled(self.actions[0])
-        self.cta_text.setText(threats_hint() if threats else scan_cards()[0][3])
+        self.cta_text.setText(threats_hint() if threats else "{} {}.".format(*scan_cards()[0][3:5]))
         self.win.set_badge(self.win.findings_page, n)
         self.refresh_monitor()
         self.refresh_quarantine()
@@ -779,21 +791,49 @@ class ScanPage(QWidget):
     def __init__(self, win: "MainWindow"):
         super().__init__()
         self.win = win
-        self.kind = design.Combo()
+        self.kind = design.Combo(self)      # выбранная проверка (карточки ставят её сюда); на странице не показан
+        self.kind.hide()
         for k, name in profiles().items():
             self.kind.addItem(name, k)
-        self.kind.setMinimumWidth(300)
         self.kind.currentIndexChanged.connect(self.kind_changed)
         self.choices = QButtonGroup(self)
         cards = QHBoxLayout()
         cards.setSpacing(14)
-        for kind, name, tag, text in scan_cards():
-            b = self.choice(name, tag, text)
-            b.clicked.connect(lambda _=False, k=kind: self.kind.setCurrentIndex(self.kind.findData(k)))
-            self.choices.addButton(b)
-            b.setProperty("kind", kind)
-            cards.addWidget(b, 1)
+        for kind, name, tag, text, meta in scan_cards():
+            cards.addWidget(self.add_choice(self.choice(name, tag, text, meta, CARD_GLYPH[kind]), kind), 1)
+        grid = QGridLayout()
+        grid.setSpacing(10)
+        main = {k for k, *_ in scan_cards()}
+        for i, (kind, name) in enumerate((k, n) for k, n in profiles().items() if k not in main):
+            grid.addWidget(self.add_choice(self.small_choice(name, OTHER_LINE.get(kind, "")), kind), i // 3, i % 3)
+        for c in range(3):
+            grid.setColumnStretch(c, 1)
+        other = column(grid)
+        self.other = Disclosure(tr("Другие проверки", "Other scans"), other)
 
+        self.what = label("", "section")
+        self.hint = label("", "muted", wrap=True)
+        self.start_button = button(tr("Начать проверку", "Start scan"), lambda: self.start(), primary=True)
+        styled(self.start_button, big=True)
+        self.cancel_button = button(tr("Остановить", "Stop"), self.cancel)
+        self.cancel_button.setEnabled(False)
+        self.cancel_button.hide()
+        for b in (self.start_button, self.cancel_button):
+            b.setSizePolicy(QSizePolicy.Policy.Fixed, QSizePolicy.Policy.Fixed)
+        head = QHBoxLayout()
+        head.setSpacing(12)
+        head.addWidget(column(self.what, self.hint, spacing=2), 1)
+        head.addWidget(self.cancel_button, 0, Qt.AlignmentFlag.AlignVCenter)
+        head.addWidget(self.start_button, 0, Qt.AlignmentFlag.AlignVCenter)
+
+        self.paths = QListWidget()
+        self.paths.setMinimumHeight(72)
+        self.paths.setMaximumHeight(120)
+        self.path_buttons = [button(tr("Добавить папку…", "Add folder…"), self.add_folder),
+                             button(tr("Добавить файл…", "Add file…"), self.add_file),
+                             button(tr("Убрать", "Remove"), lambda: [self.paths.takeItem(self.paths.row(i))
+                                                                     for i in self.paths.selectedItems()])]
+        self.paths_box = column(self.paths, row(*self.path_buttons))
         self.target = design.Combo()
         self.target.setMinimumWidth(420)
         self.targets_found = False
@@ -802,32 +842,17 @@ class ScanPage(QWidget):
                                              self.find_targets),
                                       button(tr("Выбрать диск или папку…", "Choose a drive or folder…"),
                                              self.pick_target)))
-        self.hint = label("", "muted", wrap=True)
-        other = column(row(label(tr("Проверка:", "Scan:")), self.kind), self.hint, self.offline_box)
-        self.other = Disclosure(tr("Другие проверки", "Other scans"), other)
-
-        self.paths = QListWidget()
-        self.paths.setMaximumHeight(120)
-        self.path_buttons = [button(tr("Добавить папку…", "Add folder…"), self.add_folder),
-                             button(tr("Добавить файл…", "Add file…"), self.add_file),
-                             button(tr("Убрать", "Remove"), lambda: [self.paths.takeItem(self.paths.row(i))
-                                                                     for i in self.paths.selectedItems()])]
-        self.paths_box, pl = card(margins=(18, 14, 18, 14))
-        pl.addWidget(label(tr("Что проверить", "What to scan"), "section"))
-        pl.addWidget(self.paths)
-        pl.addLayout(row(*self.path_buttons))
-
         self.no_cache = design.switch(tr("Перепроверить всё заново, без кэша проверенных файлов",
-                                     "Rescan everything, without the cache of scanned files"))
+                                         "Rescan everything, without the cache of scanned files"))
         self.deep = design.switch(tr("Память: ещё и YARA по данным процессов (дольше)",
-                                 "Memory: also run YARA on process data (slower)"))
-        options = column(self.no_cache, self.deep, spacing=6)
-        self.options = Disclosure(tr("Параметры", "Options"), options)
+                                     "Memory: also run YARA on process data (slower)"))
+        self.options = column(design.divider(), self.no_cache, self.deep, spacing=10)
+        action, al = card(margins=(22, 18, 22, 18))
+        al.setSpacing(14)
+        al.addLayout(head)
+        for w in (self.paths_box, self.offline_box, self.options):
+            al.addWidget(w)
 
-        self.start_button = button(tr("Начать проверку", "Start scan"), lambda: self.start(), primary=True)
-        self.cancel_button = button(tr("Остановить", "Stop"), self.cancel)
-        self.cancel_button.setEnabled(False)
-        self.cancel_button.hide()
         self.bar = QProgressBar()
         self.bar.setRange(0, 0)
         self.bar.setTextVisible(False)
@@ -847,39 +872,73 @@ class ScanPage(QWidget):
         lay = page_layout(self)
         lay.addWidget(title(tr("Проверка", "Scan")))
         lay.addLayout(cards)
-        for w in (self.other, other, self.paths_box, self.options, options):
+        for w in (self.other, other, action, self.run_card, self.log_toggle):
             lay.addWidget(w)
-        lay.addLayout(row(self.start_button, self.cancel_button))
-        lay.addWidget(self.run_card)
-        lay.addWidget(self.log_toggle)
         lay.addWidget(self.log, 10)
         lay.addStretch(1)
         self.kind_changed()
 
+    def add_choice(self, b: QPushButton, kind: str) -> QPushButton:
+        b.setProperty("kind", kind)
+        b.clicked.connect(lambda _=False, k=kind: self.kind.setCurrentIndex(self.kind.findData(k)))
+        self.choices.addButton(b)
+        return b
+
     @staticmethod
-    def choice(name: str, tag: str, text: str) -> QPushButton:
-        """Крупная карточка выбора проверки (кнопка с заголовком и пояснением)."""
+    def _choice_button(height: int) -> tuple[QPushButton, QVBoxLayout]:
         b = QPushButton()
         b.setObjectName("choice")
         b.setCheckable(True)
         b.setFocusPolicy(Qt.FocusPolicy.TabFocus)
         b.setCursor(Qt.CursorShape.PointingHandCursor)
-        b.setMinimumHeight(132)
+        b.setMinimumHeight(height)
         b.setSizePolicy(QSizePolicy.Policy.Expanding, QSizePolicy.Policy.Minimum)
-        head = QHBoxLayout()
-        parts = [label(name, "choiceTitle"), *([label(tag, "tag")] if tag else [])]
-        lay = QVBoxLayout(b)
-        lay.setContentsMargins(18, 16, 18, 16)
-        lay.setSpacing(6)
-        body = label(text, "choiceText", wrap=True)
-        for w in (*parts, body):
+        return b, QVBoxLayout(b)
+
+    @staticmethod
+    def _passive(*widgets: QWidget) -> None:
+        for w in widgets:                   # щелчок по тексту — щелчок по карточке
             w.setAttribute(Qt.WidgetAttribute.WA_TransparentForMouseEvents)
-        for w in parts:
-            head.addWidget(w)
+
+    @classmethod
+    def choice(cls, name: str, tag: str, text: str, meta: str = "", glyph: str | None = None) -> QPushButton:
+        """Крупная карточка выбора проверки: значок, метка, название, описание и сколько идёт."""
+        b, lay = cls._choice_button(168)
+        lay.setContentsMargins(18, 16, 18, 14)
+        lay.setSpacing(4)
+        head = QHBoxLayout()
+        b.icon = label(design.GLYPH[glyph], "choiceIcon") if glyph else None
+        if b.icon:
+            head.addWidget(b.icon)
         head.addStretch(1)
+        tag_l = label(tag, "tag") if tag else None
+        if tag_l:
+            head.addWidget(tag_l, 0, Qt.AlignmentFlag.AlignTop)
         lay.addLayout(head)
+        lay.addSpacing(6)
+        name_l, body = label(name, "choiceTitle"), label(text, "choiceText", wrap=True)
+        lay.addWidget(name_l)
         lay.addWidget(body)
         lay.addStretch(1)
+        extra = []
+        if meta:
+            clock, when = label(design.GLYPH["history"], "metaGlyph"), label(meta, "choiceMeta")
+            lay.addLayout(row(clock, when))
+            extra = [clock, when]
+        cls._passive(*[w for w in (b.icon, tag_l) if w], name_l, body, *extra)
+        return b
+
+    @classmethod
+    def small_choice(cls, name: str, text: str) -> QPushButton:
+        """Плитка «Другие проверки»: название и одна строка о том, что проверяется."""
+        b, lay = cls._choice_button(62)
+        b.icon = None
+        lay.setContentsMargins(14, 10, 14, 10)
+        lay.setSpacing(2)
+        name_l, body = label(name, "choiceSmall"), label(text, "choiceMeta", wrap=True)
+        lay.addWidget(name_l)
+        lay.addWidget(body)
+        cls._passive(name_l, body)
         return b
 
     def kind_changed(self) -> None:
@@ -887,17 +946,21 @@ class ScanPage(QWidget):
         self.choices.setExclusive(False)
         for b in self.choices.buttons():
             b.setChecked(b.property("kind") == kind)
+            if b.icon:
+                styled(b.icon, on=b.isChecked())
         self.choices.setExclusive(True)
         if kind not in {k for k, *_ in scan_cards()} and not self.other.isChecked():
-            self.other.setChecked(True)             # выбрана проверка из списка — список должно быть видно
-        self.hint.setText(KIND_HINT.get(kind, ""))
-        self.hint.setVisible(kind in KIND_HINT)
+            self.other.setChecked(True)             # выбрана проверка из «Других» — их должно быть видно
+        self.what.setText(profiles()[kind])
+        hint = KIND_HINT.get(kind) or (tr("Добавьте папки или файлы — проверятся только они.",
+                                          "Add folders or files: only they will be scanned.") if kind == "scan" else "")
+        self.hint.setText(hint)
+        self.hint.setVisible(bool(hint))
         for w in [self.paths, self.paths_box, *self.path_buttons]:
             w.setVisible(kind == "scan")
         self.deep.setVisible(kind in ("quick", "full", "memory"))
         self.no_cache.setVisible(kind != "offline")          # офлайн кэш не используется никогда
         self.options.setVisible(kind != "offline")
-        self.options.body.setVisible(kind != "offline" and self.options.isChecked())
         self.offline_box.setVisible(kind == "offline")
         if kind == "offline" and not self.targets_found:
             self.find_targets()

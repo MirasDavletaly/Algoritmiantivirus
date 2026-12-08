@@ -566,6 +566,19 @@ def test_switches_for_options_checkboxes_for_lists(win):
     assert not design.is_switch(w.findings_page.check_all)
 
 
+def test_scan_page_choices(win):
+    """Карточки и плитки «Другие проверки» — один выбор; карточка запуска показывает выбранную и её параметры."""
+    sp = win().scan_page
+    tile = next(b for b in sp.choices.buttons() if b.property("kind") == "memory")
+    tile.click()
+    assert sp.kind.currentData() == "memory" and sp.other.isChecked() and sp.what.text() == "Процессы и память"
+    assert not sp.deep.isHidden() and sp.paths.isHidden() and not sp.hint.isHidden()
+    card = next(b for b in sp.choices.buttons() if b.property("kind") == "scan")
+    card.click()
+    assert sp.kind.currentData() == "scan" and card.isChecked() and not tile.isChecked()
+    assert not sp.paths.isHidden() and sp.deep.isHidden() and card.icon.property("on")
+
+
 def test_tray_icons_and_status(win):
     for state in gui.TRAY:
         assert not gui.shield_icon(state).isNull()
