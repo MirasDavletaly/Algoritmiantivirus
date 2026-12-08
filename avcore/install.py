@@ -188,6 +188,14 @@ def _register(target: Path) -> None:
             winreg.SetValueEx(k, name, 0, winreg.REG_DWORD, 1)
 
 
+def set_display_version(target: Path, version: str) -> None:
+    """Версия в «Приложениях» после обновления из программы — только у зарегистрированной установки."""
+    if not is_installed(target):
+        return
+    with winreg.OpenKeyEx(winreg.HKEY_LOCAL_MACHINE, UNINSTALL_KEY, 0, winreg.KEY_SET_VALUE | winreg.KEY_WOW64_64KEY) as k:
+        winreg.SetValueEx(k, "DisplayVersion", 0, winreg.REG_SZ, version)
+
+
 def install(source: Path | None = None, target: Path | None = None, data: Path | None = None, *,
             autostart: bool = True, shortcut: bool = True, register: bool = True) -> list[str]:
     """→ строки о сделанном. Без прав администратора — PermissionError; ошибки — OSError/RuntimeError."""

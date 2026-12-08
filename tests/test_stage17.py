@@ -12,7 +12,7 @@ from pathlib import Path
 import pytest
 from securesystemslib.signer import CryptoSigner
 
-from avcore import updclient, versions
+from avcore import config, progupdate, updclient, versions
 from avcore.updater import UpdateError
 
 _spec = importlib.util.spec_from_file_location("av_release", Path(__file__).resolve().parent.parent / "packaging" /
@@ -227,3 +227,155 @@ def test_download_blobs(site, tmp_path):
     with pytest.raises(UpdateError, match="SHA-256|больше"):
         updclient.download_blobs(site.url, need, tmp_path / "dl")
     assert sorted(p.name for p in (tmp_path / "dl").iterdir()) == sorted(set(need) - {sha})
+
+
+# ---------- задача 3: порядок обновления
+
+class FakeMonitor:
+    healthy_result = running_result = True
+    calls: list = []
+
+    def __init__(self, data):
+        pass
+
+    def running(self):
+        return self.running_result
+
+    def stop(self, folders):
+        type(self).calls.append("stop")
+
+    def start(self):
+        type(self).calls.append("start")
+        return True
+
+    def healthy(self, since, timeout=60):
+        return self.healthy_result
+
+
+@pytest.fixture
+def installed(tmp_path, monkeypatch):
+    """Установленная программа 1.0.0 (versions + app) и папка данных; самопроверка и монитор подменены."""
+    root = tmp_path / "pf"
+    versions.link(root, make_version(root, "1.0.0", {**program("1.0.0"), "abusech.key": b"KEY"}))
+    monkeypatch.setattr(versions, "selftest", lambda vdir, data: (True, "ok"))
+    mon = type("Mon", (FakeMonitor,), {"calls": []})
+    monkeypatch.setattr(progupdate, "Monitor", mon)
+    monkeypatch.setattr(progupdate, "install_root", lambda: None)       # не трогать настоящую установку
+    return root, tmp_path / "data", mon
+
+
+def names(root):
+    return sorted(p.name for p in (root / "versions").iterdir())
+
+
+def test_update_installs_only_changed_files(site, installed):
+    root, data, mon = installed
+    hashes = site.publish("1.1.0", notes="Новое")
+    st = progupdate.run(data, config.Settings(update_mode="auto"), "auto", root)
+    assert st["error"] is None and st["result"] == "Обновлено до 1.1.0" and st["available"] is None
+    assert versions.current(root).name == "1.1.0" and names(root) == ["1.0.0", "1.1.0"]
+    assert (root / "app" / "avscan.exe").read_bytes() == b"scan 1.1.0"
+    assert (root / "app" / "abusech.key").read_bytes() == b"KEY"                    # не из выпуска — из текущей
+    assert site.blob_requests() == {hashes[r]["sha256"] for r in ("avscan.exe", "avgui.exe", "_internal/1.1.0.dll")}
+    assert mon.calls == ["stop", "start"]
+    assert not (data / "updates" / "download").exists()
+    assert progupdate.pop_notice(data) == "Обновлено до 1.1.0" and progupdate.pop_notice(data) is None
+    site.publish("1.2.0")
+    assert progupdate.run(data, config.Settings(), "install", root)["error"] is None
+    assert versions.current(root).name == "1.2.0" and names(root) == ["1.1.0", "1.2.0"]    # текущая и предыдущая
+
+
+def test_ask_and_manual_modes(site, installed):
+    root, data, _ = installed
+    site.publish("1.1.0")
+    st = progupdate.run(data, config.Settings(), "auto", root)                       # «Спрашивать» — по умолчанию
+    assert st["available"]["version"] == "1.1.0" and versions.current(root).name == "1.0.0"
+    assert progupdate.pop_notice(data).startswith("Доступна версия 1.1.0")
+    assert progupdate.run(data, config.Settings(), "auto", root).get("notice") is None   # не повторяется
+    assert progupdate.run(data, config.Settings(update_mode="auto"), "check", root)["available"]
+    assert versions.current(root).name == "1.0.0"
+    site.requests.clear()
+    progupdate.run(data, config.Settings(update_mode="manual"), "auto", root)
+    assert site.requests == []                                                       # «Вручную» — без сети
+
+
+def test_same_or_older_version_not_installed(site, installed):
+    root, data, _ = installed
+    site.publish("0.9.0")
+    st = progupdate.run(data, config.Settings(update_mode="auto"), "install", root)
+    assert st["available"] is None and st["result"] == "Установлена последняя версия"
+    assert versions.current(root).name == "1.0.0" and names(root) == ["1.0.0"]
+
+
+def test_failed_selftest_keeps_current(site, installed, monkeypatch):
+    root, data, mon = installed
+    site.publish("1.1.0")
+    monkeypatch.setattr(versions, "selftest", lambda vdir, data: (False, "Traceback\nImportError: x"))
+    st = progupdate.run(data, config.Settings(update_mode="auto"), "auto", root)
+    assert "самопроверку" in st["error"] and "ImportError" in st["error"] and st["bad"] == ["1.1.0"]
+    assert versions.current(root).name == "1.0.0" and names(root) == ["1.0.0"] and mon.calls == []
+    assert progupdate.pop_notice(data).startswith("Обновление до 1.1.0 отменено")
+    site.requests.clear()
+    st = progupdate.run(data, config.Settings(update_mode="auto"), "auto", root)    # авто плохую не ставит
+    assert st["error"] is None and "не прошла" in st["result"] and site.blob_requests() == set()
+
+
+def test_unhealthy_monitor_rolls_back(site, installed):
+    root, data, mon = installed
+    site.publish("1.1.0")
+    mon.healthy_result = False
+    st = progupdate.run(data, config.Settings(), "install", root)
+    assert "возвращена 1.0.0" in st["error"] and st["bad"] == ["1.1.0"]
+    assert versions.current(root).name == "1.0.0" and names(root) == ["1.0.0"]
+    assert mon.calls == ["stop", "start", "stop", "start"]
+
+
+def test_monitor_not_running_is_not_started(site, installed):
+    root, data, mon = installed
+    site.publish("1.1.0")
+    mon.running_result = False
+    assert progupdate.run(data, config.Settings(), "install", root)["error"] is None
+    assert mon.calls == ["stop"] and versions.current(root).name == "1.1.0"
+
+
+def test_min_version_requires_installer(site, installed):
+    root, data, _ = installed
+    site.publish("1.1.0", min_version="1.0.5")
+    st = progupdate.run(data, config.Settings(), "install", root)
+    assert "установщик" in st["error"] and versions.current(root).name == "1.0.0"
+
+
+def test_tampered_file_not_installed(site, installed):
+    root, data, _ = installed
+    hashes = site.publish("1.1.0")
+    (site.repo.targets_dir / "blobs" / hashes["avgui.exe"]["sha256"]).write_bytes(b"gui 1.1.X")
+    st = progupdate.run(data, config.Settings(), "install", root)
+    assert "SHA-256" in st["error"] and versions.current(root).name == "1.0.0" and names(root) == ["1.0.0"]
+
+
+def test_busy_defers_and_lock_refuses(site, installed):
+    root, data, _ = installed
+    site.publish("1.1.0")
+    progupdate.set_busy(data, True)
+    st = progupdate.run(data, config.Settings(update_mode="auto"), "auto", root)
+    assert st["available"]["version"] == "1.1.0" and versions.current(root).name == "1.0.0"
+    progupdate.set_busy(data, False)
+    with progupdate._locked(data / "updates" / "lock"):
+        with pytest.raises(UpdateError, match="уже идёт"):
+            progupdate.run(data, config.Settings(update_mode="auto"), "auto", root)
+    assert progupdate.run(data, config.Settings(update_mode="auto"), "auto", root)["error"] is None
+    assert versions.current(root).name == "1.1.0"
+
+
+def test_not_installed_checks_but_cannot_install(site, installed):
+    _, data, _ = installed
+    site.publish("1.1.0")
+    st = progupdate.run(data, config.Settings(), "install")
+    assert st["available"]["version"] == "1.1.0" and "установленной программе" in st["error"]
+
+
+def test_request_file(tmp_path):
+    progupdate.request(tmp_path, "install")
+    assert progupdate.take_request(tmp_path) == "install" and progupdate.take_request(tmp_path) is None
+    progupdate.request(tmp_path, "rm -rf")
+    assert progupdate.take_request(tmp_path) is None

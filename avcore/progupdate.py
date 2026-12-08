@@ -1,0 +1,341 @@
+"""Обновление программы из окна: проверка (TUF), загрузка изменённых файлов, сборка версии рядом с текущей,
+самопроверка, переключение app, проверка монитора и откат.
+
+Устанавливает задача «Antivirus Update» от SYSTEM (avscan update-program): раз в день и по кнопке окна (окно пишет
+updates\\request и запускает задачу). Проверку без установки окно делает само. Состояние — <данные>\\updates\\state.json,
+журнал — logs\\update.log."""
+import json
+import os
+import shutil
+import subprocess
+import sys
+import time
+from contextlib import contextmanager
+from datetime import datetime
+from pathlib import Path
+
+import msvcrt
+import psutil
+import pywintypes
+
+from . import __version__, install, realtime, updclient, versions
+from .db import Database
+from .updater import UpdateError
+
+TASK_NAME = "Antivirus Update"
+HEALTH_TIMEOUT = 60                 # с: новый монитор должен отметиться «жив»
+
+
+def _now() -> str:
+    return datetime.now().isoformat(timespec="seconds")
+
+
+def _dir(data: Path) -> Path:
+    return data / "updates"
+
+
+def load_state(data: Path) -> dict:
+    try:
+        st = json.loads((_dir(data) / "state.json").read_text(encoding="utf-8"))
+        return st if isinstance(st, dict) else {}
+    except (OSError, ValueError):
+        return {}
+
+
+def save_state(data: Path, st: dict) -> None:
+    p = _dir(data) / "state.json"
+    p.parent.mkdir(parents=True, exist_ok=True)
+    tmp = p.with_suffix(".tmp")
+    tmp.write_text(json.dumps(st, ensure_ascii=False, indent=1), encoding="utf-8")
+    os.replace(tmp, p)
+
+
+def _log(data: Path, msg: str) -> None:
+    p = data / "logs" / "update.log"
+    try:
+        p.parent.mkdir(parents=True, exist_ok=True)
+        if p.exists() and p.stat().st_size > 2**20:
+            os.replace(p, p.with_suffix(".log.1"))
+        with open(p, "a", encoding="utf-8") as f:
+            f.write(f"{_now()} {msg}\n")
+    except OSError:
+        pass
+
+
+@contextmanager
+def _locked(path: Path):
+    """Одно обновление за раз (задача, окно): замок на файле, снимается и при падении процесса."""
+    fd = os.open(path, os.O_RDWR | os.O_CREAT)
+    try:
+        try:
+            msvcrt.locking(fd, msvcrt.LK_NBLCK, 1)
+        except OSError:
+            raise UpdateError("обновление программы уже идёт") from None
+        yield
+    finally:
+        os.close(fd)
+
+
+def request(data: Path, action: str) -> None:
+    """Окно → задача: что сделать при следующем запуске ("check" | "install")."""
+    _dir(data).mkdir(parents=True, exist_ok=True)
+    (_dir(data) / "request").write_text(action, encoding="ascii")
+
+
+def take_request(data: Path) -> str | None:
+    p = _dir(data) / "request"
+    try:
+        action = p.read_text(encoding="ascii").strip()
+        p.unlink()
+    except (OSError, UnicodeDecodeError):
+        return None
+    return action if action in ("check", "install") else None
+
+
+def set_busy(data: Path, on: bool) -> None:
+    """Окно проверяет файлы: автоматическая установка ждёт (иначе остановила бы проверку вместе с окном)."""
+    p = _dir(data) / "busy"
+    try:
+        if on:
+            p.parent.mkdir(parents=True, exist_ok=True)
+            p.write_text(str(os.getpid()), encoding="ascii")
+        else:
+            p.unlink(missing_ok=True)
+    except OSError:
+        pass
+
+
+def busy(data: Path) -> bool:
+    try:
+        return psutil.pid_exists(int((_dir(data) / "busy").read_text(encoding="ascii")))
+    except (OSError, ValueError):
+        return False
+
+
+def pop_notice(data: Path) -> str | None:
+    """Сообщение для трея («Обновлено до X», «Доступна версия X», «Обновление отменено: …») — один раз."""
+    try:
+        with _locked(_dir(data) / "lock"):
+            st = load_state(data)
+            notice = st.pop("notice", None)
+            if notice:
+                save_state(data, st)
+            return notice
+    except (UpdateError, OSError):
+        return None
+
+
+def install_root() -> Path | None:
+    """Папка установленной программы по схеме A/B (versions\\ + app) или None."""
+    reg = install.registered_target()
+    return reg if reg and versions.current(reg) else None
+
+
+class Monitor:
+    """Монитор — задача при входе пользователя (realtime.TASK_NAME): остановить, запустить, дождаться «жив»."""
+
+    def __init__(self, data: Path):
+        self.data = data
+
+    def _state(self) -> dict | None:
+        db = Database(self.data / "av.db")
+        try:
+            return realtime.state(db)
+        finally:
+            db.close()
+
+    def running(self) -> bool:
+        return self._state() is not None
+
+    def stop(self, folders: list[Path]) -> None:
+        skip = {os.getppid()}               # app\avscan.exe, который перезапустил это обновление из настоящей папки
+        procs = list({p.pid: p for f in folders for p in install.running_from(f) if p.pid not in skip}.values())
+        for p in procs:
+            try:
+                p.kill()
+            except psutil.Error:
+                pass
+        psutil.wait_procs(procs, timeout=15)
+
+    def start(self) -> bool:
+        """Запустить задачу монитора, если её пользователь сейчас в Windows (иначе монитор стартует при входе)."""
+        try:
+            task = realtime._scheduler().GetFolder("\\").GetTask(realtime.TASK_NAME)
+            user = (task.Definition.Principal.UserId or "").rpartition("\\")[2].lower()
+            if not task.Enabled or user not in {u.name.lower() for u in psutil.users()}:
+                return False
+            task.Run(None)
+            return True
+        except pywintypes.com_error:
+            return False
+
+    def healthy(self, since: float, timeout: float = HEALTH_TIMEOUT) -> bool:
+        end = time.monotonic() + timeout
+        while time.monotonic() < end:
+            st = self._state()
+            try:
+                if st and psutil.Process(st["pid"]).create_time() >= since - 1:
+                    return True
+            except psutil.Error:
+                pass
+            time.sleep(2)
+        return False
+
+
+def _mark_bad(st: dict, version: str) -> None:
+    st["bad"] = sorted(set(st.get("bad", [])) | {version}, key=versions.parse)[-20:]
+
+
+def _install(data: Path, rel: updclient.Release, root: Path, cur_dir: Path | None, cur: str, st: dict) -> None:
+    if rel.min_version and versions.parse(cur) < versions.parse(rel.min_version):
+        raise UpdateError(f"версия {rel.version} ставится только поверх {rel.min_version} и новее — "
+                          f"скачайте установщик")
+    if cur_dir is None:
+        raise UpdateError("установить обновление можно только в установленной программе (установщик или "
+                          "avscan install)")
+    have: dict[str, Path] = {}
+    for path, m in versions.file_hashes(cur_dir).items():
+        have.setdefault(m["sha256"], cur_dir / path)
+    need = {m["sha256"]: m["size"] for m in rel.files.values() if m["sha256"] not in have}
+    dl = _dir(data) / "download"
+    got = updclient.download_blobs(rel.mirror, need, dl)
+    _log(data, f"{rel.version}: файлов {len(rel.files)}, новых {len(need)}, скачано {got // 1024} КБ")
+    vdir = versions.stage(root, rel.version, rel.files, have, dl, cur_dir)
+    ok, out = versions.selftest(vdir, data)
+    if not ok:
+        shutil.rmtree(vdir, ignore_errors=True)
+        _mark_bad(st, rel.version)
+        _log(data, f"{rel.version}: самопроверка не прошла:\n{out}")
+        raise UpdateError(f"версия {rel.version} не прошла самопроверку, оставлена {cur}"
+                          + (f": {out.splitlines()[-1]}" if out else ""))
+    mon = Monitor(data)
+    was_running = mon.running()
+    mon.stop([cur_dir, root / "app"])
+    since = time.time()
+    versions.link(root, vdir)
+    install.set_display_version(root, rel.version)
+    _log(data, f"переключено на {rel.version}")
+    if was_running:
+        if not mon.start():
+            _log(data, "монитор не перезапущен: его задачи нет или пользователь вышел — запустится при входе")
+        elif not mon.healthy(since):
+            mon.stop([vdir, root / "app"])
+            versions.link(root, cur_dir)
+            install.set_display_version(root, cur)
+            mon.start()
+            shutil.rmtree(vdir, ignore_errors=True)
+            _mark_bad(st, rel.version)
+            raise UpdateError(f"монитор версии {rel.version} не запустился за {HEALTH_TIMEOUT} с — возвращена {cur}")
+    versions.cleanup(root, {vdir.name, cur_dir.name})
+    shutil.rmtree(dl, ignore_errors=True)
+    st.update(current=rel.version, available=None, result=f"Обновлено до {rel.version}", updated=_now(),
+              notice=f"Обновлено до {rel.version}")
+    _log(data, f"обновлено до {rel.version}")
+
+
+def _run(data: Path, settings, action: str, root: Path | None, st: dict) -> None:
+    if action == "auto" and settings.update_mode == "manual":
+        return
+    root = root or install_root()
+    cur_dir = None
+    if root:
+        versions.repair(root)
+        cur_dir = versions.current(root)
+    cur = cur_dir.name if cur_dir else __version__
+    st["current"] = cur
+    rel = updclient.check(_dir(data) / "metadata", settings.update_channel)
+    st["checked"] = _now()
+    newer = versions.parse(rel.version) > versions.parse(cur)
+    was = (st.get("available") or {}).get("version")
+    st["available"] = {"version": rel.version, "notes": rel.notes, "date": rel.date} if newer else None
+    st["result"] = f"Доступна версия {rel.version}" if newer else "Установлена последняя версия"
+    _log(data, f"проверено: текущая {cur}, в канале {settings.update_channel} — {rel.version}")
+    if not newer or action == "check" or (action == "auto" and settings.update_mode != "auto"):
+        if newer and action == "auto" and rel.version != was:
+            st["notice"] = f"Доступна версия {rel.version} — установить: «Настройки» → «Обновления программы»"
+        return
+    if action == "auto" and rel.version in st.get("bad", []):
+        st["result"] = f"Версия {rel.version} не прошла проверку при установке — ждём следующую"
+        return
+    if action == "auto" and busy(data):
+        _log(data, "установка отложена: окно проверяет файлы")
+        return
+    try:
+        _install(data, rel, root, cur_dir, cur, st)
+    except (UpdateError, OSError, ValueError) as e:
+        st["notice"] = f"Обновление до {rel.version} отменено: {e}"
+        raise
+
+
+def run(data: Path, settings, action: str = "auto", root: Path | None = None) -> dict:
+    """action: auto (задача по расписанию: режим из настроек), check, install. → состояние (error — причина
+    неудачи). Второй одновременный запуск → UpdateError."""
+    _dir(data).mkdir(parents=True, exist_ok=True)
+    with _locked(_dir(data) / "lock"):
+        st = load_state(data)
+        st["error"] = None
+        try:
+            _run(data, settings, action, root, st)
+        except (UpdateError, OSError, ValueError) as e:
+            st["error"] = str(e)
+            _log(data, f"ошибка: {e}")
+        st["finished"] = _now()
+        save_state(data, st)
+        return st
+
+
+# ---------- задача «Antivirus Update» (SYSTEM)
+
+def _task():
+    return realtime._scheduler().GetFolder("\\").GetTask(TASK_NAME)
+
+
+def install_task(exe: str, data: Path) -> None:
+    """Раз в день (в случайное время 12–16 ч, пропущенный запуск — при первой возможности) и по кнопке окна.
+    Только из установленной программы: задача от SYSTEM из папки, куда пишет пользователь, — повышение прав."""
+    if getattr(sys, "frozen", False) and not install.is_installed(Path(exe).parent):
+        raise PermissionError("задача обновлений создаётся только для установленной программы")
+    svc = realtime._scheduler()
+    td = svc.NewTask(0)
+    td.RegistrationInfo.Description = "Проверка и установка обновлений антивируса (режим — в его настройках)"
+    td.Principal.UserId, td.Principal.LogonType, td.Principal.RunLevel = "SYSTEM", 5, 1      # служебная учётная
+    s = td.Settings
+    s.DisallowStartIfOnBatteries = s.StopIfGoingOnBatteries = False
+    s.StartWhenAvailable = True
+    s.ExecutionTimeLimit, s.MultipleInstances = "PT2H", 2
+    trigger = td.Triggers.Create(2)                                                       # ежедневно
+    trigger.StartBoundary = datetime.now().strftime("%Y-%m-%dT12:00:00")
+    trigger.DaysInterval, trigger.RandomDelay = 1, "PT4H"
+    action = td.Actions.Create(0)
+    action.Path = exe
+    action.Arguments = subprocess.list2cmdline(["--data-dir", str(data), "update-program"])
+    action.WorkingDirectory = os.path.dirname(exe)
+    try:
+        svc.GetFolder("\\").RegisterTaskDefinition(TASK_NAME, td, 6, "SYSTEM", None, 5)
+    except pywintypes.com_error as e:
+        raise realtime._com_error(e) from None
+
+
+def task_exists() -> bool:
+    try:
+        _task()
+        return True
+    except pywintypes.com_error:
+        return False
+
+
+def run_task() -> None:
+    try:
+        _task().Run(None)
+    except pywintypes.com_error as e:
+        raise realtime._com_error(e) from None
+
+
+def remove_task() -> bool:
+    try:
+        realtime._scheduler().GetFolder("\\").DeleteTask(TASK_NAME, 0)
+        return True
+    except pywintypes.com_error as e:
+        if realtime._scode(e) == -2147024894:                  # задачи нет
+            return False
+        raise realtime._com_error(e) from None
