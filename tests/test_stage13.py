@@ -552,6 +552,20 @@ def test_monitor_no_windows_only_urgent_toasts(win):
         p.kill()
 
 
+def test_switches_for_options_checkboxes_for_lists(win):
+    """Настройки — переключатели (как в параметрах Windows 11), выбор в списке — флажки."""
+    from PySide6.QtWidgets import QCheckBox, QStyle
+    import design
+    PM, style = QStyle.PixelMetric, design.Style()
+    sw, box = design.switch("вкл"), QCheckBox("выбрать")
+    assert (style.pixelMetric(PM.PM_IndicatorWidth, None, sw), style.pixelMetric(PM.PM_IndicatorHeight, None, sw)) == (40, 22)
+    assert style.pixelMetric(PM.PM_IndicatorWidth, None, box) == 18
+    w = win()
+    for option in (w.scan_page.no_cache, w.scan_page.deep, w.quarantine_page.allow, w.settings_page.weak):
+        assert design.is_switch(option)
+    assert not design.is_switch(w.findings_page.check_all)
+
+
 def test_tray_icons_and_status(win):
     for state in gui.TRAY:
         assert not gui.shield_icon(state).isNull()

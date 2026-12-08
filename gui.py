@@ -818,9 +818,9 @@ class ScanPage(QWidget):
         pl.addWidget(self.paths)
         pl.addLayout(row(*self.path_buttons))
 
-        self.no_cache = QCheckBox(tr("Перепроверить всё заново, без кэша проверенных файлов",
+        self.no_cache = design.switch(tr("Перепроверить всё заново, без кэша проверенных файлов",
                                      "Rescan everything, without the cache of scanned files"))
-        self.deep = QCheckBox(tr("Память: ещё и YARA по данным процессов (дольше)",
+        self.deep = design.switch(tr("Память: ещё и YARA по данным процессов (дольше)",
                                  "Memory: also run YARA on process data (slower)"))
         options = column(self.no_cache, self.deep, spacing=6)
         self.options = Disclosure(tr("Параметры", "Options"), options)
@@ -1231,7 +1231,7 @@ class QuarantinePage(QWidget):
         self.rows: list[dict] = []
         self.table = table(["№", tr("Состояние", "State"), tr("Добавлено", "Added"), tr("Что", "Type"),
                             tr("Объект", "Object"), tr("Причина", "Reason")])
-        self.allow = QCheckBox(tr("Возвращённые файлы добавить в разрешённые (не находить снова)",
+        self.allow = design.switch(tr("Возвращённые файлы добавить в разрешённые (не находить снова)",
                                   "Add restored files to the allowed list (don't flag them again)"))
         content = column(self.table, self.allow,
                          row(button(tr("Вернуть", "Restore"), lambda: self.restore(False)),
@@ -1543,17 +1543,17 @@ class SettingsPage(QWidget):
         self.folders = QListWidget()
         self.folders.addItems(s.monitor_folders)
         self.folders.setMaximumHeight(90)
-        self.decoys = QCheckBox(tr("Файлы-приманки в папках документов (скрытые «!avdecoy-do-not-touch.docx»: "
+        self.decoys = design.switch(tr("Файлы-приманки в папках документов (скрытые «!avdecoy-do-not-touch.docx»: "
                                    "шифровальщик трогает их первыми)",
                                    'Decoy files in document folders (hidden "!avdecoy-do-not-touch.docx": ransomware '
                                    'touches them first)'))
         self.decoys.setChecked(s.monitor_decoys)
-        self.weak = QCheckBox(tr("Показывать слабые признаки (уровень «Низкий»: среди них бывают ложные тревоги на "
+        self.weak = design.switch(tr("Показывать слабые признаки (уровень «Низкий»: среди них бывают ложные тревоги на "
                                  "обычных программах)",
                                  'Show weak indicators (severity "Low": some of them are false positives on ordinary '
                                  'programs)'))
         self.weak.setChecked(s.show_weak)
-        self.full = QCheckBox(tr("Скачать полный дамп MalwareBazaar заново (сотни МБ)",
+        self.full = design.switch(tr("Скачать полный дамп MalwareBazaar заново (сотни МБ)",
                                  "Download the full MalwareBazaar dump again (hundreds of MB)"))
         self.update_button = button(tr("Обновить базы", "Update databases"), self.update)
         self.log = QPlainTextEdit()

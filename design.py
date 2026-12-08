@@ -12,7 +12,8 @@ from string import Template
 from PySide6.QtCore import QPointF, QRectF, QSize, Qt, Signal
 from PySide6.QtGui import (QColor, QFont, QFontDatabase, QFontMetrics, QIcon, QImage, QPainter, QPainterPath, QPalette,
                            QPen, QPixmap, QPolygonF)
-from PySide6.QtWidgets import (QAbstractButton, QApplication, QButtonGroup, QComboBox, QFrame, QHBoxLayout, QLabel,
+from PySide6.QtWidgets import (QAbstractButton, QApplication, QButtonGroup, QCheckBox, QComboBox, QFrame, QHBoxLayout,
+                               QLabel,
                                QProxyStyle, QPushButton, QSizePolicy, QSpinBox, QStyle, QStyledItemDelegate,
                                QStyleOptionViewItem, QToolButton, QVBoxLayout, QWidget)
 
@@ -222,7 +223,7 @@ QScrollBar::handle:horizontal { background: $scroll; border-radius: 4px; min-wid
 QScrollBar::handle:hover { background: $faint; }
 QScrollBar::add-line, QScrollBar::sub-line { width: 0; height: 0; }
 QScrollBar::add-page, QScrollBar::sub-page { background: transparent; }
-QCheckBox { spacing: 8px; }
+QCheckBox { spacing: 10px; }
 QStatusBar { background: $bg; color: $muted; }
 QStatusBar::item { border: none; }
 QToolTip { background: $surface; color: $text; border: 1px solid $border; padding: 5px 8px; }
@@ -269,15 +270,77 @@ class SpinBox(QSpinBox):
         p.end()
 
 
+def is_switch(widget) -> bool:
+    return widget is not None and bool(widget.property("switch"))
+
+
+def switch(text: str) -> QCheckBox:
+    """Переключатель «вкл/выкл» для настройки (как в параметрах Windows 11); флажок — для выбора в списке."""
+    box = QCheckBox(text)
+    box.setProperty("switch", True)
+    box.setCursor(Qt.CursorShape.PointingHandCursor)
+    return box
+
+
+def draw_switch(p: QPainter, rect: QRectF, on: bool, enabled: bool, hover: bool) -> None:
+    """Дорожка-«пилюля»; выключен — контур и маленький кружок слева, включён — заливка акцентом и кружок справа."""
+    track = QRectF(rect.x() + 1, rect.center().y() - 10, 38, 20)
+    p.save()
+    p.setRenderHint(QPainter.RenderHint.Antialiasing)
+    if on:
+        p.setPen(Qt.PenStyle.NoPen)
+        p.setBrush(QColor(T["accent_hover" if hover else "accent"] if enabled else T["strong"]))
+        p.drawRoundedRect(track, 10, 10)
+        p.setBrush(QColor(T["on_accent"] if enabled else T["surface2"]))
+        p.drawEllipse(QPointF(track.right() - 10, track.center().y()), 6, 6)
+    else:
+        edge = T["text" if hover else "muted"] if enabled else T["border"]
+        p.setPen(QPen(QColor(edge), 1.5))
+        p.setBrush(QColor(T["surface2" if hover and enabled else "surface"]))
+        p.drawRoundedRect(track.adjusted(0.75, 0.75, -0.75, -0.75), 9.25, 9.25)
+        p.setPen(Qt.PenStyle.NoPen)
+        p.setBrush(QColor(edge))
+        p.drawEllipse(QPointF(track.left() + 10, track.center().y()), 5 if not hover else 5.5, 5 if not hover else 5.5)
+    p.restore()
+
+
+def draw_checkbox(p: QPainter, rect: QRectF, on: bool, mixed: bool, enabled: bool, hover: bool) -> None:
+    """Флажок: скруглённый квадрат, отмечен — заливка акцентом и белая галочка; под указателем — темнее."""
+    side = min(rect.width(), rect.height()) - 1
+    r = QRectF(rect.x() + 0.5, rect.center().y() - side / 2, side, side)
+    p.save()
+    p.setRenderHint(QPainter.RenderHint.Antialiasing)
+    if on or mixed:
+        p.setPen(Qt.PenStyle.NoPen)
+        p.setBrush(QColor(T["accent_hover" if hover else "accent"] if enabled else T["strong"]))
+        p.drawRoundedRect(r, 5, 5)
+        p.setPen(QPen(QColor(T["on_accent"] if enabled else T["surface2"]), 1.8, Qt.PenStyle.SolidLine,
+                      Qt.PenCapStyle.RoundCap, Qt.PenJoinStyle.RoundJoin))
+        x, y, k = r.x(), r.y(), side / 18
+        if mixed:
+            p.drawLine(QPointF(x + 5 * k, y + 9 * k), QPointF(x + 13 * k, y + 9 * k))
+        else:
+            p.drawPolyline(QPolygonF([QPointF(x + 4.8 * k, y + 9.3 * k), QPointF(x + 7.8 * k, y + 12.2 * k),
+                                      QPointF(x + 13.2 * k, y + 6.2 * k)]))
+    else:
+        p.setPen(QPen(QColor(T["text" if hover else "muted"] if enabled else T["border"]), 1.4))
+        p.setBrush(QColor(T["surface2" if hover and enabled else "surface"]))
+        p.drawRoundedRect(r.adjusted(0.7, 0.7, -0.7, -0.7), 4.5, 4.5)
+    p.restore()
+
+
 class Style(QProxyStyle):
-    """Fusion, но флажки и стрелки (поля чисел, списки, «▸ Подробнее») рисуются цветами темы: таблица стилей Qt
-    без картинок их не перекрашивает, а у Fusion в тёмной теме рамка флажка почти не видна."""
+    """Fusion, но флажки, переключатели и стрелки (поля чисел, списки, «▸ Подробнее») рисуются цветами темы:
+    таблица стилей Qt без картинок их не перекрашивает, а у Fusion в тёмной теме рамка флажка почти не видна."""
 
     def __init__(self):
         super().__init__("Fusion")
 
     def pixelMetric(self, metric, option=None, widget=None) -> int:
-        if metric in (QStyle.PixelMetric.PM_IndicatorWidth, QStyle.PixelMetric.PM_IndicatorHeight):
+        PM = QStyle.PixelMetric
+        if metric in (PM.PM_IndicatorWidth, PM.PM_IndicatorHeight):
+            if is_switch(widget):
+                return 40 if metric == PM.PM_IndicatorWidth else 22
             return 18
         return super().pixelMetric(metric, option, widget)
 
@@ -287,25 +350,11 @@ class Style(QProxyStyle):
                   PE.PE_IndicatorArrowDown: "down", PE.PE_IndicatorArrowRight: "right"}
         enabled = bool(option.state & S.State_Enabled)
         if element == PE.PE_IndicatorCheckBox:
-            on = bool(option.state & (S.State_On | S.State_NoChange))
-            side = min(option.rect.width(), option.rect.height()) - 1
-            r = QRectF(option.rect.x() + 0.5, option.rect.center().y() - side / 2, side, side)
-            p.save()
-            p.setRenderHint(QPainter.RenderHint.Antialiasing)
-            fill = T["accent"] if on and enabled else T["surface2"] if not enabled else T["surface"]
-            p.setPen(QPen(QColor(fill if on and enabled else T["faint"]), 1))
-            p.setBrush(QColor(fill))
-            p.drawRoundedRect(r, 4, 4)
-            if on:
-                p.setPen(QPen(QColor(T["on_accent"] if enabled else T["faint"]), 2, Qt.PenStyle.SolidLine,
-                              Qt.PenCapStyle.RoundCap, Qt.PenJoinStyle.RoundJoin))
-                x, y, k = r.x(), r.y(), side / 18
-                if option.state & S.State_NoChange:
-                    p.drawLine(QPointF(x + 5 * k, y + 9 * k), QPointF(x + 13 * k, y + 9 * k))
-                else:
-                    p.drawPolyline(QPolygonF([QPointF(x + 4.5 * k, y + 9.5 * k), QPointF(x + 7.5 * k, y + 12.5 * k),
-                                              QPointF(x + 13.5 * k, y + 6 * k)]))
-            p.restore()
+            on, hover = bool(option.state & S.State_On), bool(option.state & S.State_MouseOver)
+            if is_switch(widget):
+                draw_switch(p, QRectF(option.rect), on, enabled, hover)
+            else:
+                draw_checkbox(p, QRectF(option.rect), on, bool(option.state & S.State_NoChange), enabled, hover)
             return
         if element in arrows:
             chevron(p, QRectF(option.rect).center(), arrows[element],
