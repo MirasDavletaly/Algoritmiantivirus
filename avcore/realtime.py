@@ -37,7 +37,7 @@ import win32con
 import win32event
 import win32file
 
-from . import cmdline, config, etw, files, jobs, memory, persistence, processes, quarantine
+from . import APP_NAME, cmdline, config, etw, files, jobs, memory, persistence, processes, quarantine
 from .db import Database
 from .i18n import Texts, tr
 from .models import Finding, Severity
@@ -1097,8 +1097,8 @@ def install_autostart(exe: str, args: list[str]) -> None:
     svc = _scheduler()
     user = win32api.GetUserNameEx(win32con.NameSamCompatible)
     td = svc.NewTask(0)
-    td.RegistrationInfo.Description = tr("Монитор антивируса в реальном времени (значок в трее)",
-                                         "Antivirus real-time monitor (icon in the tray)")
+    td.RegistrationInfo.Description = APP_NAME + tr(": монитор в реальном времени (значок в трее)",
+                                                    ": real-time monitor (icon in the tray)")
     td.Principal.UserId, td.Principal.LogonType, td.Principal.RunLevel = user, 3, 1   # интерактивный вход, наивысшие
     s = td.Settings
     s.DisallowStartIfOnBatteries = s.StopIfGoingOnBatteries = False

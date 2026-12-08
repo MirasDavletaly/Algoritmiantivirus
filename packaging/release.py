@@ -455,6 +455,7 @@ def _avcore():
 
 def cmd_publish(version: str, notes: str, channel: str, min_version: str | None, build: bool) -> None:
     versions = _avcore()
+    import avcore
     versions.parse(version)
     if not (SRC / "avcore" / "update_root.json").is_file():
         sys.exit("обновления не настроены: сначала release.ps1 init")
@@ -475,16 +476,15 @@ def cmd_publish(version: str, notes: str, channel: str, min_version: str | None,
             sys.exit("сборка не удалась")
     import tempfile
     os.environ["AV_UTF8_OUTPUT"] = "1"              # вывод avscan в канал — UTF-8
-    os.environ["AV_LANG"] = "ru"                    # строка самопроверки ниже сверяется по-русски (по умолчанию — en)
     with tempfile.TemporaryDirectory() as data:     # собранная программа запускается и знает свою версию
         out = _run(DIST / "avscan.exe", "--data-dir", data, "selftest")
-    if f"Антивирус {version}:" not in out:
+    if f"{avcore.APP_NAME} {version}:" not in out:
         sys.exit(f"сборка в {DIST} — не версия {version}: {out.strip()}")
     files = versions.file_hashes(DIST)              # без abusech.key (KEEP_FILES)
     repo.add_release(version, files, DIST, signer, channel, notes, min_version)
     _push(f"release {version} ({channel})")
     print(f"Выпуск {version} ({channel}) отправлен: файлов {len(files)}. Онлайн-подпись и публикация — GitHub "
-          f"Actions (несколько минут). Установщик для новых установок: {DIST.parent.parent / 'Antivirus-Setup.exe'}.\n"
+          f"Actions (несколько минут). Установщик для новых установок: {DIST.parent.parent / avcore.SETUP_FILE}.\n"
           f"Закоммитьте avcore/__init__.py (версия {version}).")
 
 

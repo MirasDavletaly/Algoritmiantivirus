@@ -6,8 +6,8 @@
   Результат — папка <Out>\dist\Antivirus: avgui.exe (окно и монитор в трее), avscan.exe (консоль) и _internal
   (Python, библиотеки, встроенные правила). Python на целевом компьютере не нужен. Папку можно переносить целиком;
   установка в Program Files с закрытием прав — avscan.exe install из консоли администратора (см. README).
-  Если есть Inno Setup 6.4+ (бесплатный, https://jrsoftware.org/isdl.php), собирается и установщик
-  <Out>\Antivirus-Setup.exe (packaging\setup.iss): двойной щелчок → UAC → avscan.exe install.
+  Если есть Inno Setup 6.5.2+ (бесплатный, https://jrsoftware.org/isdl.php), собирается и установщик
+  <Out>\Algoritmi-Antivirus-Setup.exe (packaging\setup.iss): двойной щелчок → UAC → avscan.exe install.
   Права администратора для сборки не нужны. По умолчанию сборка идёт вне OneDrive: синхронизация тысяч мелких
   файлов замедляет её и может держать файлы занятыми.
   Стандартный ключ abuse.ch (если пользователь не задал свой) берётся из <Out>\abusech.key и кладётся рядом с .exe.
@@ -69,12 +69,15 @@ if (-not $Iscc) {
         ForEach-Object { (Get-ItemProperty $_ -ErrorAction SilentlyContinue).InstallLocation } | Where-Object { $_ } |
         ForEach-Object { Join-Path $_ "ISCC.exe" } | Where-Object { Test-Path $_ } | Select-Object -First 1
 }
-$setup = Join-Path $Out "Antivirus-Setup.exe"
+# имя программы и версия — из avcore\__init__.py (APP_NAME, __version__); имя файла — как SETUP_FILE там же
+$init = Get-Content (Join-Path $PSScriptRoot "..\avcore\__init__.py") -Raw -Encoding UTF8
+$name = [regex]::Match($init, 'APP_NAME = "([^"]+)"').Groups[1].Value
+$setup = Join-Path $Out (($name -replace ' ', '-') + "-Setup.exe")
 if ($Iscc) {
     Write-Host "Собираю установщик (Inno Setup, 1–2 минуты)…"
-    $version = [regex]::Match((Get-Content (Join-Path $PSScriptRoot "..\avcore\__init__.py") -Raw),
-                              '__version__ = "([^"]+)"').Groups[1].Value
-    & $Iscc /Q "/O$Out" "/DDist=$app" "/DAppVersion=$version" "/DIcon=$icon" (Join-Path $PSScriptRoot "setup.iss")
+    $version = [regex]::Match($init, '__version__ = "([^"]+)"').Groups[1].Value
+    & $Iscc /Q "/O$Out" "/DDist=$app" "/DAppName=$name" "/DAppVersion=$version" "/DIcon=$icon" `
+        (Join-Path $PSScriptRoot "setup.iss")
     if ($LASTEXITCODE) { throw "Установщик не собран (ISCC, код $LASTEXITCODE)" }
 }
 

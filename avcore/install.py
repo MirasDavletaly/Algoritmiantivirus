@@ -16,12 +16,13 @@ from pathlib import Path
 
 import psutil
 
-from . import __version__, config, realtime, versions
+from . import APP_NAME, PUBLISHER, __version__, config, realtime, versions
 from .db import Database
 from .i18n import tr
 from .winapi import REPLACE_MASK, is_admin, path_only_admins_write, system_dir, system_exe
 
-APP_NAMES = ("Antivirus", "Антивирус")     # i18n: keep — имена ярлыка на всех языках: удаление ищет любой
+# имена ярлыка: нынешнее и прежние (до Algoritmi — на языке установки); удаление и переустановка ищут любое
+APP_NAMES = (APP_NAME, "Antivirus", "Антивирус")     # i18n: keep
 EXES = ("avgui.exe", "avscan.exe")
 UNINSTALL_KEY = r"SOFTWARE\Microsoft\Windows\CurrentVersion\Uninstall\Antivirus"
 SYSTEM, ADMINS, USERS = "*S-1-5-18", "*S-1-5-32-544", "*S-1-5-32-545"
@@ -32,8 +33,8 @@ def default_target() -> Path:
 
 
 def app_name() -> str:
-    """Имя программы для ярлыка и «Приложений» — на языке установки."""
-    return tr("Антивирус", "Antivirus")
+    """Имя программы для ярлыка и «Приложений»."""
+    return APP_NAME
 
 
 def shortcut_path() -> Path:
@@ -217,15 +218,15 @@ def _shortcut(path: Path, target: Path) -> None:
     lnk = win32com.client.Dispatch("WScript.Shell").CreateShortcut(str(path))
     app = program_dir(target)
     lnk.TargetPath, lnk.WorkingDirectory = str(app / "avgui.exe"), str(app)
-    lnk.Description = tr("Антивирус: проверки, находки, карантин, монитор",
-                         "Antivirus: scans, findings, quarantine, monitor")
+    lnk.Description = APP_NAME + tr(": проверки, находки, карантин, монитор",
+                                    ": scans, findings, quarantine, monitor")
     lnk.Save()
 
 
 def _register(target: Path) -> None:
     app = program_dir(target)
     with winreg.CreateKeyEx(winreg.HKEY_LOCAL_MACHINE, UNINSTALL_KEY, 0, winreg.KEY_SET_VALUE | winreg.KEY_WOW64_64KEY) as k:
-        for name, value in {"DisplayName": app_name(), "DisplayVersion": __version__, "Publisher": app_name(),
+        for name, value in {"DisplayName": app_name(), "DisplayVersion": __version__, "Publisher": PUBLISHER,
                             "InstallLocation": str(target), "DisplayIcon": str(app / "avgui.exe"),
                             # окно само запросит права (UAC), спросит подтверждение и покажет итог
                             "UninstallString": f'"{app / "avgui.exe"}" --uninstall'}.items():

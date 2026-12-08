@@ -5,15 +5,18 @@
 Элементы не хранят цветов: они берут их из T (текущая тема) при рисовании, а apply() при смене темы пересобирает
 палитру и таблицу стилей; то, что окно рисует само (HTML, значки), оно перерисовывает после неё.
 """
+from functools import cache
+from pathlib import Path
 from string import Template
 
 from PySide6.QtCore import QPointF, QRectF, QSize, Qt, Signal
-from PySide6.QtGui import (QColor, QFont, QFontDatabase, QFontMetrics, QIcon, QPainter, QPainterPath, QPalette, QPen,
-                           QPixmap, QPolygonF)
+from PySide6.QtGui import (QColor, QFont, QFontDatabase, QFontMetrics, QIcon, QImage, QPainter, QPainterPath, QPalette,
+                           QPen, QPixmap, QPolygonF)
 from PySide6.QtWidgets import (QAbstractButton, QApplication, QButtonGroup, QComboBox, QFrame, QHBoxLayout, QLabel,
                                QProxyStyle, QPushButton, QSizePolicy, QSpinBox, QStyle, QStyledItemDelegate,
                                QStyleOptionViewItem, QToolButton, QVBoxLayout, QWidget)
 
+import avcore
 from avcore.i18n import Texts
 
 # Белая тема: белое меню и карточки на чуть серой странице. Тёмная — сланцевая: меню темнее страницы, карточки
@@ -598,6 +601,42 @@ def shield_pixmap(color: str, mark: str | None = "check", size: int = 64, dpr: f
     _mark(p, mark)
     p.end()
     return pm
+
+
+LOGO = Path(avcore.__file__).resolve().parent / "logo.png"     # в сборке — _internal\avcore (antivirus.spec)
+ICON_SIZES = (16, 20, 24, 32, 40, 48, 64, 256)
+
+
+@cache
+def _logo() -> QImage:
+    return QImage(str(LOGO))
+
+
+def logo_pixmap(size: int, dpr: float = 1.0, badge: str | None = None, mark: str | None = None) -> QPixmap:
+    """Логотип Algoritmi; badge — кружок этого цвета с отметкой mark в правом нижнем углу (состояние защиты в трее)."""
+    pm, p = _canvas(size, dpr)
+    px = round(size * dpr)
+    p.drawImage(QRectF(0, 0, size, size), _logo().scaled(px, px, Qt.AspectRatioMode.KeepAspectRatio,
+                                                          Qt.TransformationMode.SmoothTransformation))
+    if badge:
+        r = QRectF(size * 0.5, size * 0.5, size * 0.5, size * 0.5)
+        p.setPen(Qt.PenStyle.NoPen)
+        p.setBrush(QColor(badge))
+        p.drawEllipse(r)
+        p.translate(r.topLeft())
+        p.scale(r.width() / 64, r.width() / 64)
+        p.setPen(QPen(QColor("#FFFFFF"), 9, Qt.PenStyle.SolidLine, Qt.PenCapStyle.RoundCap, Qt.PenJoinStyle.RoundJoin))
+        _mark(p, mark)
+    p.end()
+    return pm
+
+
+def logo_icon(badge: str | None = None, mark: str | None = None) -> QIcon:
+    """Значок окна, трея и .exe: логотип в стандартных размерах Windows — мелкие не размыты масштабированием Qt."""
+    icon = QIcon()
+    for s in ICON_SIZES:
+        icon.addPixmap(logo_pixmap(s, 1.0, badge, mark))
+    return icon
 
 
 def shield_badge(color: str, soft: str, mark: str | None = "check", size: int = 168, dpr: float = 1.0) -> QPixmap:

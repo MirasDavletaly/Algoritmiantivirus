@@ -10,7 +10,7 @@ import sys
 from collections import Counter
 from pathlib import Path
 
-from avcore import config, files, i18n, jobs, quarantine, report, restorepoint, updater
+from avcore import APP_NAME, config, files, i18n, jobs, quarantine, report, restorepoint, updater
 from avcore.db import Database
 from avcore.i18n import tr
 from avcore.models import SEVERITY_NAME, Severity
@@ -219,7 +219,7 @@ def restore_point(args) -> bool:
                  "No restore point is created (--no-restore-point)."))
         return True
     print(tr("Создание точки восстановления Windows…", "Creating a Windows restore point…"))
-    ok, msg = restorepoint.create(tr("Антивирус: перед лечением", "Antivirus: before neutralizing"))
+    ok, msg = restorepoint.create(APP_NAME + tr(": перед лечением", ": before neutralizing"))
     print((tr("Точка восстановления: ", "Restore point: ") if ok
            else tr("! Точка восстановления не создана: ", "! Restore point not created: ")) + msg)
     return ok or ask(tr("Продолжить без точки восстановления? Всё, что попадёт в карантин, можно вернуть командой "
@@ -494,8 +494,8 @@ def cmd_selftest(args, data: Path, settings: config.Settings, db: Database) -> i
     db.hash_count()
     engine = YaraEngine([config.BUNDLED_RULES, data / "rules"], data / "rules.compiled")
     v, n = avcore.__version__, len(engine.files)
-    print(tr(f"Антивирус {v}: самопроверка пройдена (YARA {engine.version}, правил: {n})",
-             f"Antivirus {v}: self-test passed (YARA {engine.version}, rules: {n})"))
+    print(f"{APP_NAME} {v}: " + tr(f"самопроверка пройдена (YARA {engine.version}, правил: {n})",
+                                 f"self-test passed (YARA {engine.version}, rules: {n})"))
     return 0
 
 

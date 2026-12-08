@@ -1,4 +1,4 @@
-; Установщик Antivirus-Setup.exe (Inno Setup 6.4+). Собирает packaging\build.ps1 после папки программы.
+; Установщик Algoritmi-Antivirus-Setup.exe (Inno Setup 6.5.2+). Собирает packaging\build.ps1 после папки программы.
 ;
 ; Сам setup.exe ничего не устанавливает: распаковывает собранную программу во временную папку и запускает её
 ; avscan.exe install. Копия в Program Files, права папок, ярлык, запись в «Приложениях» и монитор при входе — в
@@ -6,13 +6,18 @@
 ; (avgui --uninstall), повторный запуск setup.exe — обновление в ту же папку.
 
 #ifndef Dist
-  #error Собирайте через packaging\build.ps1: он передаёт /DDist, /DAppVersion и /DIcon
+  #error Собирайте через packaging\build.ps1: он передаёт /DDist, /DAppName, /DAppVersion и /DIcon
 #endif
+; картинки мастера (wizard-*.png) packaging\make_icon.py кладёт рядом со значком
+#define Pics ExtractFileDir(Icon)
 ; С 6.4 Setup с правами администратора создаёт {tmp} сразу с DACL «пользователю — только чтение и запуск»
 ; (CreateTempDir, LimitCurrentUserSidAccess). В старых версиях процесс того же пользователя без повышения прав
 ; успел бы подменить avscan.exe или DLL в {tmp}\Antivirus до запуска с правами администратора.
 #if VER < EncodeVer(6,4,0)
   #error Нужен Inno Setup 6.4 или новее: в старых временная папка установщика доступна на запись без повышения прав
+#endif
+#if VER < EncodeVer(6,5,2)
+  #error Нужен Inno Setup 6.5.2 или новее: картинки мастера — PNG
 #endif
 ; только для проверки без прав администратора: avscan install откажет, и видно, как setup.exe показывает ошибку
 #ifndef Privileges
@@ -20,9 +25,9 @@
 #endif
 
 [Setup]
-AppName={cm:AppName}
+AppName={#AppName}
 AppVersion={#AppVersion}
-AppPublisher={cm:AppName}
+AppPublisher=Algoritmi
 PrivilegesRequired={#Privileges}
 ArchitecturesAllowed=x64compatible
 ArchitecturesInstallIn64BitMode=x64compatible
@@ -33,14 +38,16 @@ Uninstallable=no
 DisableProgramGroupPage=yes
 WizardStyle=modern
 SetupIconFile={#Icon}
-OutputBaseFilename=Antivirus-Setup
+WizardSmallImageFile={#Pics}\wizard-small-58.png,{#Pics}\wizard-small-116.png
+WizardImageFile={#Pics}\wizard-164.png,{#Pics}\wizard-328.png
+OutputBaseFilename={#StringChange(AppName, " ", "-")}-Setup
 Compression=lzma2/max
 SolidCompression=yes
 ; язык установщика — окно выбора при запуске, по умолчанию английский (первый в [Languages]); тот же язык получает
 ; программа: avscan install --lang (RunInstall)
 ShowLanguageDialog=yes
 LanguageDetectionMethod=none
-; прошлый язык Inno хранит в записи деинсталлятора, а её нет (Uninstallable=no); и AppId (= AppName) — с {cm:…}
+; прошлый язык Inno хранит в записи деинсталлятора, а её нет (Uninstallable=no)
 UsePreviousLanguage=no
 
 [Languages]
@@ -48,24 +55,22 @@ Name: "en"; MessagesFile: "compiler:Default.isl"
 Name: "ru"; MessagesFile: "compiler:Languages\Russian.isl"
 
 [CustomMessages]
-en.AppName=Antivirus
-ru.AppName=Антивирус
-en.ShortcutTask=Antivirus shortcut in the Start menu (for all users)
-ru.ShortcutTask=Ярлык «Антивирус» в меню «Пуск» (для всех пользователей)
-en.DesktopTask=Antivirus shortcut on the desktop (for all users)
-ru.DesktopTask=Ярлык «Антивирус» на рабочем столе (для всех пользователей)
+en.ShortcutTask={#AppName} shortcut in the Start menu (for all users)
+ru.ShortcutTask=Ярлык «{#AppName}» в меню «Пуск» (для всех пользователей)
+en.DesktopTask={#AppName} shortcut on the desktop (for all users)
+ru.DesktopTask=Ярлык «{#AppName}» на рабочем столе (для всех пользователей)
 en.AutostartTask=Real-time monitor at Windows sign-in (tray icon)
 ru.AutostartTask=Монитор в реальном времени при входе в Windows (значок в трее)
-en.OpenApp=Open Antivirus
-ru.OpenApp=Открыть Антивирус
+en.OpenApp=Open {#AppName}
+ru.OpenApp=Открыть {#AppName}
 en.NotStarted=avscan.exe did not start:
 ru.NotStarted=avscan.exe не запустился:
 en.Installing=Installing to %1: folder permissions, shortcuts, monitor…
 ru.Installing=Установка в %1: права папок, ярлыки, монитор…
 en.InstallFailed=Installation failed:
 ru.InstallFailed=Установка не выполнена:
-en.NotInstalled=Antivirus is not installed
-ru.NotInstalled=Антивирус не установлен
+en.NotInstalled={#AppName} is not installed
+ru.NotInstalled={#AppName} не установлен
 
 [Tasks]
 Name: "shortcut"; Description: "{cm:ShortcutTask}"

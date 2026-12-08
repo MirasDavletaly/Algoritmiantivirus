@@ -33,7 +33,7 @@ from PySide6.QtWidgets import (QAbstractItemView, QApplication, QButtonGroup, QC
                                QSystemTrayIcon, QTableWidget, QTableWidgetItem, QTextBrowser, QVBoxLayout, QWidget)
 
 import design
-from avcore import __version__, config, files, jobs, progupdate, quarantine, realtime, report, restorepoint
+from avcore import APP_NAME, SETUP_FILE, __version__, config, files, jobs, progupdate, quarantine, realtime, report, restorepoint
 from avcore import bases, updater, updclient
 from avcore.db import Database
 from avcore import i18n
@@ -127,7 +127,7 @@ def confirm(parent: QWidget | None, text: str, title: str | None = None) -> bool
 
 def inform(parent: QWidget | None, text: str, error: bool = False) -> None:
     icon = QMessageBox.Icon.Warning if error else QMessageBox.Icon.Information
-    plain(QMessageBox(icon, tr("Антивирус", "Antivirus"), text, QMessageBox.StandardButton.Ok, parent)).exec()
+    plain(QMessageBox(icon, APP_NAME, text, QMessageBox.StandardButton.Ok, parent)).exec()
 
 
 def listing(lines: list[str]) -> str:
@@ -312,10 +312,12 @@ def elevate(data: Path, *extra: str) -> bool:
     return ctypes.windll.shell32.ShellExecuteW(None, "runas", exe, subprocess.list2cmdline(args), None, 1) > 32
 
 
-def shield_icon(state: str, size: int = 64) -> QIcon:
-    """Значок монитора: щит цвета состояния (TRAY), с галочкой, когда защита работает, с «!» — когда ждёт решения.
-    Рисуется в координатах 64×64 и масштабируется (значок .exe — packaging/make_icon.py)."""
-    return QIcon(design.shield_pixmap(TRAY[state], {"alert": "!", "off": None}.get(state, "check"), size))
+def shield_icon(state: str) -> QIcon:
+    """Значок окна и трея: логотип; когда защита не в полном режиме — кружок цвета состояния (TRAY) в углу: с «!» —
+    ждёт решения, с галочкой — ограниченная, пустой — выключена (значок .exe — packaging/make_icon.py)."""
+    if state == "full":
+        return design.logo_icon()
+    return design.logo_icon(TRAY[state], {"alert": "!", "off": None}.get(state, "check"))
 
 
 def state_badge(state: str, size: int, widget: QWidget) -> QPixmap:
@@ -1607,8 +1609,8 @@ class SettingsPage(QWidget):
             return
         if not progupdate.task_exists():
             inform(self, tr("Обновление ставится только в установленной программе: установите её "
-                            "(Antivirus-Setup.exe), дальше новые версии — из этого окна.",
-                            "Updates install only in the installed program: install it (Antivirus-Setup.exe), then "
+                            f"({SETUP_FILE}), дальше новые версии — из этого окна.",
+                            f"Updates install only in the installed program: install it ({SETUP_FILE}), then "
                             "get new versions from this window."), error=True)
             return
         if self.win.task and self.win.task.isRunning():
@@ -1684,7 +1686,7 @@ class MainWindow(QMainWindow):
         self.bridge.failed.connect(self.monitor_failed)
         self.tray: QSystemTrayIcon | None = None
         self.host = host
-        self.setWindowTitle(tr("Антивирус", "Antivirus") + (tr(" — администратор", " — administrator") if self.admin
+        self.setWindowTitle(APP_NAME + (tr(" — администратор", " — administrator") if self.admin
                                                              else ""))
         self.resize(1180, 800)
         self.setMinimumSize(980, 660)
@@ -1713,7 +1715,7 @@ class MainWindow(QMainWindow):
         sl = QVBoxLayout(side)
         sl.setContentsMargins(0, 20, 0, 12)
         sl.setSpacing(0)
-        brand = row(None, self.brand_icon, label(tr("Антивирус", "Antivirus"), "brand"))
+        brand = row(None, self.brand_icon, label(APP_NAME.replace(" ", "\n"), "brand"))
         brand.setSpacing(8)
         sl.addLayout(brand)
         sl.addSpacing(22)
@@ -1760,7 +1762,7 @@ class MainWindow(QMainWindow):
     def paint_icons(self) -> None:
         """Значки, которые окно рисует само: логотип и переключатель темы (он предлагает противоположную)."""
         dpr, dark = self.devicePixelRatioF(), T["scheme"] == "dark"
-        self.brand_icon.setPixmap(design.shield_pixmap(T["accent"], "check", 24, dpr, "#FFFFFF"))
+        self.brand_icon.setPixmap(design.logo_pixmap(32, dpr))
         self.theme_button.setText(tr("Светлая тема", "Light theme") if dark else tr("Тёмная тема", "Dark theme"))
         self.theme_button.setIcon(design.glyph_icon(design.GLYPH["sun" if dark else "moon"], T["muted"], 16, dpr))
         self.theme_button.setToolTip(tr("Сменить оформление окна; «Как в Windows» — в «Настройках», «Язык и "
@@ -1981,7 +1983,7 @@ class MainWindow(QMainWindow):
                                       'A Windows restore point will be created first. Everything can be restored on '
                                       'the "Quarantine" page. Continue?')):
             return
-        point_name = tr("Антивирус: перед лечением", "Antivirus: before neutralizing")
+        point_name = APP_NAME + tr(": перед лечением", ": before neutralizing")
         self.run_task(lambda task: restorepoint.create(point_name),
                       lambda point: self.apply_cure(todo, point, then))
 
@@ -2107,7 +2109,7 @@ class MainWindow(QMainWindow):
         m = self.monitor
         state = "off" if not m or not m.mode else "alert" if self.attention else "full" if m.etw else "limited"
         self.tray.setIcon(shield_icon(state))
-        self.tray.setToolTip(tr("Антивирус — ", "Antivirus — ") + TRAY_TEXT[state])
+        self.tray.setToolTip(f"{APP_NAME} — " + TRAY_TEXT[state])
         self.toggle_action.setText(tr("Выключить защиту", "Turn off protection") if m else
                                    tr("Включить защиту", "Turn on protection"))
 
@@ -2162,7 +2164,7 @@ class MainWindow(QMainWindow):
 
 def main(argv: list[str] | None = None) -> int:
     # справка окна в консоли не видна (pythonw/avgui.exe без консоли) — только по-английски
-    ap = argparse.ArgumentParser(prog="avgui", description="Antivirus: graphical interface")
+    ap = argparse.ArgumentParser(prog="avgui", description=f"{APP_NAME}: graphical interface")
     ap.add_argument("--data-dir", help="data folder (default %%ProgramData%%\\Antivirus)")
     ap.add_argument("--tray", action="store_true", help="real-time monitor with a tray icon, window hidden")
     ap.add_argument("--autostart", choices=("on", "off"),

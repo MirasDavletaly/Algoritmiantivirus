@@ -600,3 +600,23 @@ def test_gui_offline_scan(win, target):  # noqa: F811
     assert "Офлайн-проверка — начало" in log and "VICTIM-PC" in log and "Отчёт:" in log
     assert any("evil.exe" in f["path"].lower() for f in w.findings_page.findings)
     assert w.findings_page.report.currentText().split(" — ")[1] == "Офлайн-проверка"
+
+
+
+def test_logo_icons(app, tmp_path):
+    """Значок окна, трея и .exe — логотип в размерах Windows; не полная защита — кружок цвета состояния в углу;
+    make_icon.py собирает из логотипа .ico и картинки мастера установки."""
+    import importlib.util
+    icon = gui.shield_icon("full")
+    assert {16, 32, 256} <= {s.width() for s in icon.availableSizes()}
+    corner = gui.shield_icon("alert").pixmap(32, 32).toImage().pixelColor(19, 27)      # в кружке, мимо «!»
+    assert corner.red() > 150 and corner.green() < 90
+    assert gui.shield_icon("full").pixmap(32, 32).toImage().pixelColor(19, 27) != corner
+    spec = importlib.util.spec_from_file_location("make_icon", Path(gui.__file__).parent / "packaging" / "make_icon.py")
+    mod = importlib.util.module_from_spec(spec)
+    spec.loader.exec_module(mod)
+    mod.main(str(tmp_path / "app.ico"))
+    head = (tmp_path / "app.ico").read_bytes()[:6]
+    assert struct.unpack("<HHH", head) == (0, 1, 8)
+    assert {p.name for p in tmp_path.glob("wizard-*.png")} == {"wizard-small-58.png", "wizard-small-116.png",
+                                                              "wizard-164.png", "wizard-328.png"}

@@ -341,3 +341,17 @@ def test_setup_runs_the_installed_program_and_known_flags():
     r = subprocess.run([sys.executable, str(Path(__file__).parent.parent / "cli.py"), "install", "--help"],
                        capture_output=True, timeout=60, env={**os.environ, "AV_UTF8_OUTPUT": "1"})
     assert all(f in r.stdout.decode("utf-8") for f in flags)
+
+
+def test_program_name_from_one_place():
+    """Имя на экране — APP_NAME (avcore/__init__.py): ярлыки, «Приложения», установщик (build.ps1 → /DAppName);
+    прежние ярлыки «Antivirus»/«Антивирус» удаление и переустановка находят."""
+    from avcore import APP_NAME, SETUP_FILE
+    assert install.app_name() == APP_NAME and install.shortcut_path().name == f"{APP_NAME}.lnk"
+    assert {"Antivirus.lnk", "Антивирус.lnk"} <= {p.name for p in install.shortcut_paths()}
+    root = Path(__file__).parent.parent
+    iss = (root / "packaging" / "setup.iss").read_text(encoding="utf-8")
+    assert "AppName={#AppName}" in iss and "Антивирус" not in iss
+    assert 'OutputBaseFilename={#StringChange(AppName, " ", "-")}-Setup' in iss
+    assert SETUP_FILE == APP_NAME.replace(" ", "-") + "-Setup.exe"
+    assert "/DAppName=$name" in (root / "packaging" / "build.ps1").read_text(encoding="utf-8-sig")
