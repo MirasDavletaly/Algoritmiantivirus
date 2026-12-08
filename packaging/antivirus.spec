@@ -31,3 +31,10 @@ cli, gui = analysis("cli.py"), analysis("gui.py")
 COLLECT(program(cli, "avscan", True), cli.binaries, cli.datas,
         program(gui, "avgui", False), gui.binaries, gui.datas,
         name="Antivirus", upx=False)
+
+# Для раздачи: THIRD-PARTY-NOTICES.txt и licenses\ рядом с .exe — лицензии всего, что попало в сборку (LGPL Qt, AGPL dissect…)
+import sys
+sys.path.insert(0, SPECPATH)
+import notices
+notices.write(Path(DISTPATH) / "Antivirus",
+              notices.toplevel(*(toc for a in (cli, gui) for toc in (a.pure, a.binaries, a.datas))))
