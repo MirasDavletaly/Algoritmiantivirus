@@ -134,10 +134,14 @@ GENERIC_TOKENS = frozenset({"susp", "suspicious", "generic", "gen", "hktl", "hac
                             "anomaly", "heuristic", "heur", "indicator", "indicators",
                             "hunting"})    # для ручного поиска угроз: Brooxml_Hunting — любой Office-файл в кэше браузера
 GENERIC_WORDS = re.compile(r"\b(generic|suspicious|heuristic|hack ?tool)\b", re.I)
+# Оценка ниже — сам автор правила считает совпадение лишь подозрительным (соглашение THOR/LOKI: 40–60 — для ручного
+# поиска, 75+ — ВПО; правилам без оценки YARA Forge ставит 75). «God Mode» (60) и Check_Installed_Software (45) из
+# полного набора совпадали с подписанными RustDesk, сервисом ASUS AURA и Advanced Uninstaller PRO
+WEAK_SCORE = 70
 
 
 def is_generic(hit: dict) -> bool:
-    return bool(GENERIC_TOKENS & set(re.split(r"[_\W]+", hit["rule"].lower()))
+    return bool(hit["score"] < WEAK_SCORE or GENERIC_TOKENS & set(re.split(r"[_\W]+", hit["rule"].lower()))
                 or GENERIC_WORDS.search(hit["description"]))
 
 
