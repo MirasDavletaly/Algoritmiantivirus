@@ -631,9 +631,20 @@ class Monitor:
             if now >= next_beat:
                 self._heartbeat()
                 next_beat = now + HEARTBEAT
-            if now >= next_decoys and self.settings.monitor_decoys:
-                self.decoys = plant_decoys(self.docs)
+            if now >= next_decoys:
+                self.decoys = plant_decoys(self.docs) if self._decoys_wanted() else set()
                 next_decoys = now + 300
+
+    def _decoys_wanted(self) -> bool:
+        """Приманки включены — по настройкам на диске, а не по тем, с которыми монитор запущен: их выключают в окне,
+        и окно само убирает приманки, пока монитор работает в другом процессе (в трее). Такое удаление — не атака.
+        settings.json в установленной программе меняют только администраторы."""
+        try:
+            if (self.data / "settings.json").is_file():
+                return config.load_settings(self.data).monitor_decoys
+        except (OSError, ValueError, TypeError):
+            pass
+        return self.settings.monitor_decoys
 
     def _fs_event(self, item, pending_exec, pending_content, last_old) -> None:
         t, root, action, path = item
@@ -648,6 +659,9 @@ class Monitor:
         elif action == RENAMED_NEW:
             old = last_old.pop(root, "")
         if low in self.decoys or (old and os.path.normcase(old) in self.decoys):
+            if action in (REMOVED, RENAMED_NEW, MODIFIED) and not self._decoys_wanted():
+                self.decoys = set()             # выключены в окне — оно их и убрало
+                return
             if action == RENAMED_NEW:
                 self._hit(path, f"файл-приманка {DECOY_NAME} переименован в {os.path.basename(path)}", DECOY_WEIGHT, t)
             elif action == REMOVED:

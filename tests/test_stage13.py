@@ -281,6 +281,22 @@ def test_decoys_trigger_incident(mon):
     assert a.pid == 0 and "мало данных" in "\n".join(a.reasons)          # переименовал pytest — виновник не угадан
 
 
+def test_decoys_turned_off_in_window_are_no_attack(mon):
+    """Приманки выключили в окне (настройки на диске уже без них), и окно убрало их, пока монитор работает в другом
+    процессе: это не атака — тревоги нет, монитор их больше не создаёт (с включёнными — test_decoys_trigger_incident)."""
+    m = mon(docs=5)                               # 5 удалённых приманок — ровно порог тревоги (так было у пользователя)
+    m.start()
+    decoys = [d / realtime.DECOY_NAME for d in m.doc_dirs]
+    assert all(d.exists() for d in decoys)
+    s = config.Settings()
+    s.monitor_decoys = False
+    config.save_settings(m.data, s)
+    assert realtime.remove_decoys([str(d) for d in m.doc_dirs]) == 5
+    time.sleep(3)
+    assert not [a.title for a in m.alerts if a.kind == "ransomware"]
+    assert not m.decoys
+
+
 def test_remove_decoys_only_intact(tmp_path):
     a, b = user_folder(tmp_path) / "a", tmp_path / "b"
     a.mkdir()
