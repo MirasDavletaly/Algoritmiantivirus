@@ -1680,6 +1680,7 @@ class SettingsPage(QWidget):
             parts.append(st["result"])
         self.upd_status.setText(tr("Проверяю обновления…", "Checking for updates…") if checking else " · ".join(parts))
         self.upd_check.setEnabled(ready and not checking)
+        self.upd_install.setEnabled(not checking)
         self.upd_install.setVisible(bool(avail))
         version = avail.get("version", "")
         self.upd_install.setText(tr(f"Установить {version}", f"Install {version}"))
@@ -1853,6 +1854,7 @@ class MainWindow(QMainWindow):
         self.monitor_page.refresh(force=True)
         self.monitor_page.refresh_autostart()
         self.nav.setCurrentRow(0)
+        self.update_seen = progupdate.load_state(data)
         self.timer = QTimer(self)
         self.timer.timeout.connect(self.tick)
         self.timer.start(3000)
@@ -1975,12 +1977,14 @@ class MainWindow(QMainWindow):
 
     def tick(self) -> None:
         """Раз в 3 с: состояние монитора (он может работать в другом процессе), новые события, итог обновления.
-        Итог обновления программы — в окне (строка на главной, «Настройки»), без уведомления: оно не об опасности."""
-        if self.tray and (notice := progupdate.pop_notice(self.data)):
+        Итог обновления программы — в окне (строка на главной, «Настройки»), без уведомления: оно не об опасности.
+        Итог пишет задача — окно следит за ним само, без повторной проверки."""
+        if (st := progupdate.load_state(self.data)) != self.update_seen:
+            self.update_seen = st
             self.settings_page.refresh_update()
             self.overview.refresh_update()
-            if self.isVisible():
-                self.statusBar().showMessage(notice, 15000)
+        if self.tray and (notice := progupdate.pop_notice(self.data)) and self.isVisible():
+            self.statusBar().showMessage(notice, 15000)
         if self.isVisible():
             page = self.stack.currentWidget()
             if page is self.monitor_page:

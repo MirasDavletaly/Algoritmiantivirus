@@ -38,11 +38,21 @@ def _dir(data: Path) -> Path:
 
 
 def load_state(data: Path) -> dict:
+    """Состояние; «доступна» версия, которая уже работает, — не доступна: окно открыли раньше, чем задача записала
+    итог установки, или новую версию поставили установщиком."""
     try:
         st = json.loads((_dir(data) / "state.json").read_text(encoding="utf-8"))
-        return st if isinstance(st, dict) else {}
     except (OSError, ValueError):
         return {}
+    if not isinstance(st, dict):
+        return {}
+    try:
+        if st.get("available") and versions.parse(st["available"]["version"]) <= versions.parse(__version__):
+            st["available"] = None
+            st["result"] = tr("Установлена последняя версия", "The latest version is installed")
+    except (TypeError, KeyError, ValueError):
+        st["available"] = None
+    return st
 
 
 def save_state(data: Path, st: dict) -> None:

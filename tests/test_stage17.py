@@ -383,6 +383,18 @@ def test_request_file(tmp_path):
     assert progupdate.take_request(tmp_path) is None
 
 
+def test_running_version_is_not_available(tmp_path):
+    """Окно открыли раньше, чем задача записала итог установки (или поставили установщиком): «Установить» той же
+    версии не предлагается."""
+    progupdate.save_state(tmp_path, {"available": {"version": install.__version__}, "result": "Доступна версия"})
+    st = progupdate.load_state(tmp_path)
+    assert st["available"] is None and st["result"] == "Установлена последняя версия"
+    progupdate.save_state(tmp_path, {"available": {"version": "9.9.9"}})
+    assert progupdate.load_state(tmp_path)["available"]["version"] == "9.9.9"
+    progupdate.save_state(tmp_path, {"available": {"version": "x"}})
+    assert progupdate.load_state(tmp_path)["available"] is None
+
+
 # ---------- задача 4: консоль
 
 def test_cli_selftest(site, tmp_path, capsys):
@@ -494,6 +506,18 @@ def test_gui_update_card(win, monkeypatch):
     assert ran == [1] and progupdate.take_request(win.data) == "install"
     assert "Окно закроется" in win.said[-1] and not page.upd_install.isEnabled()
     assert "окно закроется само" in page.upd_status.text()
+
+
+def test_gui_follows_update_state(win):
+    """Итог пишет задача: окно показывает его само, без «Проверить обновления»."""
+    page = win.settings_page
+    progupdate.save_state(win.data, {"available": {"version": "9.9.9"}, "result": "Доступна версия 9.9.9"})
+    win.tick()
+    assert not page.upd_install.isHidden() and not win.overview.upd_banner.isHidden()
+    page.upd_install.setEnabled(False)                                  # нажали «Установить»
+    progupdate.save_state(win.data, {"available": None, "result": "Обновлено до 9.9.9"})
+    win.tick()
+    assert page.upd_install.isHidden() and win.overview.upd_banner.isHidden()
 
 
 def test_gui_busy_flag(win):
