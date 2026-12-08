@@ -1,0 +1,64 @@
+{
+ "signatures": [
+  {
+   "keyid": "73059fdb3540d49a32bd98e8b62ae6b5c124f2ec378411a1a730ca3cc6335c85",
+   "sig": "4bb00499ce32f8eb0aa85520f23a4f586a5012f6ee8f9353f42f8b6e18520e16ee18fb08a4d4ce3323237aa66ed467731353c3694f098434a111591007891a05"
+  }
+ ],
+ "signed": {
+  "_type": "root",
+  "consistent_snapshot": true,
+  "expires": "2029-12-07T09:06:15Z",
+  "keys": {
+   "19d13f9fdf22817e210e17c921c1e7c6ccd536cacec116b400dddc8a9fb2c07d": {
+    "keytype": "ed25519",
+    "keyval": {
+     "public": "15d6f84492d3405faeba6b78c9c07ba0a2a0b8a2abaf934642988c02252c26b6"
+    },
+    "scheme": "ed25519"
+   },
+   "377f1edd8303e3e8a02824c87c037c30a5e233961b23d815619cabac4d338b52": {
+    "keytype": "ed25519",
+    "keyval": {
+     "public": "ecadbce1af2c0c3986a55e643bd0ffdf4aefd3428b765604dec6ccd6395ce99e"
+    },
+    "scheme": "ed25519"
+   },
+   "73059fdb3540d49a32bd98e8b62ae6b5c124f2ec378411a1a730ca3cc6335c85": {
+    "keytype": "ed25519",
+    "keyval": {
+     "public": "cf9488f5932641e3fc94eb15443e65faf9e2c8dd0f45bcbfb902280e082ddb18"
+    },
+    "scheme": "ed25519"
+   }
+  },
+  "roles": {
+   "root": {
+    "keyids": [
+     "73059fdb3540d49a32bd98e8b62ae6b5c124f2ec378411a1a730ca3cc6335c85"
+    ],
+    "threshold": 1
+   },
+   "snapshot": {
+    "keyids": [
+     "377f1edd8303e3e8a02824c87c037c30a5e233961b23d815619cabac4d338b52"
+    ],
+    "threshold": 1
+   },
+   "targets": {
+    "keyids": [
+     "19d13f9fdf22817e210e17c921c1e7c6ccd536cacec116b400dddc8a9fb2c07d"
+    ],
+    "threshold": 1
+   },
+   "timestamp": {
+    "keyids": [
+     "377f1edd8303e3e8a02824c87c037c30a5e233961b23d815619cabac4d338b52"
+    ],
+    "threshold": 1
+   }
+  },
+  "spec_version": "1.0.31",
+  "version": 1
+ }
+}
