@@ -433,7 +433,7 @@ def test_cli_direct_and_task_order(tmp_path, monkeypatch):
     assert cli.main(["--data-dir", str(tmp_path / "d"), "update", "--direct", "--only", "yara"]) == 0
     assert got == [("yara", True)]
     monkeypatch.setattr(cli.jobs, "auto_update", lambda db, data, settings: order.append("bases"))
-    monkeypatch.setattr(progupdate, "run", lambda data, settings, action: order.append(action) or {"result": "ok"})
+    monkeypatch.setattr(progupdate, "run", lambda data, settings, action, session=None: order.append(action) or {"result": "ok"})
     assert cli.main(["--data-dir", str(tmp_path / "d"), "update-program"]) == 0 and order == ["bases", "auto"]
     order.clear()
     assert cli.main(["--data-dir", str(tmp_path / "d"), "update-program", "--action", "check"]) == 0
