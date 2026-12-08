@@ -662,3 +662,20 @@ def test_update_switches_inside_locked_install(site, installed, monkeypatch, tmp
         assert aces[USERS] & 0x2 == 0, f"{path}: у пользователей есть запись"
     lines = install.uninstall(target, data)
     assert not target.exists() and data.exists() and any("удалена" in x for x in lines)
+
+
+def test_gui_refreshes_icons_after_update(win, monkeypatch):
+    """После обновления Проводник показывает значок из кэша (бывал пустой) — окно просит обновить значки, один раз."""
+    import gui
+    from datetime import datetime
+    calls = []
+    monkeypatch.setattr(gui, "refresh_icons", lambda: calls.append(1))
+    win.tick()
+    assert calls == []
+    progupdate.save_state(win.data, {"current": install.__version__,
+                                     "updated": datetime.now().isoformat(timespec="seconds")})
+    win.tick()
+    win.tick()
+    assert calls == [1] and gui.just_updated(progupdate.load_state(win.data))
+    assert not gui.just_updated({"current": install.__version__, "updated": "2020-01-01T00:00:00"})
+    assert not gui.just_updated({"current": "0.0.1", "updated": datetime.now().isoformat()})

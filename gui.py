@@ -423,6 +423,25 @@ def shield_icon(state: str) -> QIcon:
     return design.logo_icon(TRAY[state], {"alert": "!", "off": None}.get(state, "check"))
 
 
+def just_updated(st: dict) -> bool:
+    """Программу обновили только что (из окна или задачей)."""
+    try:
+        return (st.get("current") == __version__
+                and (datetime.now() - datetime.fromisoformat(st["updated"])).total_seconds() < 600)
+    except (KeyError, TypeError, ValueError):
+        return False
+
+
+def refresh_icons() -> None:
+    """После обновления app\\ указывает на новую версию, а Проводник показывает значок из кэша (бывает и пустой) —
+    сказать ему обновить значки. Только из сеанса пользователя: задача обновления (SYSTEM) до Проводника не достаёт."""
+    from avcore import install
+    try:
+        install._refresh_icons()
+    except Exception:       # noqa: BLE001 — значки не повод для ошибки в окне
+        log.warning("Значки не обновлены", exc_info=True)
+
+
 def state_badge(state: str, size: int, widget: QWidget) -> QPixmap:
     """Крупный знак состояния главной: контурный щит цвета состояния на мягком круге того же цвета."""
     color, mark = STATE_LOOK[state]
@@ -1924,6 +1943,8 @@ class MainWindow(QMainWindow):
         self.nav.setCurrentRow(0)
         self.show_event = None
         self.update_seen = progupdate.load_state(data)
+        if just_updated(self.update_seen):
+            refresh_icons()
         self.timer = QTimer(self)
         self.timer.timeout.connect(self.tick)
         self.timer.start(3000)
@@ -2050,6 +2071,8 @@ class MainWindow(QMainWindow):
         Итог обновления программы — в окне (строка на главной, «Настройки»), без уведомления: оно не об опасности.
         Итог пишет задача — окно следит за ним само, без повторной проверки."""
         if (st := progupdate.load_state(self.data)) != self.update_seen:
+            if st.get("updated") != self.update_seen.get("updated"):
+                refresh_icons()
             self.update_seen = st
             self.settings_page.refresh_update()
             self.overview.refresh_update()
@@ -2395,6 +2418,7 @@ def main(argv: list[str] | None = None) -> int:
     if not is_admin() and (args.uninstall or not config.writable(data)):
         # после установки папка данных закрыта на запись для всех, кроме администраторов: перезапуск с запросом UAC
         app = QApplication.instance() or QApplication(sys.argv[:1])
+        app.setWindowIcon(shield_icon("full"))
         extra = ["--tray"] * args.tray + ["--uninstall"] * args.uninstall + (["--autostart", args.autostart]
                                                                            if args.autostart else [])
         if elevate(data, *extra):
