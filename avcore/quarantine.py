@@ -41,7 +41,8 @@ from .winapi import (DELETE, ERROR_LOCK_VIOLATION, ERROR_SHARING_VIOLATION, FILE
                      FILE_DIRECTORY_FILE, FILE_FLAG_BACKUP_SEMANTICS, FILE_FLAG_SEQUENTIAL_SCAN, FILE_NON_DIRECTORY_FILE,
                      FILE_OPEN, FILE_READ_ATTRIBUTES, FILE_WRITE_ATTRIBUTES, GENERIC_READ, GENERIC_WRITE, basic_info,
                      delete_by_handle, file_id, file_key, filetime_ns, final_path, flush_volume, is_admin, kernel32, open_at,
-                     open_by_id, open_handle, opened_elsewhere, set_basic, split_stream, volume_guid, volume_root, wrap)
+                     open_by_id, open_handle, opened_elsewhere, set_basic, split_stream, system_dir, volume_guid,
+                     volume_root, wrap)
 
 log = logging.getLogger(__name__)
 
@@ -710,9 +711,17 @@ QKIND = Texts({"file": ("файл", "file"), "regvalue": ("значение ре
                "service": ("служба", "service"), "task": ("задача", "scheduled task")})
 
 
-def cure_plan(findings: list[dict]) -> tuple[list[tuple[dict, str]], list[tuple[dict, str]]]:
+def in_windows(path: str) -> bool:
+    """Файл в папке Windows: принудительный карантин (cure_plan, force) его не трогает."""
+    win = os.path.normcase(system_dir(windows=True)).rstrip("\\") + "\\"
+    return os.path.normcase(os.path.abspath(split_stream(path)[0])).startswith(win)
+
+
+def cure_plan(findings: list[dict], force: bool = False) -> tuple[list[tuple[dict, str]], list[tuple[dict, str]]]:
     """Находки отчёта → ([(находка, «entry» | «file»)] — что можно сделать, [(находка, почему только вручную)]).
-    Сначала отключаются записи автозапуска, потом файлы — чтобы запись не запустила файл снова."""
+    Сначала отключаются записи автозапуска, потом файлы — чтобы запись не запустила файл снова.
+    force — в карантин и файлы, не опасные сами по себе («проверьте сами»): пользователь решил это сам после отдельного
+    предупреждения. Кроме файлов в папке Windows и записей автозапуска, которые отключаются только вручную."""
     rank = {s.name: s for s in Severity}
     entries, filelist, manual = [], [], []
     for f in sorted(findings, key=lambda f: -rank.get(f["severity"], 0)):
@@ -720,7 +729,8 @@ def cure_plan(findings: list[dict]) -> tuple[list[tuple[dict, str]], list[tuple[
         if isinstance(plan, tuple):
             entries.append((f, "entry"))
         exists = os.path.isfile(files.to_long(f["path"])) if os.path.isabs(f["path"]) else False
-        if f["action"] == "quarantine" and exists and not (isinstance(plan, tuple) and plan[0] == "file"):
+        wanted = f["action"] == "quarantine" or (force and plan is None and exists and not in_windows(f["path"]))
+        if wanted and exists and not (isinstance(plan, tuple) and plan[0] == "file"):
             filelist.append((f, "file"))
         elif not isinstance(plan, tuple):
             manual.append((f, plan if isinstance(plan, str) else

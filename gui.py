@@ -2038,8 +2038,18 @@ class MainWindow(QMainWindow):
         return done
 
     def cure(self, sel: list[dict], then=None) -> None:
-        """Обезвредить находки: план, подтверждение, точка восстановления, карантин. then(обезвреженные находки)."""
+        """Обезвредить находки: план, подтверждение, точка восстановления, карантин. then(обезвреженные находки).
+        Файлы, не опасные сами по себе (уровень «Средний» — «проверьте сами»), — только после отдельного вопроса."""
         todo, manual = quarantine.cure_plan(sel)
+        extra = [x for x in quarantine.cure_plan(sel, force=True)[0] if x not in todo]
+        if extra and confirm(self, tr("Это не явное ВПО — может быть обычная программа, и после карантина она "
+                                      "перестанет работать:",
+                                      "This is not clear malware: it may be an ordinary program, and it will stop "
+                                      "working after quarantine:")
+                             + "\n" + listing([f"• {f['path']}" for f, _ in extra]) + "\n\n"
+                             + tr("Всё равно поместить в карантин? Вернуть можно на странице «Карантин».",
+                                  'Quarantine anyway? You can restore it on the "Quarantine" page.')):
+            todo, manual = quarantine.cure_plan(sel, force=True)
         manual_lines = [f"• {f['title']} — {why}" for f, why in manual]
         if not todo:
             inform(self, tr("Автоматически здесь делать нечего:", "There is nothing to do automatically here:")

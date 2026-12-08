@@ -634,6 +634,12 @@ def test_findings_quarantine_all_dangerous(win, tmp_path):
              json.loads((tmp_path / "all.json").read_text(encoding="utf-8"))["findings"]}
     assert marks == {"CRITICAL": "quarantine", "HIGH": "quarantine", "MEDIUM": None}     # в отчёте — пометка
     assert "уже обезврежено, разрешено или удалено: 2" in page.summary.text()
+    # «Средний» — по выбору и только после отдельного вопроса «всё равно в карантин?»
+    page.table.selectRow(0)
+    page.cure()
+    assert any("не явное ВПО" in t and str(bad["MEDIUM"]) in t for t in w.said)
+    wait(w)
+    assert not bad["MEDIUM"].exists() and not page.findings and page.body.currentWidget() is page.empty
     # файл удалили не из окна — находка пропадает при открытии страницы
     gone = tmp_path / "drop" / "gone.exe"
     gone.write_bytes(b"MZ")
@@ -644,6 +650,24 @@ def test_findings_quarantine_all_dangerous(win, tmp_path):
     w.go(page)
     page.load(page.path)
     assert not page.findings and not page.all_button.isVisibleTo(page)
+
+
+def test_forced_quarantine_spares_windows_folder(tmp_path):
+    """Принудительный карантин («всё равно в карантин?») не берёт файлы из папки Windows и записи автозапуска,
+    которые отключаются только вручную; опасный сам по себе файл — и без него."""
+    from avcore import quarantine
+    from avcore.winapi import system_dir
+    mine = tmp_path / "tool.exe"
+    mine.write_bytes(b"MZ")
+    f = lambda path, action="review", module="files", ev=None: {
+        "module": module, "title": "t", "path": str(path), "severity": "MEDIUM", "confidence": 60,
+        "reasons": [], "evidence": ev or {}, "action": action}
+    notepad = Path(system_dir()) / "notepad.exe"
+    assert quarantine.cure_plan([f(mine)])[0] == []
+    assert quarantine.cure_plan([f(mine)], force=True)[0] == [(f(mine), "file")]
+    assert quarantine.cure_plan([f(notepad)], force=True)[0] == []
+    driver = f(mine, module="autoruns", ev={"category": "driver", "location": "x", "name": "y"})
+    assert quarantine.cure_plan([driver], force=True)[0] == []
 
 
 def test_logo_icons(app, tmp_path):
