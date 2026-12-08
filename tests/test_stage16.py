@@ -474,3 +474,24 @@ def test_update_does_not_carry_abusech_key_with_channel(tmp_path, monkeypatch):
         with pytest.raises(ValueError):
             progupdate._install(tmp_path / "data", rel, tmp_path, cur, "1.0.0", {})
     assert got == [cur, None]
+
+
+# ---------- задача 6: монитор
+
+def test_monitor_reloads_rules(tmp_path):
+    from avcore import realtime
+    data = tmp_path / "data"
+    (data / "rules").mkdir(parents=True)
+    db = Database(data / "av.db")
+    try:
+        m = realtime.Monitor(data, config.Settings(), db, roots=([], []))
+        m.scanner, m.proc_scanner = SimpleNamespace(yara=None), SimpleNamespace(yara=None)
+        m._yara_at = db.get_meta("yara_at")
+        assert m._check_rules() is None                         # правила не менялись
+        (data / "rules" / "yara-forge-core.yar").write_text(RULE.format("mon"), encoding="ascii")
+        db.set_meta("yara_at", "2026-12-08T00:00:00+00:00")
+        m._check_rules().join(60)
+        assert "yara-forge-core" in m.engine.files and m.scanner.yara is m.proc_scanner.yara is m.engine
+        assert m._check_rules() is None                         # второй раз — уже подхвачено
+    finally:
+        db.close()

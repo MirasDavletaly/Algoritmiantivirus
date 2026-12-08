@@ -41,6 +41,7 @@ from . import cmdline, config, etw, files, jobs, memory, persistence, processes,
 from .db import Database
 from .i18n import Texts, tr
 from .models import Finding, Severity
+from .signatures import YaraEngine
 from .winapi import (DELETE, FILE_ADD_FILE, FILE_CREATE, FILE_FLAG_BACKUP_SEMANTICS, FILE_NON_DIRECTORY_FILE, FILE_OPEN,
                      FILE_WRITE_ATTRIBUTES, GENERIC_READ, GENERIC_WRITE, delete_by_handle, is_admin, open_at, open_handle,
                      open_shared, set_basic, user_could, wrap)
@@ -446,10 +447,12 @@ class Monitor:
         self.docs: list[str] = []
         self.drops: list[str] = []
         self.decoys: set[str] = set()
+        self._yara_at = ""
 
     # --- запуск и остановка
     def start(self) -> str:
         """Запустить потоки → описание режима работы."""
+        self._yara_at = self.db.get_meta("yara_at")
         self.engine, warnings, _ = jobs.prepare(self.data, self.db)
         max_size = self.settings.max_file_size_mb * 2**20
         self.scanner = files.FileScanner(self.db, self.engine, quick_filter=True, max_size=max_size, use_cache=True)
@@ -561,11 +564,32 @@ class Monitor:
                                  "The trace session was stopped by an administrator or Windows. The monitor keeps "
                                  "working: processes are polled once a second, the encryption culprit is found by write "
                                  "counters.")]))
+        self._check_rules()
         self.db.set_meta("monitor", json.dumps({
             "pid": os.getpid(), "at": datetime.now().isoformat(timespec="seconds"), "mode": self.mode,
             "etw": bool(self.etw), "lost": self.etw.lost() if self.etw else 0, "dropped": self.stats["dropped"],
             "overflow": self.stats["overflow"], "docs": self.docs, "drops": self.drops, "decoys": len(self.decoys),
             "problems": self.problems[-5:]}, ensure_ascii=False))
+
+    def _check_rules(self) -> threading.Thread | None:
+        """Обновление баз сменило правила YARA (meta yara_at) — собрать новый движок в отдельном потоке: компиляция
+        большого пакета — десятки секунд, разбор событий не ждёт. → поток сборки или None."""
+        at = self.db.get_meta("yara_at")
+        if at == self._yara_at:
+            return None
+        self._yara_at = at
+        t = threading.Thread(target=self._reload_rules, name="rules", daemon=True)
+        t.start()
+        return t
+
+    def _reload_rules(self) -> None:
+        try:
+            engine = YaraEngine([config.BUNDLED_RULES, self.data / "rules"], self.data / "rules.compiled")
+        except Exception:
+            log.exception("Монитор: правила YARA не перезагружены")
+            return
+        self.engine = self.scanner.yara = self.proc_scanner.yara = engine     # движок подменяется целиком
+        log.info("Монитор: правила YARA перезагружены (%s)", engine.version)
 
     # --- источники
     def _watch(self, root: str) -> None:
