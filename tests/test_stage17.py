@@ -378,9 +378,12 @@ def test_not_installed_checks_but_cannot_install(site, installed):
 
 def test_request_file(tmp_path):
     progupdate.request(tmp_path, "install")
-    assert progupdate.take_request(tmp_path) == "install" and progupdate.take_request(tmp_path) is None
-    progupdate.request(tmp_path, "rm -rf")
-    assert progupdate.take_request(tmp_path) is None
+    assert progupdate.take_request(tmp_path) == ("install", None) and progupdate.take_request(tmp_path) is None
+    progupdate.request(tmp_path, "install", 2)
+    assert progupdate.take_request(tmp_path) == ("install", 2)
+    for bad in ("rm -rf", "install x", "install 1 2"):
+        (tmp_path / "updates" / "request").write_text(bad)
+        assert progupdate.take_request(tmp_path) is None
 
 
 def test_running_version_is_not_available(tmp_path):
@@ -393,6 +396,18 @@ def test_running_version_is_not_available(tmp_path):
     assert progupdate.load_state(tmp_path)["available"]["version"] == "9.9.9"
     progupdate.save_state(tmp_path, {"available": {"version": "x"}})
     assert progupdate.load_state(tmp_path)["available"] is None
+
+
+def test_install_request_reopens_window(site, installed, monkeypatch):
+    root, data, _ = installed
+    site.publish("1.1.0")
+    seen = []
+    monkeypatch.setattr(progupdate, "reopen_window",
+                        lambda r, d, s: seen.append((r, s, progupdate.load_state(d).get("result"))))
+    progupdate.run(data, config.Settings(), "check", root, session=3)
+    assert seen == []
+    progupdate.run(data, config.Settings(), "install", root, session=3)
+    assert seen == [(root, 3, "Обновлено до 1.1.0")]                  # итог уже записан — окно не покажет старый
 
 
 # ---------- задача 4: консоль
@@ -503,9 +518,10 @@ def test_gui_update_card(win, monkeypatch):
     monkeypatch.setattr(progupdate, "task_exists", lambda: True)
     monkeypatch.setattr(progupdate, "run_task", lambda: ran.append(1))
     page.install_update()
-    assert ran == [1] and progupdate.take_request(win.data) == "install"
-    assert "Окно закроется" in win.said[-1] and not page.upd_install.isEnabled()
-    assert "окно закроется само" in page.upd_status.text()
+    action, session = progupdate.take_request(win.data)
+    assert ran == [1] and action == "install" and isinstance(session, int)
+    assert "откроется снова" in win.said[-1] and not page.upd_install.isEnabled()
+    assert "откроется снова" in page.upd_status.text()
 
 
 def test_gui_follows_update_state(win):

@@ -1721,13 +1721,15 @@ class SettingsPage(QWidget):
             return
         v = avail["version"]
         if not confirm(self, tr(f"Установить версию {v}?", f"Install version {v}?") + "\n\n"
-                       + tr("Окно закроется, защита в реальном времени выключится на несколько секунд и запустится уже "
-                            "в новой версии. Если новая версия не запустится, вернётся текущая.",
-                            "The window will close, and real-time protection will stop for a few seconds and start "
-                            "again in the new version. If the new version does not start, the current one comes "
-                            "back.")):
+                       + tr("Окно закроется на время установки и откроется снова, защита в реальном времени выключится "
+                            "на несколько секунд и запустится уже в новой версии. Если новая версия не запустится, "
+                            "вернётся текущая.",
+                            "The window will close during the install and open again, and real-time protection will "
+                            "stop for a few seconds and start again in the new version. If the new version does not "
+                            "start, the current one comes back.")):
             return
-        progupdate.request(self.win.data, "install")
+        import win32ts
+        progupdate.request(self.win.data, "install", win32ts.ProcessIdToSessionId(os.getpid()))   # здесь же откроется снова
         try:
             progupdate.run_task()
         except OSError as e:
@@ -1735,8 +1737,8 @@ class SettingsPage(QWidget):
             return
         self.upd_install.setEnabled(False)
         self.upd_check.setEnabled(False)
-        self.upd_status.setText(tr(f"Устанавливается версия {v} — окно закроется само",
-                                   f"Installing version {v}. The window will close by itself"))
+        self.upd_status.setText(tr(f"Устанавливается версия {v} — окно закроется и откроется снова",
+                                   f"Installing version {v}. The window will close and open again"))
 
     def refresh_allowed(self) -> None:
         self.allowed_rows = self.win.db.allow_list()

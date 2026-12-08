@@ -462,11 +462,11 @@ def cmd_update_program(args, data: Path, settings: config.Settings, db: Database
         if os.path.normcase(real) != os.path.normcase(sys.executable):
             import subprocess
             return subprocess.run([real, *sys.argv[1:]]).returncode
-    action = args.action or progupdate.take_request(data) or "auto"
+    action, session = (args.action, None) if args.action else progupdate.take_request(data) or ("auto", None)
     if action == "auto":
         jobs.auto_update(db, data, settings)        # базы — каждый запуск задачи (4 часа); программа — раз в сутки
     try:
-        st = progupdate.run(data, settings, action)
+        st = progupdate.run(data, settings, action, session=session)
     except updater.UpdateError as e:
         print(e, file=sys.stderr)
         return 2

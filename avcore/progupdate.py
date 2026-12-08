@@ -89,20 +89,52 @@ def _locked(path: Path):
         os.close(fd)
 
 
-def request(data: Path, action: str) -> None:
-    """Окно → задача: что сделать при следующем запуске ("check" | "install")."""
+def request(data: Path, action: str, session: int | None = None) -> None:
+    """Окно → задача: что сделать при следующем запуске ("check" | "install") и в каком сеансе Windows снова открыть
+    окно после установки (установка его закрывает)."""
     _dir(data).mkdir(parents=True, exist_ok=True)
-    (_dir(data) / "request").write_text(action, encoding="ascii")
+    (_dir(data) / "request").write_text(action if session is None else f"{action} {session}", encoding="ascii")
 
 
-def take_request(data: Path) -> str | None:
+def take_request(data: Path) -> tuple[str, int | None] | None:
+    """→ (действие, сеанс окна или None) или None."""
     p = _dir(data) / "request"
     try:
-        action = p.read_text(encoding="ascii").strip()
+        words = p.read_text(encoding="ascii").split()
         p.unlink()
     except (OSError, UnicodeDecodeError):
         return None
-    return action if action in ("check", "install") else None
+    if not 1 <= len(words) <= 2 or words[0] not in ("check", "install") or not all(w.isdigit() for w in words[1:]):
+        return None
+    return words[0], int(words[1]) if len(words) == 2 else None
+
+
+def reopen_window(root: Path | None, data: Path, session: int) -> None:
+    """Окно — снова в сеансе пользователя, который нажал «Установить» (у задачи от SYSTEM своего рабочего стола
+    нет). С правами этого пользователя; открыто окно или работает монитор в трее — покажется оно (одно окно на
+    папку данных, gui)."""
+    import win32con
+    import win32process
+    import win32profile
+    import win32ts
+    if not root:
+        return
+    exe = root / "app" / "avgui.exe"
+    try:
+        token = win32ts.WTSQueryUserToken(session)
+        try:
+            si = win32process.STARTUPINFO()
+            si.lpDesktop = r"winsta0\default"
+            proc, thread, _, _ = win32process.CreateProcessAsUser(
+                token, str(exe), subprocess.list2cmdline([str(exe), "--data-dir", str(data)]), None, None, False,
+                win32con.CREATE_UNICODE_ENVIRONMENT, win32profile.CreateEnvironmentBlock(token, False),
+                str(exe.parent), si)
+            proc.Close()
+            thread.Close()
+        finally:
+            token.Close()
+    except pywintypes.error as e:
+        _log(data, f"окно не открыто снова: {e.strerror}")                 # i18n: keep — журнал
 
 
 def set_busy(data: Path, on: bool) -> None:
@@ -295,9 +327,10 @@ def _run(data: Path, settings, action: str, root: Path | None, st: dict) -> None
         raise
 
 
-def run(data: Path, settings, action: str = "auto", root: Path | None = None) -> dict:
+def run(data: Path, settings, action: str = "auto", root: Path | None = None, session: int | None = None) -> dict:
     """action: auto (задача по расписанию: режим из настроек), check, install. → состояние (error — причина
-    неудачи). Второй одновременный запуск → UpdateError."""
+    неудачи). Второй одновременный запуск → UpdateError. session — сеанс окна, которое попросило установить: после
+    установки (и после неудачной) окно открывается там снова."""
     _dir(data).mkdir(parents=True, exist_ok=True)
     with _locked(_dir(data) / "lock"):
         st = load_state(data)
@@ -309,7 +342,9 @@ def run(data: Path, settings, action: str = "auto", root: Path | None = None) ->
             _log(data, f"ошибка: {e}")                                      # i18n: keep — журнал
         st["finished"] = _now()
         save_state(data, st)
-        return st
+    if action == "install" and session is not None:     # после записи итога: новое окно читает уже его
+        reopen_window(root or install_root(), data, session)
+    return st
 
 
 # ---------- задача «Antivirus Update» (SYSTEM)
