@@ -181,10 +181,15 @@ def secure_dir(folder: Path, users_read: bool, readable: tuple[str, ...] = ()) -
         try:
             os.rename(folder, aside)
         except OSError as e:
-            raise RuntimeError(tr(f"в {folder} могли писать не только администраторы, а переименовать её не вышло "
-                                  f"({e.strerror or e}) — удалите её и повторите",
-                                  f"not only administrators could write to {folder}, and it could not be renamed "
-                                  f"({e.strerror or e}) — delete it and try again")) from None
+            # не «удалите её»: там карантин с ключом — без них файлы из карантина не вернуть
+            raise RuntimeError(tr(f"в {folder} могли писать не только администраторы, и её нужно отодвинуть в сторону, "
+                                  f"а переименовать её не вышло ({e.strerror or e}): файлы в ней открыты — обычно самой "
+                                  f"программой. Закройте программу (значок в трее → «Выход») и повторите. Папку не "
+                                  f"удаляйте: в ней карантин и его ключ",
+                                  f"not only administrators could write to {folder}, so it must be moved aside, but it "
+                                  f"could not be renamed ({e.strerror or e}): files in it are open, usually by the "
+                                  f"program itself. Close the program (tray icon → \"Exit\") and try again. Do not "
+                                  f"delete the folder: it holds the quarantine and its key")) from None
         out.append(tr(f"В {folder} могли писать не только администраторы — её содержимому нельзя доверять: она "
                       f"переименована в {aside.name}, создана новая",
                       f"Not only administrators could write to {folder}, so its contents cannot be trusted: it was "
