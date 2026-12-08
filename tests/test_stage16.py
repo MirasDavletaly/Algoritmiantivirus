@@ -537,3 +537,16 @@ def test_tools_run_without_sources(channel, tmp_path):
                         str(channel.repo.path)], capture_output=True, text=True, encoding="utf-8", cwd=tmp_path)
     assert r.returncode == 0, r.stderr
     assert set(r.stdout.split()) == builder.keep(channel.repo.path)
+
+
+def test_workflows_take_latest_main(tmp_path):
+    """Задачи подписи и баз в одной очереди: каждая берёт свежий main (а не коммит запуска) и подтягивает чужие
+    коммиты перед отправкой. Файлы workflow обновляются при каждой отправке; bases.yml — только после bases-init."""
+    for w in (release.WORKFLOW, release.BASES_WORKFLOW):
+        assert "ref: main" in w and "git pull --rebase && git push" in w
+    release.write_workflows(tmp_path)
+    wf = tmp_path / ".github" / "workflows"
+    assert sorted(p.name for p in wf.iterdir()) == ["sign.yml"]
+    (wf / "bases.yml").write_text("old", encoding="utf-8")
+    release.write_workflows(tmp_path)
+    assert (wf / "bases.yml").read_text(encoding="utf-8") == release.BASES_WORKFLOW

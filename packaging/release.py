@@ -63,6 +63,8 @@ jobs:
       url: ${{ steps.deploy.outputs.page_url }}
     steps:
       - uses: actions/checkout@v7
+        with:
+          ref: main
       - uses: actions/setup-python@v7
         with:
           python-version: "3.12"
@@ -74,7 +76,7 @@ jobs:
           git config user.name "github-actions[bot]"
           git config user.email "41898282+github-actions[bot]@users.noreply.github.com"
           git add metadata
-          git diff --cached --quiet || (git commit -m "online signature" && git push)
+          git diff --cached --quiet || (git commit -m "online signature" && git pull --rebase && git push)
       - uses: actions/configure-pages@v6
       - uses: actions/upload-pages-artifact@v5
         with:
@@ -110,6 +112,8 @@ jobs:
       GH_TOKEN: ${{ github.token }}
     steps:
       - uses: actions/checkout@v7
+        with:
+          ref: main
       - uses: actions/setup-python@v7
         with:
           python-version: "3.12"
@@ -380,10 +384,21 @@ def _dispatch(name: str, workflow: str) -> None:
           f"gh workflow run {workflow} --repo {name}")
 
 
+def write_workflows(repo: Path) -> None:
+    """Файлы workflow из этого release.py: sign.yml всегда, bases.yml — если канал баз уже включён (bases-init)."""
+    wf = repo / ".github" / "workflows"
+    wf.mkdir(parents=True, exist_ok=True)
+    (wf / "sign.yml").write_text(WORKFLOW, encoding="utf-8", newline="\n")
+    if (wf / "bases.yml").exists():
+        (wf / "bases.yml").write_text(BASES_WORKFLOW, encoding="utf-8", newline="\n")
+
+
 def _push(message: str) -> None:
     copy_tools(REPO_DIR / "tools")
+    write_workflows(REPO_DIR)
     _run("git", "add", "-A", cwd=REPO_DIR)
     _run("git", "commit", "-q", "-m", message, cwd=REPO_DIR)
+    _run("git", "pull", "-q", "--rebase", cwd=REPO_DIR)       # подписи GitHub Actions могли прийти за время сборки
     _run("git", "push", "-q", cwd=REPO_DIR)
 
 
@@ -414,8 +429,7 @@ def cmd_init(owner: str) -> None:
     online = CryptoSigner(online_key)
     repo = Repo.create(REPO_DIR, CryptoSigner(root_key), CryptoSigner(targets_key), online.public_key)
     sign_online(REPO_DIR, online)
-    (REPO_DIR / ".github" / "workflows").mkdir(parents=True)
-    (REPO_DIR / ".github" / "workflows" / "sign.yml").write_text(WORKFLOW, encoding="utf-8", newline="\n")
+    write_workflows(REPO_DIR)
     (REPO_DIR / "README.md").write_text(REPO_README, encoding="utf-8", newline="\n")
     _run("git", "init", "-q", "-b", "main", cwd=REPO_DIR)
     copy_tools(REPO_DIR / "tools")
