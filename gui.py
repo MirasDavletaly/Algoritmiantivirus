@@ -326,22 +326,16 @@ def set_autostart(data: Path, db: Database, on: bool) -> str:
             f"«{realtime.TASK_NAME}»." + started)
 
 
-def decide_dialog(a: realtime.Alert) -> str | None:
-    """Окно решения по опасному процессу → kill | resume | None (решить позже)."""
-    box = QMessageBox(QMessageBox.Icon.Warning, "Антивирус — монитор", a.title)
-    box.setInformativeText("\n".join(a.reasons[:14] + ([f"… и ещё {len(a.reasons) - 14}"] if len(a.reasons) > 14
-                                                         else [])))
-    box.setWindowFlag(Qt.WindowType.WindowStaysOnTopHint)
-    plain(box)
-    choice = {}
-    if "kill" in a.actions:
-        choice[box.addButton("Завершить и обезвредить…" if a.finding else "Завершить процесс",
-                             QMessageBox.ButtonRole.DestructiveRole)] = "kill"
+def urgent(a: realtime.Alert) -> bool:
+    """Уведомление внизу экрана — только о самом опасном: критичная угроза (известное ВПО, опасный процесс) или
+    приостановленный процесс, который ждёт решения (иначе он так и стоял бы, а вы не знали бы почему)."""
+    return a.kind != "status" and (a.severity >= Severity.CRITICAL or "resume" in a.actions)
+
+
+def toast_text(a: realtime.Alert) -> str:
     if "resume" in a.actions:
-        choice[box.addButton("Возобновить — это я", QMessageBox.ButtonRole.AcceptRole)] = "resume"
-    box.addButton("Решить позже" if choice else "Понятно", QMessageBox.ButtonRole.RejectRole)
-    box.exec()
-    return choice.get(box.clickedButton())
+        return "Процесс приостановлен. Щёлкните, чтобы решить: завершить его или возобновить."
+    return (a.reasons[0] if a.reasons else a.path) + " — щёлкните, чтобы открыть событие."
 
 
 UPDATE_MODES = {"ask": "Спрашивать перед установкой", "auto": "Автоматически", "manual": "Только вручную"}
@@ -1120,6 +1114,15 @@ class MonitorPage(QWidget):
         QTimer.singleShot(2500, self.refresh)
         self.refresh_autostart()
 
+    def select(self, alert_id: int | None) -> None:
+        """Выделить событие по id (щелчок по уведомлению)."""
+        self.refresh(force=True)
+        for i, a in enumerate(self.alerts):
+            if a.id == alert_id:
+                self.table.selectRow(i)
+                self.table.scrollToItem(self.table.item(i, 0))
+                return
+
     def current(self) -> realtime.Alert | None:
         rows = selected_rows(self.table)
         return self.alerts[rows[0]] if rows and rows[0] < len(self.alerts) else None
@@ -1466,7 +1469,8 @@ class MainWindow(QMainWindow):
         self.monitor: realtime.Monitor | None = None
         self.monitor_boot: threading.Thread | None = None
         self.attention: set[int] = set()        # id событий, ждущих решения (значок красный)
-        self.quitting = self.hidden_once = False
+        self.quitting = False
+        self.toast_event: int | None = None     # событие последнего уведомления (щелчок по нему открывает его)
         self.bridge = Bridge()
         self.bridge.alert.connect(self.on_alert)
         self.bridge.failed.connect(self.monitor_failed)
@@ -1606,16 +1610,23 @@ class MainWindow(QMainWindow):
         self.tray.setContextMenu(menu)
         self.tray.activated.connect(lambda reason: self.show_page(self.monitor_page) if reason in (
             QSystemTrayIcon.ActivationReason.Trigger, QSystemTrayIcon.ActivationReason.DoubleClick) else None)
-        self.tray.messageClicked.connect(lambda: self.show_page(self.monitor_page))
+        self.tray.messageClicked.connect(self.open_toast_event)
         self.update_tray()
         self.tray.show()
 
+    def open_toast_event(self) -> None:
+        """Щелчок по уведомлению: страница «Защита» с этим событием."""
+        self.show_page(self.monitor_page)
+        self.monitor_page.select(self.toast_event)
+
     def tick(self) -> None:
-        """Раз в 3 с: состояние монитора (он может работать в другом процессе), новые события, итог обновления."""
+        """Раз в 3 с: состояние монитора (он может работать в другом процессе), новые события, итог обновления.
+        Итог обновления программы — в окне (строка на главной, «Настройки»), без уведомления: оно не об опасности."""
         if self.tray and (notice := progupdate.pop_notice(self.data)):
-            self.tray.showMessage("Антивирус", notice, QSystemTrayIcon.MessageIcon.Information, 10000)
             self.settings_page.refresh_update()
             self.overview.refresh_update()
+            if self.isVisible():
+                self.statusBar().showMessage(notice, 15000)
         if self.isVisible():
             page = self.stack.currentWidget()
             if page is self.monitor_page:
@@ -1799,34 +1810,16 @@ class MainWindow(QMainWindow):
         self.monitor_page.refresh(force=True)
 
     def on_alert(self, a: realtime.Alert) -> None:
-        """Событие монитора (из его потоков через сигнал — здесь уже основной поток)."""
+        """Событие монитора (из его потоков через сигнал — здесь уже основной поток). Окон поверх работы нет: всё — в
+        списке событий («Защита»), опасное — красным значком в трее, и только самое опасное (urgent) — уведомлением
+        внизу экрана; щелчок по нему открывает это событие."""
         self.monitor_page.refresh(force=True)
         if a.kind != "status" and a.severity >= Severity.HIGH:
             self.attention.add(a.id)
         self.update_tray()
-        if not self.host or (a.kind == "status" and a.severity < Severity.MEDIUM):
-            return
-        if a.kind == "ransomware" or "resume" in a.actions:
-            if self.tray:
-                self.tray.showMessage("Антивирус", a.title, QSystemTrayIcon.MessageIcon.Critical, 10000)
-            self.decide(a)
-        elif a.notify and self.tray:
-            self.tray.showMessage(a.title, a.reasons[0] if a.reasons else a.path,
-                                  QSystemTrayIcon.MessageIcon.Warning if a.severity >= Severity.MEDIUM else
-                                  QSystemTrayIcon.MessageIcon.Information, 10000)
-
-    def decide(self, a: realtime.Alert) -> None:
-        choice = decide_dialog(a)
-        if not choice:
-            return
-        try:
-            self.statusBar().showMessage(realtime.act(self.db, a, choice), 8000)
-        except (OSError, ValueError) as e:
-            inform(None, f"Не выполнено: {e}", error=True)
-            return
-        self.resolved(a)
-        if choice == "kill" and a.finding:
-            self.cure([a.finding], then=lambda done: done and self.resolved(a, "обезврежено"))
+        if self.host and self.tray and a.notify and urgent(a):
+            self.toast_event = a.id
+            self.tray.showMessage(a.title, toast_text(a), QSystemTrayIcon.MessageIcon.Critical, 15000)
 
     def resolved(self, a: realtime.Alert, state: str = "") -> None:
         if state:
@@ -1870,13 +1863,9 @@ class MainWindow(QMainWindow):
             inform(self, "Запуск от имени администратора отменён.", error=True)
 
     def closeEvent(self, event) -> None:
-        if self.tray and not self.quitting:         # окно монитора: закрытие прячет, монитор работает дальше
+        if self.tray and not self.quitting:         # окно монитора: закрытие прячет, монитор работает дальше (значок)
             event.ignore()
             self.hide()
-            if not self.hidden_once:
-                self.hidden_once = True
-                self.tray.showMessage("Антивирус", "Монитор продолжает работать — значок в трее. Выход — в его меню.",
-                                      QSystemTrayIcon.MessageIcon.Information, 5000)
             return
         if self.task and self.task.isRunning():
             if not confirm(self, "Идёт операция. Остановить и закрыть окно?\n\nПроверка остановится с пометкой "

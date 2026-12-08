@@ -507,21 +507,45 @@ def test_monitor_page_events_and_cure(win, tmp_path):
     assert "Защита" in [n for n, _ in w.pages]
 
 
-def test_host_window_decision_resumes_process(win, monkeypatch):
-    """Монитор в этом процессе (без трея в offscreen): опасный процесс приостановлен → окно решения → «это я»."""
+def test_monitor_no_windows_only_urgent_toasts(win):
+    """Монитор в этом процессе: окон поверх работы нет. Уведомление внизу экрана — только о самом опасном
+    (приостановленный процесс, критичная угроза); тревога без виновника (удалённые приманки) — значком и в списке.
+    Щелчок по уведомлению открывает событие на странице «Защита», там — «Возобновить — это я»."""
     w = win(host=True)
+    toasts = []
+
+    class Tray:                                   # в offscreen трея нет — свой, записывающий уведомления
+        def showMessage(self, title, text, icon, ms):
+            toasts.append((title, text))
+
+        def setIcon(self, icon):
+            pass
+
+        def setToolTip(self, text):
+            pass
+
+    w.tray, w.toggle_action = Tray(), gui.QAction("x", w)
+    assert not hasattr(gui, "decide_dialog")      # окна решения поверх работы больше нет
+    m = realtime.Monitor(w.data, w.settings, w.db, w.bridge.alert.emit, roots=([], []))
+    m._emit(realtime.Alert("ransomware", Severity.HIGH, "Похоже на шифровальщик", "",
+                           ["файл-приманка удалён", "Процесс не определён (тест)"], 0, []))
+    QApplication.processEvents()
+    assert not toasts and w.attention             # только красный значок и строка в «Защите»
+    waiting = set(w.attention)
     p = subprocess.Popen([sys.executable, "-c", "import time; time.sleep(40)"])
     try:
         realtime.suspend(p.pid)
-        asked = []
-        monkeypatch.setattr(gui, "decide_dialog", lambda a: asked.append(a) or "resume")
-        m = realtime.Monitor(w.data, w.settings, w.db, w.bridge.alert.emit, roots=([], []))
         m._emit(realtime.Alert("process", Severity.CRITICAL, f"Запущен подозрительный процесс: python.exe (PID {p.pid})",
                                "", ["известное ВПО (тест)"], p.pid, ["kill", "resume"]))
         QApplication.processEvents()
-        assert asked and asked[0].pid == p.pid
+        assert len(toasts) == 1 and "приостановлен" in toasts[0][1]
+        w.open_toast_event()
+        page = w.monitor_page
+        assert w.stack.currentWidget() is page and page.current().pid == p.pid
+        assert page.acts["resume"].isEnabled() and page.acts["kill"].isEnabled()
+        page.act("resume")
         assert psutil.Process(p.pid).status() == psutil.STATUS_RUNNING
-        assert w.db.ev_list()[0]["state"] == "возобновлён — это вы" and not w.attention
+        assert w.db.ev_list()[0]["state"] == "возобновлён — это вы" and w.attention == waiting
         assert realtime._trusted(w.db, p.pid)
     finally:
         p.kill()
