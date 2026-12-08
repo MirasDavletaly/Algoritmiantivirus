@@ -303,12 +303,21 @@ def install(source: Path | None = None, target: Path | None = None, data: Path |
                               f"installing in place needs a folder that only administrators can change; {target} is "
                               f"not one — choose another folder (--target)"))
     if not in_place:
+        # прежняя версия (окно, монитор в трее) держит свои файлы и базу: установщик сам её останавливает, как
+        # обновление из программы (progupdate.Updater.stop); монитор в конце запускает autostart
         if busy := running_from(target):
-            names = ', '.join(sorted({p.name() for p in busy}))
-            raise RuntimeError(tr(f"программа из {target} сейчас работает ({names}) "
-                                  f"— закройте её (монитор: значок в трее → «Выход») и повторите",
-                                  f"the program from {target} is running now ({names}) "
-                                  f"— close it (monitor: tray icon → \"Exit\") and try again"))
+            names = ', '.join(sorted({os.path.basename(p.info["exe"]) for p in busy}))
+            for p in busy:
+                try:
+                    p.kill()
+                except psutil.Error:
+                    pass
+            if psutil.wait_procs(busy, timeout=15)[1]:
+                raise RuntimeError(tr(f"программа из {target} работает ({names}), и остановить её не вышло — закройте "
+                                      f"её (монитор: значок в трее → «Выход») и повторите",
+                                      f"the program from {target} is running ({names}) and could not be stopped — "
+                                      f"close it (monitor: tray icon → \"Exit\") and try again"))
+            out.append(tr(f"Остановлена работавшая программа ({names})", f"Stopped the running program ({names})"))
         out += secure_dir(target, users_read=True)             # до копирования: в чужую папку не копируем
         out += _layout(source, target)
     else:

@@ -108,6 +108,33 @@ def test_install_uninstall_refuse_without_admin(monkeypatch, tmp_path):
         install.uninstall(tmp_path / "t", tmp_path / "d")
 
 
+def test_install_stops_program_running_from_target(monkeypatch, tmp_path):
+    """Установка поверх работающей программы (окно, монитор в трее) сама её останавливает, как обновление из программы,
+    а не отказывает с «закройте её и повторите»; монитор потом запускает autostart."""
+    import psutil
+    p = subprocess.Popen([sys._base_executable, "-c", "import time; time.sleep(60)"])   # без venv-лаунчера: один процесс
+    try:
+        proc = psutil.Process(p.pid)
+        proc.info = {"exe": sys._base_executable}                  # как у process_iter(["exe"]) в running_from
+        monkeypatch.setattr(install, "is_admin", lambda: True)
+        monkeypatch.setattr(install, "running_from", lambda folder: [proc])
+        seen = []
+
+        def stop_here(*a, **kw):                                   # дальше — права папок: проверено, что процесс уже снят
+            seen.append(p.poll())
+            raise RuntimeError("стоп")
+        monkeypatch.setattr(install, "secure_dir", stop_here)
+        src = tmp_path / "src"
+        src.mkdir()
+        for e in install.EXES:
+            (src / e).write_bytes(b"")
+        with pytest.raises(RuntimeError, match="стоп"):
+            install.install(src, tmp_path / "t", tmp_path / "d")
+        assert seen and seen[0] is not None
+    finally:
+        p.kill()
+
+
 def test_install_needs_built_program(monkeypatch, tmp_path):
     monkeypatch.setattr(install, "is_admin", lambda: True)
     with pytest.raises(RuntimeError, match="собранная программа"):       # из исходников — не устанавливается
