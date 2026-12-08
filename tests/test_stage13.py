@@ -50,10 +50,24 @@ def sha(data: bytes) -> bytes:
     return hashlib.sha256(data).digest()
 
 
+def user_folder(path: Path) -> Path:
+    """Папка, куда пользователь пишет сам (как «Документы»). От администратора pytest создаёт tmp_path только для
+    администраторов (Python 3.12: mkdir 0o700), а приманки кладутся лишь туда, где файл мог бы создать и сам
+    пользователь (ограниченный токен UAC) — без этого тесты приманок от администратора проверяли бы не то."""
+    if winapi.is_admin():
+        import win32security
+        tok = win32security.OpenProcessToken(win32api.GetCurrentProcess(), win32con.TOKEN_QUERY)
+        sid = win32security.ConvertSidToStringSid(win32security.GetTokenInformation(tok, win32security.TokenUser)[0])
+        subprocess.run([winapi.system_exe("icacls.exe"), str(path), "/grant", f"*{sid}:(OI)(CI)F"], check=True,
+                       capture_output=True)
+    return path
+
+
 @pytest.fixture
 def mon(tmp_path):
     """Фабрика мониторов на временных папках: docs — сколько папок документов."""
     made = []
+    user_folder(tmp_path)
 
     def make(docs: int = 1, **settings) -> realtime.Monitor:
         data = tmp_path / "data"
@@ -268,7 +282,7 @@ def test_decoys_trigger_incident(mon):
 
 
 def test_remove_decoys_only_intact(tmp_path):
-    a, b = tmp_path / "a", tmp_path / "b"
+    a, b = user_folder(tmp_path) / "a", tmp_path / "b"
     a.mkdir()
     b.mkdir()
     assert len(realtime.plant_decoys([str(a), str(b)])) == 2
@@ -284,7 +298,7 @@ def test_decoys_only_where_user_could_and_never_through_links(tmp_path, monkeypa
     import win32security
     own = win32security.OpenProcessToken(win32api.GetCurrentProcess(), win32con.TOKEN_QUERY | win32con.TOKEN_DUPLICATE)
     limited = winapi._limited_token() or win32security.DuplicateToken(own, win32security.SecurityIdentification)
-    for path, could in ((tmp_path, True), (winapi.system_dir(windows=True), False)):
+    for path, could in ((user_folder(tmp_path), True), (winapi.system_dir(windows=True), False)):
         h = winapi.open_handle(str(path), winapi.GENERIC_READ, winapi.FILE_FLAG_BACKUP_SEMANTICS)
         try:
             assert winapi.user_could(h, winapi.FILE_ADD_FILE, limited) is could, path

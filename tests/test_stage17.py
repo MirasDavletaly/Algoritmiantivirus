@@ -533,4 +533,84 @@ def test_signing_keys_encrypted_with_password(tmp_path):
 def test_workflow_template_is_valid_yaml_shape():
     w = release.WORKFLOW
     assert "${{ secrets.ONLINE_KEY }}" in w and "tools/release.py online --repo ." in w
-    assert "	" not in w and "actions/deploy-pages@v5" in w
+    assert "\t" not in w and "actions/deploy-pages@v5" in w
+
+
+# ---------- от администратора (по разрешению пользователя): задача SYSTEM, закрытая папка программы
+
+ADMIN = install.is_admin()
+USERS, ADMINS, SYSTEM = "S-1-5-32-545", "S-1-5-32-544", "S-1-5-18"
+
+
+def _aces(path: Path) -> tuple[str, dict[str, int]]:
+    import win32security as ws
+    sd = ws.GetNamedSecurityInfo(str(path), ws.SE_FILE_OBJECT,
+                                 ws.OWNER_SECURITY_INFORMATION | ws.DACL_SECURITY_INFORMATION)
+    dacl, aces = sd.GetSecurityDescriptorDacl(), {}
+    for i in range(dacl.GetAceCount()):
+        (kind, _), mask, sid = dacl.GetAce(i)
+        assert kind == 0, f"{path}: не только разрешающие записи"
+        aces[ws.ConvertSidToStringSid(sid)] = aces.get(ws.ConvertSidToStringSid(sid), 0) | mask
+    return ws.ConvertSidToStringSid(sd.GetSecurityDescriptorOwner()), aces
+
+
+@pytest.fixture
+def admin_place():
+    """Папка в ProgramData (secure_dir требует родителя, где вложенное меняют только администраторы)."""
+    import subprocess
+    place = Path(os.environ.get("ProgramData", r"C:\ProgramData")) / f"AvStage17Test-{os.getpid()}"
+    place.mkdir()
+    yield place
+    subprocess.run([install.system_exe("cmd.exe"), "/d", "/c", "rmdir", "/s", "/q", str(place)], capture_output=True)
+
+
+@pytest.mark.skipif(not ADMIN, reason="задача от SYSTEM — только от администратора")
+def test_update_task_runs_as_system(monkeypatch, admin_place):
+    import time
+    monkeypatch.setattr(progupdate, "TASK_NAME", f"AvStage17Test-{os.getpid()}")      # настоящую задачу не трогать
+    probe = admin_place / "probe.cmd"
+    probe.write_text('@whoami /user /fo csv /nh > "%~dp0who.txt"\r\n@echo %* > "%~dp0args.txt"\r\n', encoding="ascii")
+    progupdate.install_task(str(probe), admin_place / "data")
+    try:
+        d = progupdate._task().Definition
+        assert (d.Principal.LogonType, d.Principal.RunLevel) == (5, 1)       # служебная учётная, наивысшие права
+        assert d.Triggers.Item(1).Type == 2 and d.Settings.StartWhenAvailable    # ежедневно, пропущенный — потом
+        progupdate.run_task()
+        for _ in range(150):
+            if (admin_place / "args.txt").exists():
+                break
+            time.sleep(0.2)
+        assert SYSTEM in (admin_place / "who.txt").read_text(encoding="ascii", errors="replace")
+        assert "update-program" in (admin_place / "args.txt").read_text(encoding="ascii", errors="replace")
+    finally:
+        assert progupdate.remove_task()
+    assert not progupdate.task_exists() and not progupdate.remove_task()
+
+
+@pytest.mark.skipif(not ADMIN, reason="закрытая папка программы — только от администратора")
+def test_update_switches_inside_locked_install(site, installed, monkeypatch, tmp_path, admin_place):
+    from avcore import realtime
+    _, _, mon = installed                                   # самопроверка и монитор подменены
+    monkeypatch.setattr(install, "shortcut_path", lambda: tmp_path / "Антивирус.lnk")        # настоящий ярлык,
+    monkeypatch.setattr(install, "UNINSTALL_KEY", install.UNINSTALL_KEY + "Stage17Test")    # запись «Приложения»,
+    monkeypatch.setattr(realtime, "remove_autostart", lambda: False)                         # задачи и приманки
+    monkeypatch.setattr(realtime, "remove_decoys", lambda roots: 0)                          # не трогаются
+    monkeypatch.setattr(progupdate, "remove_task", lambda: False)
+    src, target, data = tmp_path / "build", admin_place / "target", admin_place / "data"
+    cur = install.__version__
+    for rel, body in {**program(cur), "abusech.key": b"KEY"}.items():
+        (src / rel).parent.mkdir(parents=True, exist_ok=True)
+        (src / rel).write_bytes(body)
+    install.install(src, target, data, autostart=False, shortcut=False, register=False)
+    assert versions.current(target).name == cur
+    new = ".".join(str(int(x) + (i == 1)) for i, x in enumerate(cur.split(".")))        # 0.1.0 → 0.2.0
+    site.publish(new)
+    st = progupdate.run(data, config.Settings(), "install", target)
+    assert st["error"] is None and versions.current(target).name == new and names(target) == sorted([cur, new])
+    assert (target / "app" / "abusech.key").read_bytes() == b"KEY" and mon.calls == ["stop", "start"]
+    for path in (target / "versions" / new, target / "app" / "avscan.exe", target / "app" / "_internal" / "a.dll"):
+        owner, aces = _aces(path)                           # новая версия унаследовала права закрытой папки
+        assert owner in (ADMINS, SYSTEM) and set(aces) == {SYSTEM, ADMINS, USERS}, f"{path}: {aces}"
+        assert aces[USERS] & 0x2 == 0, f"{path}: у пользователей есть запись"
+    lines = install.uninstall(target, data)
+    assert not target.exists() and data.exists() and any("удалена" in x for x in lines)
