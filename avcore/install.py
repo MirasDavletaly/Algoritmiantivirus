@@ -223,6 +223,13 @@ def _shortcut(path: Path, target: Path) -> None:
     lnk.Save()
 
 
+def _refresh_icons() -> None:
+    """Сказать Проводнику, что значки сменились: путь к avgui.exe (app\\ — ссылка на версию) остаётся прежним, и без
+    этого панель задач и ярлыки показывают старый значок из кэша."""
+    from win32com.shell import shell, shellcon
+    shell.SHChangeNotify(shellcon.SHCNE_ASSOCCHANGED, shellcon.SHCNF_IDLIST, None, None)
+
+
 def _register(target: Path) -> None:
     app = program_dir(target)
     with winreg.CreateKeyEx(winreg.HKEY_LOCAL_MACHINE, UNINSTALL_KEY, 0, winreg.KEY_SET_VALUE | winreg.KEY_WOW64_64KEY) as k:
@@ -320,6 +327,8 @@ def install(source: Path | None = None, target: Path | None = None, data: Path |
     if desktop:
         _shortcut(desktop_path(), target)
         out.append(tr(f"Ярлык на рабочем столе: {desktop_path()}", f"Desktop shortcut: {desktop_path()}"))
+    if shortcut or desktop:
+        _refresh_icons()
     if register:
         _register(target)
         out.append(tr("Запись в «Приложения и возможности» — удаление оттуда или avscan uninstall от администратора",
