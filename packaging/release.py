@@ -484,7 +484,7 @@ def cmd_publish(version: str, notes: str, channel: str, min_version: str | None,
     repo.add_release(version, files, DIST, signer, channel, notes, min_version)
     _push(f"release {version} ({channel})")
     print(f"Выпуск {version} ({channel}) отправлен: файлов {len(files)}. Онлайн-подпись и публикация — GitHub "
-          f"Actions (несколько минут). Установщик для новых установок: {DIST.parent / 'Antivirus-Setup.exe'}.\n"
+          f"Actions (несколько минут). Установщик для новых установок: {DIST.parent.parent / 'Antivirus-Setup.exe'}.\n"
           f"Закоммитьте avcore/__init__.py (версия {version}).")
 
 
