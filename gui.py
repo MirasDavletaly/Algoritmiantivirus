@@ -405,8 +405,8 @@ class Overview(QWidget):
                             "загрузочные области и кэш DNS не проверяются.")
         self.access.setToolTip("Всё, что не удалось проверить без прав администратора, отчёт покажет в разделе "
                                "«не удалось проверить».")
-        self.upd_banner, self.upd_text = self.notice("info", button("Подробнее и установка",
-                                                                    lambda: win.go(win.settings_page), kind="link"))
+        self.upd_banner, self.upd_text = self.notice("info", button("Подробнее и установка", win.show_updates,
+                                                                    kind="link"))
 
         self.hero = QFrame()
         self.hero.setObjectName("hero")
@@ -492,6 +492,7 @@ class Overview(QWidget):
 
     def refresh_update(self) -> None:
         avail = progupdate.load_state(self.win.data).get("available")
+        self.win.version_link.setText(f"Версия {__version__}" + (f" → {avail['version']}" if avail else ""))
         self.upd_banner.setVisible(bool(avail))
         if avail:
             notes = (avail.get("notes") or "").strip().splitlines()
@@ -1288,8 +1289,9 @@ class SettingsPage(QWidget):
                              QUrl.fromLocalFile(str(win.data / "reports"))), kind="link"), stretch=False))
 
         lay, outer = scroll_page(self, 960)
+        self.scroll, self.prog = self.findChild(QScrollArea, "plain"), prog
         lay.addWidget(title("Настройки"))
-        for c in (look, scan, prot, bases, prog, allowed):
+        for c in (prog, look, scan, prot, bases, allowed):       # обновления программы — первыми, на виду
             lay.addWidget(c)
         lay.addStretch(1)
         footer = row(button("Сохранить", self.save, primary=True))
@@ -1368,7 +1370,8 @@ class SettingsPage(QWidget):
         checking = bool(self.upd_task and self.upd_task.isRunning())
         parts = [f"Версия {__version__}", update_time(st)]
         if not ready:
-            parts.append("источник обновлений в этой сборке не настроен — проверка недоступна")
+            parts.append("проверка недоступна: в этой сборке не настроен источник обновлений (его создаёт "
+                         "packaging\\release.ps1 init, после него — новая сборка)")
         elif st.get("error"):
             parts.append(f"ошибка: {st['error']}")
         elif st.get("result"):
@@ -1507,8 +1510,13 @@ class MainWindow(QMainWindow):
         who = label("Администратор" if self.admin else "Обычный пользователь", "caption")
         who.setToolTip(f"Данные: {data}")
         who.setAlignment(Qt.AlignmentFlag.AlignHCenter)
+        self.version_link = button(f"Версия {__version__}", self.show_updates)     # текст — Overview.refresh_update
+        self.version_link.setObjectName("versionLink")
+        self.version_link.setCursor(Qt.CursorShape.PointingHandCursor)
+        self.version_link.setToolTip("Обновления программы: проверка и установка")
         sl.addSpacing(4)
         sl.addWidget(who)
+        sl.addWidget(self.version_link, 0, Qt.AlignmentFlag.AlignHCenter)
         central = QWidget()
         lay = QHBoxLayout(central)
         lay.setContentsMargins(0, 0, 0, 0)
@@ -1617,6 +1625,11 @@ class MainWindow(QMainWindow):
 
     def go(self, page: QWidget) -> None:
         self.nav.setCurrentRow(self.stack.indexOf(page))
+
+    def show_updates(self) -> None:
+        """«Настройки» → «Обновления программы» (номер версии внизу меню, строка о новой версии на главной)."""
+        self.go(self.settings_page)
+        self.settings_page.scroll.ensureWidgetVisible(self.settings_page.prog, 0, 0)
 
     def run_task(self, fn, done, line=None, progress=None) -> Task | None:
         """Одна фоновая операция за раз: проверка, обновление баз или точка восстановления."""

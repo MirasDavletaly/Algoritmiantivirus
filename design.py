@@ -162,6 +162,9 @@ QPushButton#themeToggle { background: transparent; border: none; border-radius: 
                           font-weight: 600; padding: 7px 10px; }
 QPushButton#themeToggle:hover { background: $nav_hover; color: $text; }
 QPushButton#themeToggle:focus { border: 2px solid $focus; padding: 5px 8px; }
+QPushButton#versionLink { background: transparent; border: none; color: $muted; font-size: 12px; padding: 2px 6px; }
+QPushButton#versionLink:hover { color: $accent_text; text-decoration: underline; }
+QPushButton#versionLink:focus { border: 2px solid $focus; border-radius: 4px; padding: 0px 4px; }
 QPushButton#choice { background: $surface; border: 1px solid $border; border-radius: 12px; padding: 0; }
 QPushButton#choice:hover { border-color: $strong; }
 QPushButton#choice:checked { background: $accent_soft; border: 2px solid $accent; }

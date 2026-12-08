@@ -465,10 +465,17 @@ def test_gui_update_card(win, monkeypatch):
     assert page.upd_mode.currentText() == "Спрашивать перед установкой"
     assert page.upd_status.text().startswith(f"Версия {install.__version__}")
     assert page.upd_install.isHidden() and win.overview.upd_banner.isHidden()
+    if not updclient.configured():                # сборка без источника: почему проверка недоступна и что делать
+        assert "release.ps1 init" in page.upd_status.text() and not page.upd_check.isEnabled()
+    assert win.version_link.text() == f"Версия {install.__version__}"
+    win.version_link.click()                      # номер версии внизу меню → «Обновления программы»
+    assert win.stack.currentWidget() is page
+    assert page.scroll.widget().layout().itemAt(1).widget() is page.prog        # первая карточка после заголовка
     progupdate.save_state(win.data, {"available": {"version": "9.9.9", "notes": "Быстрее проверка\nИсправления"},
                                      "result": "Доступна версия 9.9.9", "checked": "2026-12-08T12:00:00"})
     page.refresh_update()
     win.overview.refresh()
+    assert win.version_link.text() == f"Версия {install.__version__} → 9.9.9"
     assert not page.upd_install.isHidden() and page.upd_install.text() == "Установить 9.9.9"
     assert "Быстрее проверка" in page.upd_notes.text()
     assert not win.overview.upd_banner.isHidden() and "9.9.9" in win.overview.upd_text.text()
