@@ -380,8 +380,21 @@ def cmd_init(owner: str) -> None:
     if (KEYS_DIR / "root.pem").exists() or REPO_DIR.exists():
         sys.exit(f"уже настроено ({KEYS_DIR} или {REPO_DIR} есть) — второй root сделал бы старые программы слепыми")
     password = _ask_password(True)
-    private_dir(KEYS_DIR)
+    name = f"{owner}/{REPO_NAME}"
+    # Сначала то, где GitHub может отказать (права токена), и только потом — ключи на диске: иначе отказ оставил бы
+    # ключи без онлайн-ключа (он только в памяти), а повторный init — «уже настроено».
+    r = subprocess.run(["gh", "repo", "create", name, "--public", "--description",
+                        "Подписанные выпуски антивируса (TUF)"], capture_output=True, text=True, encoding="utf-8",
+                       errors="replace")
+    if r.returncode:
+        sys.exit(f"gh repo create: {(r.stderr or r.stdout).strip()}\nВход gh по токену (github_pat_…) без права "
+                 f"создавать репозитории — войдите через браузер: gh auth logout, затем gh auth login → Login with a "
+                 f"web browser. Пустой {name} от прошлой попытки удалите на GitHub. Ключей на диске ещё нет.")
     root_key, targets_key, online_key = new_key(), new_key(), new_key()
+    from cryptography.hazmat.primitives import serialization as ser
+    pem = online_key.private_bytes(ser.Encoding.PEM, ser.PrivateFormat.PKCS8, ser.NoEncryption()).decode()
+    _run("gh", "secret", "set", "ONLINE_KEY", "--repo", name, input_text=pem)       # на диск не пишется
+    private_dir(KEYS_DIR)
     save_key(root_key, KEYS_DIR / "root.pem", password)
     save_key(targets_key, KEYS_DIR / "targets.pem", password)
     online = CryptoSigner(online_key)
@@ -390,21 +403,17 @@ def cmd_init(owner: str) -> None:
     (REPO_DIR / ".github" / "workflows").mkdir(parents=True)
     (REPO_DIR / ".github" / "workflows" / "sign.yml").write_text(WORKFLOW, encoding="utf-8", newline="\n")
     (REPO_DIR / "README.md").write_text(REPO_README, encoding="utf-8", newline="\n")
-    name = f"{owner}/{REPO_NAME}"
     _run("git", "init", "-q", "-b", "main", cwd=REPO_DIR)
     copy_tools(REPO_DIR / "tools")
     _run("git", "add", "-A", cwd=REPO_DIR)
     _run("git", "commit", "-q", "-m", "repository of signed releases", cwd=REPO_DIR)
-    _run("gh", "repo", "create", name, "--public", "--source", REPO_DIR, "--remote", "origin", "--push",
-         "--description", "Подписанные выпуски антивируса (TUF)")
-    from cryptography.hazmat.primitives import serialization as ser
-    pem = online_key.private_bytes(ser.Encoding.PEM, ser.PrivateFormat.PKCS8, ser.NoEncryption()).decode()
-    _run("gh", "secret", "set", "ONLINE_KEY", "--repo", name, input_text=pem)       # на диск не пишется
-    _run("gh", "api", "-X", "POST", f"repos/{name}/pages", "-f", "build_type=workflow")
-    _run("gh", "workflow", "run", "sign.yml", "--repo", name)
+    _run("git", "remote", "add", "origin", f"https://github.com/{name}.git", cwd=REPO_DIR)
+    _run("git", "push", "-q", "-u", "origin", "main", cwd=REPO_DIR)
     (SRC / "avcore" / "update_root.json").write_bytes(repo.root_bytes())
     mirror = f"https://{owner.lower()}.github.io/{REPO_NAME}"
     (SRC / "avcore" / "update_mirrors.json").write_text(json.dumps([mirror], indent=1) + "\n", encoding="utf-8")
+    _run("gh", "api", "-X", "POST", f"repos/{name}/pages", "-f", "build_type=workflow")
+    _run("gh", "workflow", "run", "sign.yml", "--repo", name)
     print(f"Готово. Репозиторий https://github.com/{name}, зеркало {mirror}.\n"
           f"Ключи: {KEYS_DIR} (root.pem, targets.pem — сделайте копию на флешку, пароль не храните рядом).\n"
           f"Закоммитьте avcore/update_root.json и avcore/update_mirrors.json; выпуск — release.ps1 publish <версия>.")
