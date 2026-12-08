@@ -18,7 +18,7 @@ from PySide6.QtWidgets import QApplication  # noqa: E402
 
 import cli  # noqa: E402
 import gui  # noqa: E402
-from avcore import config, files, install, jobs, realtime  # noqa: E402
+from avcore import config, files, install, jobs, progupdate, realtime  # noqa: E402
 from avcore.db import Database  # noqa: E402
 from avcore.winapi import is_admin  # noqa: E402
 
@@ -269,9 +269,10 @@ def test_install_locks_and_uninstall_removes(monkeypatch, tmp_path, admin_place)
     monkeypatch.setattr(install, "UNINSTALL_KEY", install.UNINSTALL_KEY + "Stage14Test")   # настоящую запись не трогать
     monkeypatch.setattr(realtime, "remove_autostart", lambda: False)                        # и настоящую задачу
     monkeypatch.setattr(realtime, "remove_decoys", lambda roots: 0)                         # и приманки в «Документах»
+    monkeypatch.setattr(progupdate, "remove_task", lambda: False)                           # и задачу обновлений
     lines = install.install(src, target, data, autostart=False, shortcut=False, register=False)
-    assert (target / "_internal" / "lib.txt").is_file() and any("скопирована" in x for x in lines)
-    for path, users in ((target, True), (target / "avscan.exe", True), (data, False), (data / "reports", True)):
+    assert (target / "app" / "_internal" / "lib.txt").is_file() and any("скопирована" in x for x in lines)
+    for path, users in ((target, True), (target / "app" / "avscan.exe", True), (data, False), (data / "reports", True)):
         owner, aces = _aces(path)
         assert owner == "S-1-5-32-544", path
         assert set(aces) == {"S-1-5-18", "S-1-5-32-544", *(["S-1-5-32-545"] if users else [])}, f"{path}: {aces}"

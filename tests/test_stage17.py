@@ -12,7 +12,7 @@ from pathlib import Path
 import pytest
 from securesystemslib.signer import CryptoSigner
 
-from avcore import config, progupdate, updclient, versions
+from avcore import config, install, progupdate, updclient, versions
 from avcore.updater import UpdateError
 
 _spec = importlib.util.spec_from_file_location("av_release", Path(__file__).resolve().parent.parent / "packaging" /
@@ -399,3 +399,36 @@ def test_cli_update_program_check(site, installed, capsys):
     progupdate.request(data, "install")         # окно попросило установить, а программа не установлена
     assert cli.main(["--data-dir", str(data), "update-program"]) == 2
     assert "установленной программе" in capsys.readouterr().err
+
+
+# ---------- задача 5: установка по схеме «версии рядом»
+
+def test_layout_migrates_flat_install_and_keeps_previous(tmp_path, monkeypatch):
+    src, target = tmp_path / "build", tmp_path / "pf"
+    for root, tag in ((src, "new"), (target, "flat")):
+        for rel in ("avgui.exe", "avscan.exe", "_internal/lib.dll", "abusech.key"):
+            (root / rel).parent.mkdir(parents=True, exist_ok=True)
+            (root / rel).write_text(tag)
+    (target / "notes.txt").write_text("чужое — не трогать")
+    v = install.__version__
+    lines = install._layout(src, target)
+    assert any("переведена" in x for x in lines)
+    assert sorted(p.name for p in target.iterdir()) == ["app", "notes.txt", "versions"]
+    assert versions.current(target).name == v and (target / "app" / "avscan.exe").read_text() == "new"
+    assert install.program_dir(target) == target / "app"
+    install._layout(src, target)                                    # повторная установка той же версии
+    assert names(target) == [v]
+    versions.link(target, make_version(target, "0.0.1", {"avscan.exe": b"old"}))
+    make_version(target, "0.0.0", {"avscan.exe": b"older"})
+    install._layout(src, target)                                    # прежняя текущая остаётся для отката
+    assert names(target) == sorted(["0.0.1", v]) and versions.current(target).name == v
+
+
+def test_is_installed_accepts_version_folders(tmp_path, monkeypatch):
+    root = tmp_path / "pf"
+    versions.link(root, make_version(root, "1.0.0", {"avscan.exe": b"1"}))
+    monkeypatch.setattr(install, "registered_target", lambda: root)
+    assert install.is_installed(root) and install.is_installed(root / "app")
+    assert install.is_installed(root / "versions" / "1.0.0")
+    (tmp_path / "pfx").mkdir()
+    assert not install.is_installed(tmp_path / "pfx") and not install.is_installed(tmp_path)

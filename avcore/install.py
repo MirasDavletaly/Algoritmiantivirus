@@ -1,6 +1,7 @@
 """Установка собранной программы (packaging/build.ps1 → папка с avgui.exe и avscan.exe) и удаление.
 
-Установка: копия в Program Files, папки программы и данных — запись только SYSTEM и администраторам (иначе ВПО с
+Установка: копия в Program Files\\Antivirus\\versions\\<версия> и ссылка app на неё (версии рядом — обновление из
+программы переключает ссылку, см. progupdate), папки программы и данных — запись только SYSTEM и администраторам (иначе ВПО с
 правами пользователя подменило бы программу, которую монитор запускает с наивысшими правами, разрешило бы себя
 в базе или выключило приманки), ярлык в меню «Пуск» для всех, запись в «Приложения и возможности», запуск
 монитора при входе (задача планировщика) и сразу. Удаление — обратно; данные и карантин остаются.
@@ -15,7 +16,7 @@ from pathlib import Path
 
 import psutil
 
-from . import __version__, config, realtime
+from . import __version__, config, realtime, versions
 from .db import Database
 from .winapi import REPLACE_MASK, is_admin, path_only_admins_write, system_dir, system_exe
 
@@ -47,9 +48,17 @@ def installed_target() -> Path:
 
 
 def is_installed(folder: Path) -> bool:
-    """Это папка установленной программы (закрытая на запись для пользователей)?"""
+    """Это папка установленной программы или её версии (app, versions\\<v>) — закрытая на запись для пользователей?"""
     reg = registered_target()
-    return reg is not None and os.path.normcase(str(reg.resolve())) == os.path.normcase(str(folder.resolve()))
+    if reg is None:
+        return False
+    r, f = os.path.normcase(str(reg.resolve())), os.path.normcase(str(folder.resolve()))
+    return f == r or f.startswith(r + "\\")
+
+
+def program_dir(target: Path) -> Path:
+    """Откуда запускается программа: target\\app (версии рядом) или сама target (установка 0.1.0, на месте)."""
+    return target / "app" if os.path.isjunction(target / "app") else target
 
 
 def built_dir() -> Path:
@@ -89,7 +98,8 @@ def _descriptor(users_read: bool):
 
 def _ours(folder: Path) -> bool:
     """Папка программы или данных: пустая или с avgui.exe / av.db / settings.json — чужое не трогается."""
-    return not any(folder.iterdir()) or any((folder / n).exists() for n in ("avgui.exe", "av.db", "settings.json"))
+    return not any(folder.iterdir()) or any((folder / n).exists() for n in ("avgui.exe", "versions", "av.db",
+                                                                             "settings.json"))
 
 
 def lock(folder: Path, users_read: bool = True, readable: tuple[str, ...] = ()) -> None:
@@ -172,17 +182,19 @@ def running_from(folder: Path) -> list[psutil.Process]:
 def _shortcut(target: Path) -> None:
     import win32com.client
     lnk = win32com.client.Dispatch("WScript.Shell").CreateShortcut(str(shortcut_path()))
-    lnk.TargetPath, lnk.WorkingDirectory = str(target / "avgui.exe"), str(target)
+    app = program_dir(target)
+    lnk.TargetPath, lnk.WorkingDirectory = str(app / "avgui.exe"), str(app)
     lnk.Description = "Антивирус: проверки, находки, карантин, монитор"
     lnk.Save()
 
 
 def _register(target: Path) -> None:
+    app = program_dir(target)
     with winreg.CreateKeyEx(winreg.HKEY_LOCAL_MACHINE, UNINSTALL_KEY, 0, winreg.KEY_SET_VALUE | winreg.KEY_WOW64_64KEY) as k:
         for name, value in {"DisplayName": APP, "DisplayVersion": __version__, "Publisher": APP,
-                            "InstallLocation": str(target), "DisplayIcon": str(target / "avgui.exe"),
+                            "InstallLocation": str(target), "DisplayIcon": str(app / "avgui.exe"),
                             # окно само запросит права (UAC), спросит подтверждение и покажет итог
-                            "UninstallString": f'"{target / "avgui.exe"}" --uninstall'}.items():
+                            "UninstallString": f'"{app / "avgui.exe"}" --uninstall'}.items():
             winreg.SetValueEx(k, name, 0, winreg.REG_SZ, value)
         for name in ("NoModify", "NoRepair"):
             winreg.SetValueEx(k, name, 0, winreg.REG_DWORD, 1)
@@ -194,6 +206,29 @@ def set_display_version(target: Path, version: str) -> None:
         return
     with winreg.OpenKeyEx(winreg.HKEY_LOCAL_MACHINE, UNINSTALL_KEY, 0, winreg.KEY_SET_VALUE | winreg.KEY_WOW64_64KEY) as k:
         winreg.SetValueEx(k, "DisplayVersion", 0, winreg.REG_SZ, version)
+
+
+def _layout(source: Path, target: Path) -> list[str]:
+    """Копия сборки в target\\versions\\<__version__> и app → она; остаются текущая (до установки) и эта версия.
+    Плоская установка 0.1.0 (exe и _internal прямо в target) переводится на эту схему: её файлы удаляются."""
+    out = []
+    if not os.path.isjunction(target / "app") and (target / "avscan.exe").is_file():
+        for name in (*EXES, "_internal", *versions.KEEP_FILES):
+            p = target / name
+            if p.is_dir() and not os.path.isjunction(p):
+                shutil.rmtree(p)
+            elif os.path.lexists(p):
+                p.unlink()
+        out.append(f"Прежняя установка в {target} переведена на схему «версии рядом» (обновление из программы)")
+    prev = versions.current(target)
+    vdir = target / "versions" / __version__
+    if vdir.exists():
+        shutil.rmtree(vdir)                     # повторная установка той же версии (её процессы уже остановлены)
+    shutil.copytree(source, vdir)
+    versions.link(target, vdir)
+    versions.cleanup(target, {vdir.name} | ({prev.name} if prev else set()))
+    out.append(f"Программа скопирована в {vdir}, запускается через {target / 'app'}")
+    return out
 
 
 def install(source: Path | None = None, target: Path | None = None, data: Path | None = None, *,
@@ -216,9 +251,7 @@ def install(source: Path | None = None, target: Path | None = None, data: Path |
             raise RuntimeError(f"программа из {target} сейчас работает ({', '.join(sorted({p.name() for p in busy}))}) "
                                f"— закройте её (монитор: значок в трее → «Выход») и повторите")
         out += secure_dir(target, users_read=True)             # до копирования: в чужую папку не копируем
-        shutil.rmtree(target / "_internal", ignore_errors=True)      # библиотеки прошлой версии
-        shutil.copytree(source, target, dirs_exist_ok=True)
-        out.append(f"Программа скопирована в {target}")
+        out += _layout(source, target)
     else:
         lock(target)
     out += secure_dir(data, users_read=False, readable=("reports",))
@@ -231,8 +264,14 @@ def install(source: Path | None = None, target: Path | None = None, data: Path |
     if register:
         _register(target)
         out.append("Запись в «Приложения и возможности» — удаление оттуда или avscan uninstall от администратора")
+    app = program_dir(target)
+    if register and app != target:              # задача от SYSTEM — только для зарегистрированной установки
+        from . import progupdate
+        progupdate.install_task(str(app / "avscan.exe"), data)
+        out.append(f"Обновления программы: задача «{progupdate.TASK_NAME}» (SYSTEM) раз в день; режим — в "
+                   f"«Настройках» окна (по умолчанию — спрашивать перед установкой)")
     if autostart:
-        realtime.install_autostart(str(target / "avgui.exe"), ["--tray", "--data-dir", str(data)])
+        realtime.install_autostart(str(app / "avgui.exe"), ["--tray", "--data-dir", str(data)])
         db = Database(data / "av.db")
         try:
             running = realtime.state(db)
@@ -253,7 +292,10 @@ def uninstall(target: Path | None = None, data: Path | None = None) -> list[str]
         raise PermissionError("удаление — только от имени администратора")
     target = target or installed_target()
     data = data or config.data_dir()
+    from . import progupdate
     out = ["Задача автозапуска монитора удалена" if realtime.remove_autostart() else "Задачи автозапуска не было"]
+    if progupdate.remove_task():
+        out.append(f"Задача обновлений «{progupdate.TASK_NAME}» удалена")
     if shortcut_path().exists():
         shortcut_path().unlink()
         out.append("Ярлык из меню «Пуск» удалён")
@@ -283,7 +325,9 @@ def uninstall(target: Path | None = None, data: Path | None = None) -> list[str]
                           f"& '{cmd}' /d /c rmdir /s /q '{quoted}'"],
                          creationflags=subprocess.CREATE_NO_WINDOW | subprocess.DETACHED_PROCESS)
         out.append(f"Папка {target} удалится, когда закроется это окно")
-    elif (target / "avscan.exe").is_file():             # только папка программы, не что-то по ошибочному пути
+    elif (program_dir(target) / "avscan.exe").is_file():    # только папка программы, не что-то по ошибочному пути
+        if os.path.isjunction(target / "app"):
+            os.rmdir(target / "app")                        # ссылку — до rmtree: удаляется она, а не версия дважды
         shutil.rmtree(target)
         out.append(f"Папка {target} удалена")
     out.append(f"Данные, отчёты и карантин остались в {data} — удалите папку вручную, если они не нужны "
