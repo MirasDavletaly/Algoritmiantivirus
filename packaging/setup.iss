@@ -49,6 +49,9 @@ ShowLanguageDialog=yes
 LanguageDetectionMethod=none
 ; прошлый язык Inno хранит в записи деинсталлятора, а её нет (Uninstallable=no)
 UsePreviousLanguage=no
+; журнал в %TEMP% («Setup Log ГГГГ-ММ-ДД #NNN.txt»): время и вывод каждой попытки avscan install (RunInstall) —
+; без него после «Повтор» не восстановить, что было при первой попытке
+SetupLogging=yes
 
 [Languages]
 Name: "en"; MessagesFile: "compiler:Default.isl"
@@ -69,6 +72,8 @@ en.Installing=Installing to %1: folder permissions, shortcuts, monitor…
 ru.Installing=Установка в %1: права папок, ярлыки, монитор…
 en.InstallFailed=Installation failed:
 ru.InstallFailed=Установка не выполнена:
+en.DataMovedAside=Installed. Note: the old data folder could not be trusted and was moved aside (history, quarantine and settings stay in it):
+ru.DataMovedAside=Установлено. Обратите внимание: прежней папке данных нельзя было доверять, и она отодвинута в сторону (история, карантин и настройки остались в ней):
 en.NotInstalled={#AppName} is not installed
 ru.NotInstalled={#AppName} не установлен
 
@@ -141,9 +146,12 @@ begin
   WizardForm.StatusLabel.Caption := FmtMessage(CustomMessage('Installing'), [InstallDir('')]);
   repeat
     RunInstall;
-  { «Программа сейчас работает» и другие ошибки: можно закрыть программу и повторить }
+  { ошибка (например, программу не удалось остановить): можно устранить причину и повторить }
   until Done or (SuppressibleMsgBox(CustomMessage('InstallFailed') + #13#10#13#10 + Failure, mbError, MB_RETRYCANCEL,
                                     IDCANCEL) <> IDRETRY);
+  { папку данных отодвинули (avcore.install.secure_dir) — окно покажет пустую историю: сказать почему и где старая }
+  if Done and (Pos('.untrusted-', Failure) > 0) then
+    SuppressibleMsgBox(CustomMessage('DataMovedAside') + #13#10#13#10 + Failure, mbInformation, MB_OK, IDOK);
 end;
 
 procedure CurPageChanged(CurPageID: Integer);
