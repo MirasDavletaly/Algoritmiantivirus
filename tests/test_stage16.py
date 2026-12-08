@@ -39,6 +39,7 @@ def _load(name: str, file: str):
 
 
 release = _load("av_release16", "release.py")
+builder = _load("av_bases", "bases.py")
 
 
 # ---------- задача 1: роль bases
@@ -92,3 +93,153 @@ def test_yara_rules_from_zip(tmp_path):
     page.write_bytes(b"<html>503</html>")
     with pytest.raises(UpdateError, match="не zip"):
         updater.yara_rules(page)
+
+
+def sha(i: int) -> str:
+    return hashlib.sha256(str(i).encode()).hexdigest()
+
+
+def md5(i: int) -> str:
+    return hashlib.md5(str(i).encode()).hexdigest()
+
+
+def mb_csv(n: int, start: int = 0) -> str:
+    """Выгрузка MalwareBazaar: заголовок — строка-комментарий, как у настоящей."""
+    head = ('# "first_seen_utc","sha256_hash","md5_hash","sha1_hash","reporter","file_name","file_type_guess",'
+            '"mime_type","signature"\n')
+    return head + "".join(f'"2026-12-01 00:00:00","{sha(i)}","{md5(i)}","-","r","f{i}.exe","exe","app","Fam{i % 3}"\n'
+                          for i in range(start, start + n))
+
+
+CSCB = ('# "first_seen_utc","cert_serial","cert_thumbprint","cert_thumbprint_algorithm","subject_cn","reason"\n'
+        + "".join(f'"2026-01-01","0{i}","{hashlib.sha1(str(i).encode()).hexdigest()}","SHA1","Evil {i}","Malware"\n'
+                  for i in range(4)))
+LOL = json.dumps([
+    {"Id": "d1", "Category": "vulnerable driver", "Verified": "TRUE", "Tags": ["vuln.sys"],
+     "KnownVulnerableSamples": [{"SHA256": hashlib.sha256(b"v").hexdigest(), "MD5": hashlib.md5(b"v").hexdigest()}]},
+    {"Id": "d2", "Category": "malicious", "Verified": "FALSE", "Tags": ["evil.sys"],
+     "KnownVulnerableSamples": [{"SHA256": hashlib.sha256(b"e").hexdigest()}]}])
+DROP4 = ('{"cidr":"192.0.2.0/24","sblid":"SBL1","rir":"arin"}\n'
+         '{"type":"metadata","timestamp":1765000000,"records":1,"copyright":"(c) 2026 The Spamhaus Project SLU",'
+         '"terms":"https://www.spamhaus.org/drop/terms/"}')                     # без перевода строки в конце
+DROP6 = '{"cidr":"2001:db8::/32","sblid":"SBL2","rir":"ripencc"}\n'
+ALL = sorted(["hashes-full.tsv.gz", "hashes-new.tsv.gz", "certs.tsv.gz", "drivers.tsv.gz", "network.jsonl.gz",
+              "yara-core.zip", "yara-extended.zip", "yara-full.zip"])
+
+
+class Feeds:
+    """Источники вместо интернета: по части адреса — образец; остальное (прежний hashes-new с «выпуска») — настоящей
+    загрузкой с локального сервера."""
+
+    def __init__(self):
+        self.calls = []
+        self.data = {"full.csv.zip": zipped("full.csv", mb_csv(100)), "recent.csv": mb_csv(5, 100).encode(),
+                     "cscb.csv": CSCB.encode(), "loldrivers": LOL.encode(), "drop_v4": DROP4.encode(),
+                     "drop_v6": DROP6.encode(),
+                     **{f"rules-{p}.zip": zipped(f"packages/{p}/yara-rules-{p}.yar", RULE.format(p))
+                        for p in updater.YARA_PACKAGES}}
+
+    def fetch(self, url, dest, label):
+        self.calls.append(url)
+        for part, body in self.data.items():
+            if part in url:
+                dest.write_bytes(body)
+                return dest
+        return updater.download(url, dest, label)
+
+
+class _Handler(SimpleHTTPRequestHandler):
+    def __init__(self, site, *a, **kw):
+        self.site = site
+        super().__init__(*a, **kw)
+
+    def do_GET(self):
+        self.site.requests.append(self.path)
+        super().do_GET()
+
+    def log_message(self, *a):
+        pass
+
+
+class Channel:
+    """Репозиторий выпусков с ролью bases (тестовые ключи) и «выпуск bases»: web/repo — метаданные (как Pages),
+    web/releases/bases — файлы баз (как выпуск GitHub); всё на локальном HTTP-сервере."""
+
+    def __init__(self, path: Path):
+        self.path, web = path, path / "web"
+        self.root_key, self.targets_key, self.online_key, self.bases_key = (CryptoSigner.generate_ed25519()
+                                                                             for _ in range(4))
+        self.repo = release.Repo.create(web / "repo", self.root_key, self.targets_key, self.online_key.public_key)
+        release.add_delegation(self.repo, self.bases_key.public_key, self.targets_key)
+        release.sign_online(self.repo.path, self.online_key)
+        self.assets = web / "releases" / "bases"
+        self.assets.mkdir(parents=True)
+        self.feeds, self.requests = Feeds(), []
+        self.server = ThreadingHTTPServer(("127.0.0.1", 0), functools.partial(_Handler, self, directory=str(web)))
+        threading.Thread(target=self.server.serve_forever, daemon=True).start()
+        url = f"http://127.0.0.1:{self.server.server_port}"
+        self.meta_url, self.files_url = f"{url}/repo", f"{url}/releases"
+
+    def build(self, now: datetime | None = None) -> list[str]:
+        """Как bases.yml: собрать, «загрузить» изменившееся в выпуск, удалить ненужное → имена загруженных."""
+        with tempfile.TemporaryDirectory(dir=self.path) as work:
+            files, st = builder.collect(self.repo.path, Path(work), "test-key", self.files_url, self.feeds.fetch, now)
+        up = builder.publish(self.repo.path, self.path / "out", files, st, self.bases_key, self.online_key)
+        for p in up:
+            shutil.move(p, self.assets / p.name)
+        needed = builder.keep(self.repo.path)
+        for p in self.assets.iterdir():
+            if p.name not in needed:
+                p.unlink()
+        return sorted(p.name.split(".", 1)[1] for p in up)
+
+
+@pytest.fixture
+def channel(tmp_path):
+    ch = Channel(tmp_path)
+    yield ch
+    ch.server.shutdown()
+    ch.server.server_close()
+
+
+# ---------- задача 3: сборка баз
+
+def test_build_publishes_all_then_only_changes(channel):
+    assert channel.build() == ALL
+    md = channel.repo.latest("bases")
+    assert md.signed.version == 1 and {p.split("/")[1] for p in md.signed.targets} == set(ALL)
+    assert channel.repo.latest("snapshot").signed.meta["bases.json"].version == 1
+    net = next(channel.assets.glob("*.network.jsonl.gz"))
+    assert b"The Spamhaus Project" in gzip.decompress(net.read_bytes())          # их строка с копирайтом — как есть
+    st = builder.load_state(channel.repo.path)
+    assert st["counts"]["hashes-full.tsv.gz"] == 100 and st["counts"]["network.jsonl.gz"] == 2
+
+    assert channel.build() == ["hashes-new.tsv.gz"]                              # в тот же день — только новое
+    assert sum("drop_v4" in u for u in channel.feeds.calls) == 1                # DROP — не чаще раза в 20 часов
+    channel.feeds.data["recent.csv"] = mb_csv(5, 300).encode()
+    assert channel.build() == ["hashes-new.tsv.gz"]
+    sha_new = channel.repo.latest("bases").signed.targets["bases/hashes-new.tsv.gz"].hashes["sha256"]
+    new = gzip.decompress((channel.assets / f"{sha_new}.hashes-new.tsv.gz").read_bytes())
+    assert len(new.splitlines()) == 10                                           # прежний файл + свежая выгрузка
+    assert len(list(channel.assets.glob("*.hashes-new.tsv.gz"))) == 2            # текущий и предыдущий bases.json
+    assert len(list(channel.repo.meta_dir.glob("*.bases.json"))) == 2
+
+    channel.feeds.data["full.csv.zip"] = zipped("full.csv", mb_csv(120))
+    later = builder._now() + timedelta(days=7, hours=1)
+    assert channel.build(later) == ["hashes-full.tsv.gz", "hashes-new.tsv.gz"]  # неделя — новая полная копия
+
+
+def test_build_refuses_bad_sources(channel):
+    channel.build()
+    channel.feeds.data["full.csv.zip"] = zipped("full.csv", mb_csv(80))          # меньше 90% прежней
+    with pytest.raises(builder.BuildError, match="обрезанный"):
+        channel.build(builder._now() + timedelta(days=8))
+    channel.feeds.data["full.csv.zip"] = zipped("full.csv", mb_csv(100))
+    channel.feeds.data["rules-full.zip"] = zipped("packages/full/yara-rules-full.yar", "rule broken {")
+    with pytest.raises(builder.BuildError, match="YARA Forge full"):
+        channel.build()
+    channel.feeds.data["rules-full.zip"] = zipped("packages/full/yara-rules-full.yar", RULE.format("full"))
+    channel.feeds.data["cscb.csv"] = CSCB.splitlines(keepends=True)[0].encode()  # только заголовок
+    with pytest.raises(builder.BuildError, match="ни одной записи"):
+        channel.build()
+    assert channel.repo.latest("bases").signed.version == 1 and not list((channel.path / "out").iterdir())
