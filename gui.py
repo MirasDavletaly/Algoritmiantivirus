@@ -13,6 +13,7 @@ avcore.realtime. Долгие операции (проверка, обновле
 """
 import argparse
 import ctypes
+import hashlib
 import html
 import json
 import logging
@@ -347,6 +348,71 @@ def elevate(data: Path, *extra: str) -> bool:
     (--autostart on|off). → запущено ли (False — отказ в окне UAC)."""
     exe, args = config.gui_command("--data-dir", str(data), *extra)
     return ctypes.windll.shell32.ShellExecuteW(None, "runas", exe, subprocess.list2cmdline(args), None, 1) > 32
+
+
+# пользователи сеанса без прав администратора: только подать сигнал «покажись» (и прочитать владельца)
+SHOW_SDDL = "D:(A;;GA;;;SY)(A;;GA;;;BA)(A;;0x120002;;;IU)S:(ML;;NW;;;ME)"
+
+
+def show_event_name(data: Path) -> str:
+    """Одно окно на папку данных: событие «покажись» в сеансе Windows."""
+    key = hashlib.sha1(os.path.normcase(str(Path(data).resolve())).encode("utf-8")).hexdigest()[:16]
+    return "Local\\AlgoritmiAntivirus.show." + key
+
+
+def own_show_event(data: Path):
+    """Событие «покажись» для этого окна или None — его держит другое окно или монитор в трее. У окна с правами
+    администратора владелец события — «Администраторы»: без их прав такое не создать, и show_running не отдаст
+    показ чужому событию с тем же именем. Сигнал подают и без прав — так обычный запуск показывает окно с правами."""
+    import pywintypes
+    import win32api
+    import win32event
+    import win32security
+    import winerror
+    sa = win32security.SECURITY_ATTRIBUTES()
+    sa.SECURITY_DESCRIPTOR = win32security.ConvertStringSecurityDescriptorToSecurityDescriptor(
+        ("O:BA" if is_admin() else "") + SHOW_SDDL, win32security.SDDL_REVISION_1)
+    try:
+        event = win32event.CreateEvent(sa, False, False, show_event_name(data))
+    except pywintypes.error as e:
+        if e.winerror == winerror.ERROR_ACCESS_DENIED:      # есть, создано с правами — полный доступ не дадут
+            return None
+        raise
+    if win32api.GetLastError() == winerror.ERROR_ALREADY_EXISTS:
+        event.Close()
+        return None
+    return event
+
+
+def show_running(data: Path) -> bool:
+    """Окно этой папки данных уже открыто (или работает монитор в трее) — показать его. → показано ли."""
+    import pywintypes
+    import win32api
+    import win32con
+    import win32event
+    import win32security
+    try:
+        event = win32event.OpenEvent(win32event.EVENT_MODIFY_STATE | win32con.READ_CONTROL, False,
+                                     show_event_name(data))
+    except pywintypes.error:
+        return False
+    try:
+        owner = win32security.ConvertSidToStringSid(win32security.GetSecurityInfo(
+            event, win32security.SE_KERNEL_OBJECT, win32security.OWNER_SECURITY_INFORMATION).GetSecurityDescriptorOwner())
+        trusted = {"S-1-5-18", "S-1-5-32-544"}
+        if not is_admin() and config.writable(data):        # без установки окно работает и без прав администратора
+            token = win32security.OpenProcessToken(win32api.GetCurrentProcess(), win32con.TOKEN_QUERY)
+            trusted.add(win32security.ConvertSidToStringSid(
+                win32security.GetTokenInformation(token, win32security.TokenUser)[0]))
+        if owner not in trusted:
+            return False
+        ctypes.windll.user32.AllowSetForegroundWindow(-1)   # ASFW_ANY: окно выйдет вперёд, а не мигнёт на панели
+        win32event.SetEvent(event)
+        return True
+    except pywintypes.error:
+        return False
+    finally:
+        event.Close()
 
 
 def shield_icon(state: str) -> QIcon:
@@ -1856,6 +1922,7 @@ class MainWindow(QMainWindow):
         self.monitor_page.refresh(force=True)
         self.monitor_page.refresh_autostart()
         self.nav.setCurrentRow(0)
+        self.show_event = None
         self.update_seen = progupdate.load_state(data)
         self.timer = QTimer(self)
         self.timer.timeout.connect(self.tick)
@@ -1912,6 +1979,7 @@ class MainWindow(QMainWindow):
             return
         if self.host:
             self.stop_monitor(ask=False)         # иначе два монитора на одной базе
+        self.drop_show()                         # иначе новый процесс показал бы этот, который сейчас закроется
         try:
             for extra in ([["--tray"]] if self.host else []) + [[]]:
                 exe, args = config.gui_command("--data-dir", str(self.data), *extra)
@@ -2234,6 +2302,27 @@ class MainWindow(QMainWindow):
         self.toggle_action.setText(tr("Выключить защиту", "Turn off protection") if m else
                                    tr("Включить защиту", "Turn on protection"))
 
+    def listen_show(self, event) -> None:
+        """Повторный запуск программы показывает это окно (own_show_event, show_running)."""
+        import win32event
+        self.show_event = event
+        self.show_timer = QTimer(self)
+        self.show_timer.timeout.connect(
+            lambda: win32event.WaitForSingleObject(event, 0) == win32event.WAIT_OBJECT_0 and self.bring_up())
+        self.show_timer.start(250)
+
+    def drop_show(self) -> None:
+        if self.show_event:
+            self.show_timer.stop()
+            self.show_event.Close()
+            self.show_event = None
+
+    def bring_up(self) -> None:
+        self.setWindowState(self.windowState() & ~Qt.WindowState.WindowMinimized)
+        self.show()
+        self.raise_()
+        self.activateWindow()
+
     def show_page(self, page: QWidget) -> None:
         self.go(page)
         self.showNormal()
@@ -2301,6 +2390,8 @@ def main(argv: list[str] | None = None) -> int:
     except (OSError, ValueError, TypeError):
         settings = config.Settings()        # испорченные настройки покажет окно; до тех пор — по умолчанию
     i18n.choose(settings.language)
+    if not (args.tray or args.uninstall or args.autostart) and show_running(data):
+        return 0                            # окно уже открыто — показано оно, второе не нужно
     if not is_admin() and (args.uninstall or not config.writable(data)):
         # после установки папка данных закрыта на запись для всех, кроме администраторов: перезапуск с запросом UAC
         app = QApplication.instance() or QApplication(sys.argv[:1])
@@ -2367,7 +2458,10 @@ def main(argv: list[str] | None = None) -> int:
             app.setQuitOnLastWindowClosed(False)
         else:
             log.warning("Трей недоступен — монитор работает, пока открыто окно")
+    show_event = own_show_event(data)
     win = MainWindow(data, host=args.tray)
+    if show_event:
+        win.listen_show(show_event)
     if args.tray:
         win.start_monitor()
     if not win.tray:

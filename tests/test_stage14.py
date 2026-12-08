@@ -9,6 +9,7 @@
 import os
 import subprocess
 import sys
+import time
 from pathlib import Path
 
 import pytest
@@ -81,6 +82,47 @@ def test_gui_elevates_when_data_locked(app, monkeypatch, tmp_path):
     monkeypatch.setattr(gui, "elevate", lambda data, *extra: False)      # отказ в окне UAC
     assert gui.main(["--data-dir", str(tmp_path)]) == 2
     assert said and said[0][1] and "только администраторам" in said[0][0]
+
+
+def test_second_launch_shows_the_open_window(app, monkeypatch, tmp_path):
+    """Второй запуск не открывает второе окно, а показывает первое; событие с тем же именем, созданное без прав
+    администратора, для установленной программы чужое — ему показ не отдаётся."""
+    import win32event
+    data = tmp_path / "data"
+    data.mkdir()
+    assert not gui.show_running(data)
+    event = gui.own_show_event(data)
+    try:
+        assert event and gui.own_show_event(data) is None             # второе окно событие не получает
+        win = gui.MainWindow(data)
+        win.listen_show(event)
+        assert gui.show_running(data) and not win.isVisible()
+        deadline = time.monotonic() + 5
+        while not win.isVisible() and time.monotonic() < deadline:
+            app.processEvents()
+            time.sleep(0.05)
+        assert win.isVisible()
+        assert win32event.WaitForSingleObject(event, 0) != win32event.WAIT_OBJECT_0     # сигнал — один раз
+        if not ADMIN:                         # установленная: окно с правами, чужое событие — без них
+            monkeypatch.setattr(config, "writable", lambda d: False)
+            assert not gui.show_running(data)
+        win.drop_show()
+        win.close()
+    finally:
+        event.Close()
+    assert not gui.show_running(data)
+
+
+def test_gui_main_does_not_open_a_second_window(app, monkeypatch, tmp_path):
+    shown = []
+    monkeypatch.setattr(gui, "show_running", lambda data: shown.append(data) or True)
+    monkeypatch.setattr(gui, "MainWindow", None)            # окно не должно создаваться
+    assert gui.main(["--data-dir", str(tmp_path)]) == 0 and shown == [tmp_path]
+    shown.clear()
+    monkeypatch.setattr(gui, "elevate", lambda data, *extra: True)
+    monkeypatch.setattr(config, "writable", lambda d: False)
+    monkeypatch.setattr(gui, "is_admin", lambda: False)
+    assert gui.main(["--data-dir", str(tmp_path), "--tray"]) == 0 and shown == []      # монитор — не окно
 
 
 def test_gui_uninstall(app, monkeypatch, tmp_path):
