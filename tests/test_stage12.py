@@ -78,7 +78,7 @@ def test_scan_cure_restore_allow(win, tmp_path):
     assert fp.table.item(0, 0).text() == "Критично" and fp.table.item(0, 4).text() == str(bad)
     fp.table.selectRow(0)
     assert "Test.Harmless" in fp.detail.toPlainText() and "Почему это подозрительно" in fp.detail.toPlainText()
-    assert "Найдено угроз: 1" in win.overview.headline.text() and win.nav.item(2).data(gui.design.BADGE) == 1
+    assert "Найдено угроз: 1" in win.overview.headline.text() and win.nav.badge(2) == 1
 
     fp.cure()
     assert "в карантин: " + str(bad) in win.said[-1]
@@ -214,6 +214,61 @@ def test_update_during_scan_is_queued(win, monkeypatch):
     assert len(calls) == 1 and win.stack.currentWidget() is win.findings_page
     assert win.settings_page.update_button.isEnabled() and win.settings_page.update_button.text() == "Обновить базы"
     assert "Готово." in win.settings_page.log.toPlainText()
+
+
+def test_side_menu_tiles(win):
+    """Меню — плитки по порядку страниц, «Настройки» — внизу отдельно; стрелки переходят к соседней плитке."""
+    nav = win.nav
+    assert [t.text() for t in nav.tiles] == [n for n, _ in win.pages]
+    assert nav.bottom.indexOf(nav.tiles[5]) == 0 and nav.top.count() == 5
+    nav.tiles[1].click()
+    assert nav.currentRow() == 1 and win.stack.currentWidget() is win.scan_page
+    nav._step(1, 1)
+    assert win.stack.currentWidget() is win.findings_page
+    nav._step(0, -1)                              # с первой вверх — на последнюю
+    assert win.stack.currentWidget() is win.settings_page
+    win.overview.refresh()
+    assert nav.badge(2) == 0
+
+
+def test_overview_threats_layout(win, tmp_path):
+    """При угрозах главная кнопка — «Показать угрозы», проверка — второй; без угроз — одна широкая кнопка проверки."""
+    ov = win.overview
+    ov.refresh()
+    assert ov.to_threats.isHidden() and ov.actions[0].objectName() == "cta"
+    assert "Несколько минут" in ov.cta_text.text()
+    report = win.data / "reports" / "scan-test.json"
+    report.parent.mkdir(exist_ok=True)
+    report.write_text(json.dumps({"started": "2026-12-08T10:00:00", "profile": "quick", "findings": [
+        {"severity": "HIGH", "confidence": 90, "module": "files", "title": "t", "path": str(tmp_path / "x.exe"),
+         "action": "quarantine", "reasons": ["r"], "evidence": {}}]}), encoding="utf-8")
+    ov.refresh()
+    assert not ov.to_threats.isHidden() and ov.to_threats.objectName() == "ctaDanger"
+    assert ov.actions[0].objectName() == "ctaGhost" and "без вашего подтверждения" in ov.cta_text.text()
+    assert win.nav.badge(2) == 1 and ov.shield.pixmap() and not ov.shield.pixmap().isNull()
+
+
+def test_theme_switch(win):
+    """Тема: кнопка внизу меню переключает белую и тёмную, список в «Настройках» — ещё и «как в Windows»; выбор
+    сразу применяется и сохраняется в settings.json."""
+    app = QApplication.instance()
+    try:
+        win.set_theme("dark")
+        assert gui.design.T["scheme"] == "dark" and config.load_settings(win.data).theme == "dark"
+        assert win.theme_button.text() == "Светлая тема"
+        assert win.settings_page.theme.currentText() == "Тёмная"
+        assert gui.design.DARK["bg"] in app.styleSheet() or gui.design.DARK["text"] in app.styleSheet()
+        win.theme_button.click()
+        assert gui.design.T["scheme"] == "light" and config.load_settings(win.data).theme == "light"
+        assert win.theme_button.text() == "Тёмная тема" and win.settings_page.theme.currentText() == "Светлая"
+        win.settings_page.theme.setCurrentIndex(list(gui.design.THEMES).index("dark"))     # выбор в «Настройках»
+        assert gui.design.T["scheme"] == "dark" and config.load_settings(win.data).theme == "dark"
+        win.settings_page.theme.setCurrentIndex(0)
+        assert config.load_settings(win.data).theme == "system"
+        win.set_theme("purple")                   # неизвестная — не принимается
+        assert config.load_settings(win.data).theme == "system"
+    finally:
+        gui.design.apply(app, "system")
 
 
 def test_elevate_uses_runas(monkeypatch, tmp_path):

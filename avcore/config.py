@@ -33,6 +33,7 @@ class Settings:
     show_weak: bool = False        # показывать слабые признаки (уровень «Низкий»): среди них бывают ложные тревоги
     update_mode: str = "ask"       # обновления программы: ask (проверять, ставить по кнопке) | auto | manual
     update_channel: str = "stable" # stable | beta
+    theme: str = "system"          # оформление окна: system (как в Windows) | light | dark
 
     def worker_count(self) -> int:
         # libyara допускает не больше 32 одновременных сканов одним набором правил

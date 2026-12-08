@@ -4,8 +4,9 @@
 Логика та же, что у avscan (cli.py): проверки — avcore.jobs, лечение — avcore.quarantine, монитор —
 avcore.realtime. Долгие операции (проверка, обновление баз, точка восстановления) идут в отдельном потоке, окно не
 замирает. Ничего не меняется без подтверждения: перед лечением — список действий и точка восстановления, всё можно
-вернуть из карантина. Оформление — design.py: светлая или тёмная тема, как в Windows; главное на виду, подробности —
-по щелчку.
+вернуть из карантина. Оформление — design.py: боковое меню из плиток, на главной — крупный знак состояния и одна
+широкая кнопка; белая или тёмная тема — как в Windows или по выбору (кнопка внизу меню, «Настройки»); главное на
+виду, подробности — по щелчку.
 
 С --tray — монитор в реальном времени со значком в трее (так его запускает задача планировщика при входе); окно
 открывается из меню значка, закрытие окна его только прячет.
@@ -27,7 +28,7 @@ from PySide6.QtCore import QObject, Qt, QThread, QTimer, QUrl, Signal
 from PySide6.QtGui import QAction, QDesktopServices, QIcon, QPixmap
 from PySide6.QtWidgets import (QAbstractItemView, QApplication, QButtonGroup, QCheckBox, QFileDialog,
                                QFormLayout, QFrame, QHBoxLayout, QHeaderView, QLabel, QLayout, QLineEdit, QListWidget,
-                               QListWidgetItem, QMainWindow, QMenu, QMessageBox, QPlainTextEdit, QProgressBar,
+                               QMainWindow, QMenu, QMessageBox, QPlainTextEdit, QProgressBar,
                                QPushButton, QScrollArea, QSizePolicy, QSplitter, QStackedWidget,
                                QSystemTrayIcon, QTableWidget, QTableWidgetItem, QTextBrowser, QVBoxLayout, QWidget)
 
@@ -68,6 +69,8 @@ KIND_HINT = {
                "проверка запускается из консольного меню.",
 }
 STATE_LOOK = {"clean": ("safe", "check"), "threats": ("danger", "!"), "warn": ("warn", "!"), "none": ("accent", None)}
+THREATS_HINT = ("Посмотрите, что найдено, и решите, что с этим делать: без вашего подтверждения ничего не удаляется и не "
+                "попадает в карантин.")
 
 
 # ---------- общие мелочи
@@ -269,9 +272,10 @@ def shield_icon(state: str, size: int = 64) -> QIcon:
     return QIcon(design.shield_pixmap(TRAY[state][0], {"alert": "!", "off": None}.get(state, "check"), size))
 
 
-def state_shield(state: str, size: int, widget: QWidget) -> QPixmap:
+def state_badge(state: str, size: int, widget: QWidget) -> QPixmap:
+    """Крупный знак состояния главной: контурный щит цвета состояния на мягком круге того же цвета."""
     color, mark = STATE_LOOK[state]
-    return design.shield_pixmap(T[color], mark, size, widget.devicePixelRatioF(), T["ink"])
+    return design.shield_badge(T[color], T[color + "_soft"], mark, size, widget.devicePixelRatioF())
 
 
 def event_html(a: realtime.Alert) -> str:
@@ -371,67 +375,86 @@ class Task(QThread):
 # ---------- страницы
 
 class Overview(QWidget):
-    """Главная: итог последней проверки крупно и одно главное действие; защита, базы и карантин — карточками."""
+    """Главная: по центру крупный знак состояния, итог последней проверки и одна широкая главная кнопка; защита,
+    базы и карантин — карточками внизу."""
 
     def __init__(self, win: "MainWindow"):
         super().__init__()
         self.win = win
-        self.hero, hero = card("hero", (32, 28, 32, 28))
+        C = Qt.AlignmentFlag.AlignHCenter
         self.shield = QLabel()
-        self.headline = label("", "heroTitle", wrap=True)
-        self.when = label("", "muted", wrap=True)
-        self.to_threats = button("Показать угрозы", lambda: win.go(win.findings_page), primary=True)
-        self.actions = [button("Быстрая проверка", lambda: win.scan_page.start("quick"), primary=True),
-                        button("Полная проверка", lambda: win.scan_page.start("full")),
+        self.headline = label("", "heroTitle")
+        self.when = label("", "heroText", wrap=True)
+        self.cta_text = label("", "muted", wrap=True)
+        for w, width in ((self.when, 640), (self.cta_text, 540)):
+            w.setFixedWidth(width)                    # перенос строк считается от этой ширины
+        for w in (self.headline, self.when, self.cta_text):
+            w.setAlignment(C)
+        self.to_threats = button("Показать угрозы", lambda: win.go(win.findings_page))
+        self.actions = [button("Запустить быструю проверку", lambda: win.scan_page.start("quick")),
+                        button("Полная проверка", lambda: win.scan_page.start("full"), kind="link"),
                         button("Обновить базы", win.settings_page.update)]
         self.update_button = self.actions[2]          # во время проверки не гаснет: ставит обновление в очередь
-        text = QVBoxLayout()
-        text.setSpacing(6)
-        text.addWidget(self.headline)
-        text.addWidget(self.when)
-        text.addSpacing(14)
-        text.addLayout(row(self.to_threats, *self.actions[:2]))
-        top = QHBoxLayout()
-        top.setSpacing(28)
-        top.addWidget(self.shield, 0, Qt.AlignmentFlag.AlignTop)
-        top.addLayout(text, 1)
-        hero.addLayout(top)
+        for b, name in ((self.to_threats, "ctaDanger"), (self.actions[0], "cta")):
+            b.setObjectName(name)
+            b.setCursor(Qt.CursorShape.PointingHandCursor)
 
-        self.banner, ban = card("banner", (16, 12, 16, 12))
-        self.access = label("", wrap=True)
-        self.elevate = button("Перезапустить от имени администратора", win.relaunch_admin)
-        ban.addLayout(row(label(design.GLYPH["info"], "glyph"), self.access, self.elevate, stretch=False))
-        self.access.setSizePolicy(QSizePolicy.Policy.Expanding, QSizePolicy.Policy.Preferred)
+        self.elevate = button("Перезапустить от имени администратора", win.relaunch_admin, kind="link")
+        self.banner, self.access = self.notice("warn", self.elevate)
+        self.access.setText("Запущено без прав администратора: системные папки, занятые файлы, память служб, "
+                            "загрузочные области и кэш DNS не проверяются.")
+        self.access.setToolTip("Всё, что не удалось проверить без прав администратора, отчёт покажет в разделе "
+                               "«не удалось проверить».")
+        self.upd_banner, self.upd_text = self.notice("info", button("Подробнее и установка",
+                                                                    lambda: win.go(win.settings_page), kind="link"))
 
-        self.upd_banner, ub = card("banner", (16, 12, 16, 12))
-        self.upd_text = label("", wrap=True)
-        ub.addLayout(row(label(design.GLYPH["info"], "glyph"), self.upd_text,
-                         button("Подробнее и установка", lambda: win.go(win.settings_page)), stretch=False))
-        self.upd_text.setSizePolicy(QSizePolicy.Policy.Expanding, QSizePolicy.Policy.Preferred)
+        self.hero = QFrame()
+        self.hero.setObjectName("hero")
+        hero = QVBoxLayout(self.hero)
+        hero.setContentsMargins(0, 0, 0, 0)
+        hero.setSpacing(0)
+        hero.addWidget(self.shield, 0, C)
+        hero.addSpacing(18)
+        hero.addWidget(self.headline, 0, C)
+        hero.addSpacing(6)
+        # строки с переносом — в row(None, …), а не с выравниванием: у выровненного элемента раскладка берёт высоту
+        # одной строки и обрезает остальные
+        hero.addLayout(row(None, self.when))
+        notes = QVBoxLayout()
+        notes.setContentsMargins(0, 16, 0, 0)
+        notes.setSpacing(8)
+        for w in (self.banner, self.upd_banner):
+            notes.addLayout(row(None, w))
+        hero.addLayout(notes)
+        hero.addSpacing(22)
+        hero.addLayout(row(None, self.to_threats, self.actions[0]))
+        hero.addSpacing(12)
+        hero.addLayout(row(None, self.cta_text))
+        hero.addSpacing(2)
+        hero.addLayout(row(None, self.actions[1], label("·", "muted"),
+                           button("Другие проверки", lambda: win.go(win.scan_page), kind="link")))
 
-        prot, pl = card()
+        prot, pl = self.info_card("shield", "Защита в реальном времени")
         self.monitor = label("", wrap=True, rich=True)          # цветная точка; текст экранирован
         self.monitor_on = button("Включить", win.start_monitor)
-        for w in (label("Защита в реальном времени", "section"), self.monitor):
-            pl.addWidget(w)
+        pl.addWidget(self.monitor)
         pl.addStretch(1)
         pl.addLayout(row(self.monitor_on, button("Открыть", lambda: win.go(win.monitor_page), kind="link")))
 
-        bases, bl = card()
+        bases, bl = self.info_card("bases", "Базы угроз")
         self.bases_sum = label("", wrap=True)
         self.bases = QFormLayout()
         self.bases.setRowWrapPolicy(QFormLayout.RowWrapPolicy.WrapAllRows)
         self.bases.setVerticalSpacing(6)
         box = column(self.bases)
-        for w in (label("Базы угроз", "section"), self.bases_sum, Disclosure("Подробнее", box), box):
+        for w in (self.bases_sum, Disclosure("Подробнее", box), box):
             bl.addWidget(w)
         bl.addStretch(1)
         bl.addLayout(row(self.actions[2]))
 
-        quar, ql = card()
+        quar, ql = self.info_card("quarantine", "Карантин")
         self.qcount = label("", wrap=True)
-        for w in (label("Карантин", "section"), self.qcount):
-            ql.addWidget(w)
+        ql.addWidget(self.qcount)
         ql.addStretch(1)
         ql.addLayout(row(button("Открыть", lambda: win.go(win.quarantine_page), kind="link")))
 
@@ -440,11 +463,32 @@ class Overview(QWidget):
         for c in (prot, bases, quar):
             cards.addWidget(c, 1)
         lay = scroll_page(self)[0]
+        lay.addStretch(2)
         lay.addWidget(self.hero)
-        lay.addWidget(self.banner)
-        lay.addWidget(self.upd_banner)
+        lay.addStretch(3)
         lay.addLayout(cards)
-        lay.addStretch(1)
+
+    @staticmethod
+    def notice(kind: str, action: QPushButton) -> tuple[QFrame, QLabel]:
+        """Строка-предупреждение под итогом (warn) или новость (info): значок, текст и одно действие."""
+        frame, lay = card("notice", (14, 10, 14, 10))
+        frame.setProperty("kind", kind)
+        frame.setFixedWidth(700)
+        text = label("", wrap=True)
+        text.setSizePolicy(QSizePolicy.Policy.Expanding, QSizePolicy.Policy.Preferred)
+        lay.addLayout(row(label(design.GLYPH["warn" if kind == "warn" else "info"], "glyph"), text, action,
+                          stretch=False))
+        return frame, text
+
+    @staticmethod
+    def info_card(glyph: str, text: str) -> tuple[QFrame, QVBoxLayout]:
+        frame, lay = card(margins=(18, 16, 18, 14))
+        icon = label(design.GLYPH[glyph], "cardIcon")
+        icon.setAlignment(Qt.AlignmentFlag.AlignCenter)
+        head = row(icon, label(text, "section"))
+        head.setSpacing(10)
+        lay.addLayout(head)
+        return frame, lay
 
     def refresh_update(self) -> None:
         avail = progupdate.load_state(self.win.data).get("available")
@@ -457,7 +501,7 @@ class Overview(QWidget):
     def refresh(self) -> None:
         last = reports(self.win.data)
         state, head, n = "none", "Проверок ещё не было", 0
-        when = "Начните с быстрой проверки — она займёт несколько минут."
+        when = "Начните с быстрой проверки."
         if last:
             try:
                 d = json.loads(last[0].read_text(encoding="utf-8"))
@@ -474,17 +518,16 @@ class Overview(QWidget):
                 state, head, when = "warn", "Отчёт не прочитан", f"Последний отчёт не прочитан: {e}"
         self.headline.setText(head)
         self.when.setText(when)
-        styled(self.hero, state=state)
         styled(self.headline, state=state)
-        self.shield.setPixmap(state_shield(state, 84, self))
-        self.to_threats.setVisible(state == "threats")
-        self.actions[0].setObjectName("" if state == "threats" else "primary")
+        self.shield.setPixmap(state_badge(state, 156, self))
+        threats = state == "threats"
+        self.to_threats.setVisible(threats)           # при угрозах главное — разобраться с ними, проверка — вторая
+        self.actions[0].setObjectName("ctaGhost" if threats else "cta")
         styled(self.actions[0])
+        self.cta_text.setText(THREATS_HINT if threats else SCAN_CARDS[0][3])
         self.win.set_badge(self.win.findings_page, n)
         self.refresh_monitor()
         self.refresh_quarantine()
-        self.access.setText("Запущено без прав администратора: системные папки, занятые файлы, память служб, "
-                            "загрузочные области и кэш DNS не проверяются — они попадут в «не удалось проверить».")
         self.banner.setVisible(not self.win.admin)
         self.elevate.setVisible(not self.win.admin)
         self.refresh_update()
@@ -1176,11 +1219,23 @@ class SettingsPage(QWidget):
         self.upd_check = button("Проверить обновления", self.check_updates)
         self.upd_install = button("Установить", self.install_update, primary=True)
         self.upd_task: Task | None = None
-        for w in (self.yara, self.max_size, self.workers):
+        self.theme = design.Combo()
+        self.theme.addItems(list(design.THEMES.values()))
+        self.show_theme()
+        self.theme.currentIndexChanged.connect(lambda i: win.set_theme(list(design.THEMES)[i]))
+        for w in (self.yara, self.max_size, self.workers, self.theme):
             w.setMinimumWidth(160)
             w.setMaximumWidth(220)
         for box in (self.decoys, self.weak):
             box.setSizePolicy(QSizePolicy.Policy.Ignored, QSizePolicy.Policy.Preferred)   # длинный текст не растягивает
+
+        look, l0 = card()
+        f0 = QFormLayout()
+        f0.addRow("Тема:", self.theme)
+        for it in (label("Оформление", "section"),
+                   label("Светлая или тёмная тема окна; «Как в Windows» — по режиму приложения в параметрах Windows. "
+                         "Меняется сразу, без «Сохранить».", "muted", wrap=True), f0):
+            l0.addLayout(it) if isinstance(it, QLayout) else l0.addWidget(it)
 
         scan, l1 = card()
         f1 = QFormLayout()
@@ -1234,7 +1289,7 @@ class SettingsPage(QWidget):
 
         lay, outer = scroll_page(self, 960)
         lay.addWidget(title("Настройки"))
-        for c in (scan, prot, bases, prog, allowed):
+        for c in (look, scan, prot, bases, prog, allowed):
             lay.addWidget(c)
         lay.addStretch(1)
         footer = row(button("Сохранить", self.save, primary=True))
@@ -1261,6 +1316,13 @@ class SettingsPage(QWidget):
         self.win.statusBar().showMessage(f"Настройки сохранены в {self.win.data / 'settings.json'}" + (
             "; монитор применит их после перезапуска" if changed and realtime.state(self.win.db) else ""),
             8000)
+
+    def show_theme(self) -> None:
+        """Список «Тема» — по настройке (без сигнала: это не выбор пользователя)."""
+        keys = list(design.THEMES)
+        self.theme.blockSignals(True)
+        self.theme.setCurrentIndex(keys.index(self.win.settings.theme) if self.win.settings.theme in keys else 0)
+        self.theme.blockSignals(False)
 
     def add_folder(self) -> None:
         if d := QFileDialog.getExistingDirectory(self, "Папка с документами для монитора"):
@@ -1419,36 +1481,33 @@ class MainWindow(QMainWindow):
         self.pages = [("Главная", self.overview), ("Проверка", self.scan_page), ("Угрозы", self.findings_page),
                       ("Карантин", self.quarantine_page), ("Защита", self.monitor_page),
                       ("Настройки", self.settings_page)]
-        self.nav = QListWidget()
-        self.nav.setObjectName("nav")
-        self.nav.setItemDelegate(design.NavDelegate(self.nav))
-        self.nav.setMouseTracking(True)
-        self.nav.setFocusPolicy(Qt.FocusPolicy.TabFocus)
-        self.nav.setVerticalScrollBarPolicy(Qt.ScrollBarPolicy.ScrollBarAlwaysOff)
-        self.nav.setHorizontalScrollBarPolicy(Qt.ScrollBarPolicy.ScrollBarAlwaysOff)
+        self.nav = design.SideNav()                 # плитки «значок над подписью»; настройки — внизу
         self.stack = QStackedWidget()
         for (name, page), glyph in zip(self.pages, ("home", "scan", "threats", "quarantine", "shield", "settings")):
-            item = QListWidgetItem(name)
-            item.setData(design.GLYPH_ROLE, design.GLYPH[glyph])
-            self.nav.addItem(item)
+            self.nav.add(name, design.GLYPH[glyph], bottom=page is self.settings_page)
             self.stack.addWidget(page)
         self.nav.currentRowChanged.connect(self.page_changed)
         self.brand_icon = QLabel()
+        self.theme_button = button("", self.toggle_theme)
+        self.theme_button.setObjectName("themeToggle")
+        self.theme_button.setCursor(Qt.CursorShape.PointingHandCursor)
         side = QFrame()
         side.setObjectName("sidebar")
-        side.setFixedWidth(232)
+        side.setFixedWidth(152)
         sl = QVBoxLayout(side)
-        sl.setContentsMargins(0, 22, 0, 16)
+        sl.setContentsMargins(0, 20, 0, 12)
         sl.setSpacing(0)
-        brand = row(self.brand_icon, label("Антивирус", "brand"))
-        brand.setContentsMargins(22, 0, 16, 0)
-        brand.setSpacing(10)
+        brand = row(None, self.brand_icon, label("Антивирус", "brand"))
+        brand.setSpacing(8)
         sl.addLayout(brand)
         sl.addSpacing(22)
         sl.addWidget(self.nav, 1)
+        sl.addSpacing(8)
+        sl.addWidget(self.theme_button, 0, Qt.AlignmentFlag.AlignHCenter)
         who = label("Администратор" if self.admin else "Обычный пользователь", "caption")
         who.setToolTip(f"Данные: {data}")
-        who.setContentsMargins(22, 0, 16, 0)
+        who.setAlignment(Qt.AlignmentFlag.AlignHCenter)
+        sl.addSpacing(4)
         sl.addWidget(who)
         central = QWidget()
         lay = QHBoxLayout(central)
@@ -1460,7 +1519,8 @@ class MainWindow(QMainWindow):
         self.statusBar().setSizeGripEnabled(False)
         self.statusBar().messageChanged.connect(lambda text: self.statusBar().setVisible(bool(text)))
         self.statusBar().hide()
-        self.paint_brand()
+        self.retheming = False
+        self.paint_icons()
         self.overview.refresh()
         self.findings_page.reload()
         self.quarantine_page.refresh()
@@ -1474,20 +1534,47 @@ class MainWindow(QMainWindow):
         if host and QSystemTrayIcon.isSystemTrayAvailable():
             self.make_tray()
 
-    def paint_brand(self) -> None:
-        self.brand_icon.setPixmap(design.shield_pixmap(T["accent"], "check", 24, self.devicePixelRatioF(), "#FFFFFF"))
+    def paint_icons(self) -> None:
+        """Значки, которые окно рисует само: логотип и переключатель темы (он предлагает противоположную)."""
+        dpr, dark = self.devicePixelRatioF(), T["scheme"] == "dark"
+        self.brand_icon.setPixmap(design.shield_pixmap(T["accent"], "check", 24, dpr, "#FFFFFF"))
+        self.theme_button.setText("Светлая тема" if dark else "Тёмная тема")
+        self.theme_button.setIcon(design.glyph_icon(design.GLYPH["sun" if dark else "moon"], T["muted"], 16, dpr))
+        self.theme_button.setToolTip("Сменить оформление окна; «Как в Windows» — в «Настройках», «Оформление»")
+
+    def toggle_theme(self) -> None:
+        self.set_theme("light" if T["scheme"] == "dark" else "dark")
+
+    def set_theme(self, theme: str) -> None:
+        """Оформление окна: system (как в Windows) | light | dark — сразу и в настройках."""
+        if theme not in design.THEMES:
+            return
+        self.settings.theme = theme
+        try:
+            config.save_settings(self.data, self.settings)
+        except OSError as e:
+            self.statusBar().showMessage(f"Тема не сохранена: {e}", 8000)
+        self.retheme()
+        self.settings_page.show_theme()
 
     def retheme(self, *_) -> None:
-        """Тема Windows сменилась: новые цвета и перерисовка того, что окно рисует само (HTML, значки)."""
-        design.apply(QApplication.instance())
-        self.paint_brand()
-        self.overview.refresh()
-        self.findings_page.show_detail()
-        self.monitor_page.refresh(force=True)
-        self.nav.viewport().update()
+        """Тема сменилась (в Windows или в окне): новые цвета и перерисовка того, что окно рисует само (HTML,
+        значки). Повторный вход — сигнал смены темы от самого apply() — пропускается."""
+        if self.retheming:
+            return
+        self.retheming = True
+        try:
+            design.apply(QApplication.instance(), self.settings.theme)
+            self.paint_icons()
+            self.overview.refresh()
+            self.findings_page.show_detail()
+            self.monitor_page.refresh(force=True)
+            self.nav.repaint_tiles()
+        finally:
+            self.retheming = False
 
     def set_badge(self, page: QWidget, n: int) -> None:
-        self.nav.item(self.stack.indexOf(page)).setData(design.BADGE, n)
+        self.nav.set_badge(self.stack.indexOf(page), n)
 
     def page_changed(self, i: int) -> None:
         self.stack.setCurrentIndex(i)
@@ -1821,7 +1908,11 @@ def main(argv: list[str] | None = None) -> int:
     logging.basicConfig(level=logging.INFO, handlers=[fh])
     app = QApplication.instance() or QApplication(sys.argv[:1])
     app.setStyle(design.Style())
-    design.apply(app)                       # светлая или тёмная — как в Windows; смену темы ловит MainWindow
+    try:
+        theme = config.load_settings(data).theme
+    except (OSError, ValueError, TypeError):
+        theme = "system"                    # испорченные настройки покажет окно; оформление — как в Windows
+    design.apply(app, theme)                # выбранная в настройках или как в Windows; смену темы ловит MainWindow
     app.setWindowIcon(shield_icon("full"))
 
     def excepthook(tp, value, tb):
