@@ -274,14 +274,14 @@ def chip_html(severity: str) -> str:
 def detail_html(f: dict, tech: bool = False) -> str:
     """Находка простыми словами: что это и что делать, почему подозрительно; технические сведения — по ссылке."""
     e, muted = html.escape, T["muted"]
-    action = (tr("рекомендуется карантин: «Обезвредить…» покажет, что будет сделано, и спросит подтверждение; всё "
-                 "можно вернуть на странице «Карантин».",
-                 'quarantine is recommended: "Neutralize…" shows what will be done and asks for confirmation; '
-                 'everything can be restored on the "Quarantine" page.') if f["action"] == "quarantine" else
-              tr("проверьте сами — это может быть обычная программа. Если это угроза — «Обезвредить…» (запись "
-                 "автозапуска будет отключена), если ложное срабатывание — «Разрешить файл».",
-                 'check it yourself: this may be an ordinary program. If it is a threat, use "Neutralize…" (the '
-                 'autorun entry will be disabled); if it is a false positive, use "Allow file".'))
+    action = (tr("рекомендуется карантин: «Обезвредить выбранные…» покажет, что будет сделано, и спросит "
+                 "подтверждение; всё можно вернуть на странице «Карантин».",
+                 'quarantine is recommended: "Neutralize selected…" shows what will be done and asks for '
+                 'confirmation; everything can be restored on the "Quarantine" page.') if f["action"] == "quarantine"
+              else tr("проверьте сами — это может быть обычная программа. Если это угроза — «Обезвредить "
+                      "выбранные…» (запись автозапуска будет отключена), если ложное срабатывание — «Разрешить файл».",
+                      'check it yourself: this may be an ordinary program. If it is a threat, use "Neutralize '
+                      'selected…" (the autorun entry will be disabled); if it is a false positive, use "Allow file".'))
     ev = "".join(f"<tr><td style='color:{muted};padding:2px 14px 2px 0'>{e(str(k))}</td><td>{e(fmt(v)[:600])}</td></tr>"
                  for k, v in f.get("evidence", {}).items())
     more = ""
@@ -299,6 +299,12 @@ def detail_html(f: dict, tech: bool = False) -> str:
             f"<p><b>{tr('Почему это подозрительно:', 'Why this is suspicious:')}</b></p>"
             f"<ul>{''.join(f'<li>{e(r)}</li>' for r in f['reasons'])}</ul>"
             + more)
+
+
+def dangerous(findings: list[dict]) -> list[dict]:
+    """Самые опасные находки — для «Все опасные в карантин»: «Высокий» (вероятное ВПО) и «Критично» (известное).
+    «Средний» и ниже — только по выбору: там чаще ложные срабатывания."""
+    return [f for f in findings if Severity[f["severity"]] >= Severity.HIGH]
 
 
 def hint_html(text: str) -> str:
@@ -929,8 +935,15 @@ class FindingsPage(QWidget):
         split.addWidget(self.table)
         split.addWidget(self.detail)
         split.setSizes([280, 300])
-        self.cure_button = button(tr("Обезвредить…", "Neutralize…"), self.cure, primary=True)
-        content = column(split, row(self.cure_button, button(tr("Разрешить файл", "Allow file"), self.allow),
+        self.all_button = button("", self.cure_dangerous, primary=True)
+        self.all_button.setToolTip(tr("Угрозы уровня «Высокий» и «Критично» — вероятное и известное ВПО. Сначала "
+                                      "покажет список и спросит подтверждение; всё можно вернуть из карантина.",
+                                      'Threats of "High" and "Critical" severity: likely and known malware. Shows the '
+                                      "list and asks for confirmation first; everything can be restored from "
+                                      "quarantine."))
+        self.cure_button = button(tr("Обезвредить выбранные…", "Neutralize selected…"), self.cure)
+        content = column(split, row(self.all_button, self.cure_button,
+                                    button(tr("Разрешить файл", "Allow file"), self.allow),
                                     button(tr("Показать в папке", "Show in folder"), self.reveal)), spacing=12)
         content.layout().setStretch(0, 1)
         self.empty = EmptyState("check", "", "", button(tr("Быстрая проверка", "Quick scan"),
@@ -976,6 +989,9 @@ class FindingsPage(QWidget):
                                                                       f["path"]))
         fill(self.table, [[SEVERITY_NAME[rank[f["severity"]]], f"{f['confidence']}%", MODULE.get(f["module"], f["module"]),
                            f["title"], f["path"]] for f in self.findings], [f["severity"] for f in self.findings])
+        n = len(dangerous(self.findings))
+        self.all_button.setText(tr(f"Все опасные в карантин ({n})…", f"Quarantine all dangerous ({n})…"))
+        self.all_button.setVisible(n > 0)
         warnings = (d.get("info") or {}).get("warnings") or []
         skipped, nw = len(d.get("skipped", [])), len(warnings)
         self.summary.setText(tr(f"Не удалось проверить: {skipped}", f"Could not be scanned: {skipped}")
@@ -1034,8 +1050,12 @@ class FindingsPage(QWidget):
             return
         self.win.cure(self.selected())
 
+    def cure_dangerous(self) -> None:
+        self.win.cure(dangerous(self.findings))
+
     def set_busy(self, busy: bool) -> None:
         self.cure_button.setEnabled(not busy)
+        self.all_button.setEnabled(not busy)
 
 
 class QuarantinePage(QWidget):

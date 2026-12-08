@@ -602,6 +602,35 @@ def test_gui_offline_scan(win, target):  # noqa: F811
     assert w.findings_page.report.currentText().split(" — ")[1] == "Офлайн-проверка"
 
 
+def test_findings_quarantine_all_dangerous(win, tmp_path):
+    """«Все опасные в карантин»: только «Высокий» и «Критично» — тем же планом с подтверждением, что и выбранные;
+    «Средний» остаётся (там чаще ложные срабатывания). Нет опасных — нет кнопки."""
+    import json
+    w = win()
+    bad = {}
+    for sev in ("CRITICAL", "HIGH", "MEDIUM"):
+        bad[sev] = tmp_path / "drop" / f"{sev.lower()}.exe"
+        bad[sev].parent.mkdir(exist_ok=True)
+        bad[sev].write_bytes(b"MZ" + os.urandom(2048))
+
+    def report(name, sevs):
+        p = tmp_path / name
+        p.write_text(json.dumps({"findings": [
+            {"module": "files", "title": f"Тест {s}", "path": str(bad[s]), "severity": s, "confidence": 90,
+             "reasons": ["тест"], "evidence": {}, "action": "quarantine"} for s in sevs]}), encoding="utf-8")
+        return p
+
+    page = w.findings_page
+    page.load(report("all.json", bad))
+    assert page.all_button.isVisibleTo(page) and "(2)" in page.all_button.text()
+    page.cure_dangerous()
+    plan = next(t for t in w.said if "Будет сделано" in t)
+    assert str(bad["CRITICAL"]) in plan and str(bad["HIGH"]) in plan and str(bad["MEDIUM"]) not in plan
+    wait(w)
+    assert not bad["CRITICAL"].exists() and not bad["HIGH"].exists() and bad["MEDIUM"].exists()
+    page.load(report("medium.json", ["MEDIUM"]))
+    assert not page.all_button.isVisibleTo(page)
+
 
 def test_logo_icons(app, tmp_path):
     """Значок окна, трея и .exe — логотип в размерах Windows; не полная защита — кружок цвета состояния в углу;
