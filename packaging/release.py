@@ -2,7 +2,8 @@
 
 Роли TUF: root (3 года) и targets (ключ выпусков, 1 год) — ключи в %USERPROFILE%\\AntivirusKeys, PEM зашифрован
 паролем; snapshot и timestamp — общий онлайн-ключ, он только в секрете ONLINE_KEY репозитория выпусков, подпись
-делает GitHub Actions (команда online). consistent_snapshot: имена метаданных и целей неизменяемы
+делает GitHub Actions (команда online). Роль bases (этап 16): ключ баз, ему делегированы только пути bases/* —
+подписывает bases.json (базы угроз), не программу. Ключ — только в секрете BASES_KEY. consistent_snapshot: имена метаданных и целей неизменяемы
 (N.targets.json, <sha256>.<имя>) — кэш GitHub Pages не смешивает версии.
 
 Файлы программы — не цели TUF, а targets/blobs/<sha256>: их SHA-256 и размер записаны в манифесте выпуска
@@ -21,7 +22,8 @@ from datetime import datetime, timedelta, timezone
 from pathlib import Path
 
 from securesystemslib.signer import CryptoSigner, Signer
-from tuf.api.metadata import Key, MetaFile, Metadata, Root, Snapshot, TargetFile, Targets, Timestamp
+from tuf.api.metadata import (DelegatedRole, Delegations, Key, MetaFile, Metadata, Root, Snapshot, TargetFile,
+                              Targets, Timestamp)
 from tuf.api.serialization.json import JSONSerializer
 
 EXPIRY_DAYS = {"root": 3 * 365, "targets": 365}
@@ -166,17 +168,36 @@ class Repo:
         self.sign_targets(md, signer)
 
 
+def add_delegation(repo: Repo, key: Key, signer: Signer) -> None:
+    """Роль bases в targets.json: ключ баз, только пути bases/*, terminating; подпись ключом выпусков. Прежнее
+    делегирование заменяется целиком — так ключ баз меняют при утечке: старый больше не принимается."""
+    md = repo.latest("targets")
+    md.signed.delegations = Delegations(keys={key.keyid: key}, roles={
+        "bases": DelegatedRole("bases", [key.keyid], 1, True, ["bases/*"])})
+    repo.sign_targets(md, signer)
+
+
+def _snapshot_meta(repo: Repo, targets: Metadata) -> dict[str, MetaFile]:
+    """targets.json и делегированные роли, у которых уже есть метаданные (bases.json — после первой сборки баз)."""
+    meta = {"targets.json": MetaFile(targets.signed.version)}
+    roles = targets.signed.delegations.roles if targets.signed.delegations else None
+    for role in roles or {}:
+        if md := repo.latest(role):
+            meta[f"{role}.json"] = MetaFile(md.signed.version)
+    return meta
+
+
 def sign_online(path: Path, signer: Signer, *, days: float = ONLINE_DAYS, force: bool = False) -> bool:
-    """Подписать snapshot и timestamp онлайн-ключом, если targets новее или до истечения меньше недели.
-    → было ли что подписывать."""
+    """Подписать snapshot и timestamp онлайн-ключом, если targets или делегированная роль новее или до истечения
+    меньше недели. → было ли что подписывать."""
     repo = Repo(path)
     targets, snap, ts = repo.latest("targets"), repo.latest("snapshot"), repo.latest("timestamp")
     soon = datetime.now(timezone.utc) + timedelta(days=RESIGN_BEFORE_DAYS)
     changed = False
-    if (force or snap is None or snap.signed.meta["targets.json"].version != targets.signed.version
+    meta = _snapshot_meta(repo, targets)
+    if (force or snap is None or {k: m.version for k, m in snap.signed.meta.items()} != {k: m.version for k, m in meta.items()}
             or snap.signed.expires <= soon):
-        snap = Metadata(Snapshot(version=snap.signed.version + 1 if snap else 1, expires=_expiry(days),
-                                 meta={"targets.json": MetaFile(targets.signed.version)}))
+        snap = Metadata(Snapshot(version=snap.signed.version + 1 if snap else 1, expires=_expiry(days), meta=meta))
         snap.sign(signer)
         repo.write(snap, "snapshot")
         changed = True
