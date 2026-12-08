@@ -24,7 +24,8 @@ import pefile
 import psutil
 
 from . import cmdline, files, memory, trust, winapi
-from .models import SEVERITY_RU, ScanResult, Skipped
+from .i18n import Texts, tr
+from .models import SEVERITY_NAME, ScanResult, Skipped
 from .signatures import is_generic
 
 log = logging.getLogger(__name__)
@@ -61,13 +62,18 @@ JIT_MODULES = frozenset({"clr.dll", "coreclr.dll", "clrjit.dll", "mscorwks.dll",
                          "edgehtml.dll", "v8.dll", "node.dll", "luajit.dll", "lua51.dll", "flutter_windows.dll",
                          "qt5webenginecore.dll", "qt6webenginecore.dll"})
 JIT_PROCS = frozenset({"node.exe", "deno.exe", "bun.exe", "java.exe", "javaw.exe"})
-SHELLCODE = (
-    (b"\xfc\x48\x83\xe4\xf0", "начало x64-загрузчика Metasploit/Cobalt Strike (cld; and rsp,-16)"),
-    (b"\xfc\xe8\x82\x00\x00\x00", "начало x86-загрузчика Metasploit (cld; call)"),
-    (b"\xfc\xe8\x89\x00\x00\x00", "начало x86-загрузчика Cobalt Strike (cld; call)"),
-    (b"MZARUH", "заголовок рефлективной DLL Cobalt Strike x64 (MZ + push r10)"),
-    (b"MZ\xe8\x00\x00\x00\x00\x5b", "заголовок рефлективной DLL x86 (MZ + call $+5; pop ebx)"),
-)
+# {начало региона: что это}; начала с MZ — рефлективные DLL (их PE-заголовок отдельно не называется)
+SHELLCODE = Texts({
+    b"\xfc\x48\x83\xe4\xf0": ("начало x64-загрузчика Metasploit/Cobalt Strike (cld; and rsp,-16)",
+                              "start of a Metasploit/Cobalt Strike x64 loader (cld; and rsp,-16)"),
+    b"\xfc\xe8\x82\x00\x00\x00": ("начало x86-загрузчика Metasploit (cld; call)", "start of a Metasploit x86 loader (cld; call)"),
+    b"\xfc\xe8\x89\x00\x00\x00": ("начало x86-загрузчика Cobalt Strike (cld; call)",
+                                  "start of a Cobalt Strike x86 loader (cld; call)"),
+    b"MZARUH": ("заголовок рефлективной DLL Cobalt Strike x64 (MZ + push r10)",
+                "header of a Cobalt Strike x64 reflective DLL (MZ + push r10)"),
+    b"MZ\xe8\x00\x00\x00\x00\x5b": ("заголовок рефлективной DLL x86 (MZ + call $+5; pop ebx)",
+                                    "header of an x86 reflective DLL (MZ + call $+5; pop ebx)"),
+})
 EICAR = b"X5O!P%@AP[4\\PZX54(P^)7CC)7}$" + b"EICAR-STANDARD-ANTIVIRUS-TEST-FILE!$H+H*"
 REGION_YARA_MAX = 8 * 2**20       # из одного региона в YARA — не больше
 PROCESS_YARA_MAX = 32 * 2**20     # исполняемой памяти без файла на процесс
@@ -114,12 +120,16 @@ def parent_rules(procs: dict[int, Proc]) -> dict[int, list[tuple[int, str]]]:
         name, pname = p.name.lower(), par.name.lower()
         want = EXPECTED_PARENT.get(name)
         if want and pname not in want:
-            out.setdefault(p.pid, []).append((50 if name in CRITICAL else 40,
+            out.setdefault(p.pid, []).append((50 if name in CRITICAL else 40, tr(
                 f"{p.name} запущен процессом {par.name} (PID {par.pid}), а Windows запускает его только из "
-                f"{', '.join(want)} — это самозванец под системным именем или копия, созданная для кражи данных"))
+                f"{', '.join(want)} — это самозванец под системным именем или копия, созданная для кражи данных",
+                f"{p.name} was started by {par.name} (PID {par.pid}), but Windows starts it only from "
+                f"{', '.join(want)}: an impostor with a system name, or a copy made to steal data")))
         if pname in OFFICE and name in SHELLS:
-            out.setdefault(p.pid, []).append((40, f"{par.name} запустил {p.name} — так работают вредоносные макросы "
-                                                  "и эксплойты документов"))
+            out.setdefault(p.pid, []).append((40, tr(f"{par.name} запустил {p.name} — так работают вредоносные макросы "
+                                                     "и эксплойты документов",
+                                                     f"{par.name} started {p.name}, as malicious macros and document "
+                                                     "exploits do")))
     return out
 
 
@@ -130,11 +140,18 @@ def is_pe_header(b: bytes) -> bool:
     return off + 4 <= len(b) and b[off:off + 4] == b"PE\0\0"
 
 
+def pe_header_sign() -> str:
+    """Признак региона «просто PE-заголовок» (без известного шелл-кода) — на текущем языке."""
+    return tr("PE-заголовок (MZ…PE) — в памяти лежит загруженная вручную программа или DLL",
+              "PE header (MZ…PE): a program or DLL loaded manually into memory")
+
+
 def region_signs(head: bytes) -> list[str]:
     """Что видно в начале исполняемого региона без файла: PE-заголовок, известное начало шелл-кода."""
-    signs = [text for sig, text in SHELLCODE if head.startswith(sig)]
-    if is_pe_header(head) and not any(s.startswith("заголовок") for s in signs):
-        signs.append("PE-заголовок (MZ…PE) — в памяти лежит загруженная вручную программа или DLL")
+    found = [sig for sig in SHELLCODE if head.startswith(sig)]
+    signs = [SHELLCODE[sig] for sig in found]
+    if is_pe_header(head) and not any(sig.startswith(b"MZ") for sig in found):
+        signs.append(pe_header_sign())
     return signs
 
 
@@ -293,9 +310,12 @@ def hollowing(p: memory.Process, regions: list[memory.Region], exe: str) -> list
         return []
     r = memory.find_region(regions, base)
     if r is None or r.type != memory.MEM_IMAGE:
-        kind = memory.MEM_TYPE.get(r.type, "не выделена") if r else "не выделена"
-        return [(80, f"по адресу главного модуля из PEB (0x{base:x}) память {kind}, а не образ файла — "
-                     "образ процесса подменён (process hollowing)")]
+        none = tr("не выделена", "not allocated")
+        kind = memory.MEM_TYPE.get(r.type, none) if r else none
+        return [(80, tr(f"по адресу главного модуля из PEB (0x{base:x}) память {kind}, а не образ файла — "
+                        "образ процесса подменён (process hollowing)",
+                        f"at the main module address from the PEB (0x{base:x}) the memory is {kind}, not a file "
+                        "image: the process image was replaced (process hollowing)"))]
     mapped = p.mapped_file(base)
     if mapped and os.path.normcase(mapped) != os.path.normcase(exe):
         try:
@@ -303,8 +323,10 @@ def hollowing(p: memory.Process, regions: list[memory.Region], exe: str) -> list
         except OSError:
             same = False
         if not same:
-            return [(60, f"по адресу главного модуля отображён другой файл: {mapped}, а процесс запущен из {exe} — "
-                         "подмена образа")]
+            return [(60, tr(f"по адресу главного модуля отображён другой файл: {mapped}, а процесс запущен из {exe} — "
+                            "подмена образа",
+                            f"a different file is mapped at the main module address: {mapped}, but the process was "
+                            f"started from {exe}: the image was replaced"))]
     try:
         with winapi.open_shared(files.to_long(exe)) as f:
             changed, compared, places = image_diff(p.read, base, f)
@@ -313,10 +335,14 @@ def hollowing(p: memory.Process, regions: list[memory.Region], exe: str) -> list
     if not changed:
         return []
     if changed > 4096 and changed > compared // 4:
-        return [(80, f"код главного модуля в памяти не совпадает с файлом на диске ({changed} из {compared} байт) — "
-                     "образ процесса подменён (process hollowing / herpaderping)")]
-    return [(40, f"код главного модуля изменён в памяти: {changed} байт (мест: {places}) — перехват функций (hook), "
-                 "заплатка защиты от копирования/античита или внедрение")]
+        return [(80, tr(f"код главного модуля в памяти не совпадает с файлом на диске ({changed} из {compared} байт) — "
+                        "образ процесса подменён (process hollowing / herpaderping)",
+                        f"the main module code in memory does not match the file on disk ({changed} of {compared} "
+                        "bytes): the process image was replaced (process hollowing / herpaderping)"))]
+    return [(40, tr(f"код главного модуля изменён в памяти: {changed} байт (мест: {places}) — перехват функций (hook), "
+                    "заплатка защиты от копирования/античита или внедрение",
+                    f"the main module code was changed in memory: {changed} bytes ({places} places): a function hook, "
+                    "a copy-protection/anti-cheat patch, or injection"))]
 
 
 def _yara_hits(engine, data: bytes, specific_only: bool) -> list[dict]:
@@ -350,20 +376,26 @@ def inspect(pid: int, name: str, exe: str, tids: list[int], engine, deep: bool =
             if signs:
                 marked.append((r, signs))
         if marked:
-            pe_only = all(all(s.startswith("PE-заголовок") for s in signs) for _, signs in marked)
+            pe = pe_header_sign()
+            pe_only = all(all(s == pe for s in signs) for _, signs in marked)
             listing = "; ".join(f"{r.describe()}: {', '.join(signs)}" for r, signs in marked[:5])
             reasons.append((30 if pe_only and jit else 60,
-                            f"в исполняемой памяти без файла на диске: {listing}"))
+                            tr(f"в исполняемой памяти без файла на диске: {listing}",
+                               f"in executable memory with no file on disk: {listing}")))
         rwx = [r for r in unbacked if r.write]
         if rwx and not jit:
-            reasons.append((15, f"память без файла доступна одновременно на запись и выполнение (RWX): {len(rwx)} "
-                                f"регион(ов), например {rwx[0].describe()} — так готовят место для внедрённого кода"))
+            reasons.append((15, tr(f"память без файла доступна одновременно на запись и выполнение (RWX): {len(rwx)} "
+                                   f"регион(ов), например {rwx[0].describe()} — так готовят место для внедрённого кода",
+                                   f"memory with no file is both writable and executable (RWX): {len(rwx)} "
+                                   f"region(s), for example {rwx[0].describe()}, a way to make room for injected code")))
 
         specific, generic, eicar, scanned, total = {}, {}, [], 0, sum(r.size for r in unbacked)
         for r in unbacked:
             if scanned >= PROCESS_YARA_MAX:
-                partial = (f"исполняемая память без файла проверена YARA частично: {scanned // 2**20} из "
-                           f"{total // 2**20} МБ (лимит на процесс)")
+                partial = tr(f"исполняемая память без файла проверена YARA частично: {scanned // 2**20} из "
+                             f"{total // 2**20} МБ (лимит на процесс)",
+                             f"executable memory with no file was only partly scanned by YARA: {scanned // 2**20} of "
+                             f"{total // 2**20} MB (per-process limit)")
                 break
             data = p.read(r.base, min(r.size, REGION_YARA_MAX, PROCESS_YARA_MAX - scanned))
             scanned += len(data)
@@ -372,13 +404,16 @@ def inspect(pid: int, name: str, exe: str, tids: list[int], engine, deep: bool =
             for h in _yara_hits(engine, data, specific_only=jit):
                 (generic if is_generic(h) else specific).setdefault(f"{h['ns']}:{h['rule']}", r)
         if eicar:
-            reasons.append((80, f"в исполняемой памяти без файла — тестовая строка EICAR ({eicar[0].describe()}): "
-                                "проверка обнаружения внедрённого кода"))
+            reasons.append((80, tr(f"в исполняемой памяти без файла — тестовая строка EICAR ({eicar[0].describe()}): "
+                                   "проверка обнаружения внедрённого кода",
+                                   f"EICAR test string in executable memory with no file ({eicar[0].describe()}): "
+                                   "a test of injected code detection")))
         if specific:
-            reasons.append((80, "YARA по исполняемой памяти без файла: " +
+            reasons.append((80, tr("YARA по исполняемой памяти без файла: ", "YARA on executable memory with no file: ") +
                             "; ".join(f"{k} ({r.describe()})" for k, r in list(specific.items())[:5])))
         if generic:
-            reasons.append((20, "общие YARA-правила по исполняемой памяти без файла (возможны ложные срабатывания): " +
+            reasons.append((20, tr("общие YARA-правила по исполняемой памяти без файла (возможны ложные срабатывания): ",
+                                   "generic YARA rules on executable memory with no file (false positives possible): ") +
                             ", ".join(list(generic)[:5])))
 
         if deep:
@@ -393,7 +428,8 @@ def inspect(pid: int, name: str, exe: str, tids: list[int], engine, deep: bool =
                 for h in _yara_hits(engine, data, specific_only=True):
                     found.setdefault(f"{h['ns']}:{h['rule']}", r)
             if found:
-                reasons.append((60, "YARA по данным процесса (--deep, конкретные правила): " +
+                reasons.append((60, tr("YARA по данным процесса (--deep, конкретные правила): ",
+                                       "YARA on process data (--deep, specific rules): ") +
                                 "; ".join(f"{k} ({r.describe()})" for k, r in list(found.items())[:5])))
 
         if unbacked and tids:
@@ -401,13 +437,17 @@ def inspect(pid: int, name: str, exe: str, tids: list[int], engine, deep: bool =
             started = [(tid, a) for tid in tids if (a := memory.thread_start(tid))
                        and (r := memory.find_region(regions, a)) is not None and r.base in bases]
             if started:
-                reasons.append((50, "поток(и) начали работу в исполняемой памяти без файла: " +
-                                ", ".join(f"TID {t} с адреса 0x{a:x}" for t, a in started[:5]) +
-                                " — так запускается внедрённый код (CreateRemoteThread, APC)"))
+                reasons.append((50, tr("поток(и) начали работу в исполняемой памяти без файла: ",
+                                       "thread(s) started in executable memory with no file: ") +
+                                ", ".join(tr(f"TID {t} с адреса 0x{a:x}", f"TID {t} at address 0x{a:x}")
+                                          for t, a in started[:5]) +
+                                tr(" — так запускается внедрённый код (CreateRemoteThread, APC)",
+                                   ", the way injected code is started (CreateRemoteThread, APC)")))
 
         reasons += [] if remap else hollowing(p, regions, exe)
-        summary = f"без файла: {len(unbacked)} исп. регион(ов), {total // 1024} КБ" + (" (JIT)" if jit else "") \
-            if unbacked else "исполняемой памяти без файла нет"
+        summary = tr(f"без файла: {len(unbacked)} исп. регион(ов), {total // 1024} КБ",
+                     f"without a file: {len(unbacked)} exec. region(s), {total // 1024} KB") + (" (JIT)" if jit else "") \
+            if unbacked else tr("исполняемой памяти без файла нет", "no executable memory without a file")
         return {"reasons": reasons, "modules": modules, "jit": jit, "summary": summary, "partial": partial,
                 "scanned": scanned}
 
@@ -429,15 +469,21 @@ def _module_signs(path: str, t: dict | None, hosts: list[Proc]) -> list[tuple[in
         crit = any(h.name.lower() in CRITICAL for h in hosts)
         shell_only = all(h.name.lower() == "explorer.exe" for h in hosts)
         extra.append((60 if crit else 15 if shell_only else 35,
-                      f"DLL без действительной подписи загружена в системный процесс ({names})" +
-                      (" — в процессы входа и паролей сторонний неподписанный код не загружается" if crit else
-                       " — Проводник загружает расширения сторонних программ, поэтому признак слабый" if shell_only
+                      tr(f"DLL без действительной подписи загружена в системный процесс ({names})",
+                         f"a DLL without a valid signature is loaded into a system process ({names})") +
+                      (tr(" — в процессы входа и паролей сторонний неподписанный код не загружается",
+                          ": unsigned third-party code is never loaded into sign-in and password processes") if crit else
+                       tr(" — Проводник загружает расширения сторонних программ, поэтому признак слабый",
+                          ": File Explorer loads extensions of other programs, so this indicator is weak") if shell_only
                        else "")))
     if hosts and (low.startswith(os.path.normcase(USERS_DIR + "\\")) or "\\temp\\" in low):
-        extra.append((20, f"DLL из папки пользователя или Temp загружена в системный процесс ({names})"))
+        extra.append((20, tr(f"DLL из папки пользователя или Temp загружена в системный процесс ({names})",
+                             f"a DLL from a user folder or Temp is loaded into a system process ({names})")))
     if cmdline.system_twin(path):
-        extra.append((30, f"DLL названа как системная библиотека «{os.path.basename(path)}», но загружена не из папки "
-                          "Windows — подмена DLL (DLL hijacking / sideloading)"))
+        extra.append((30, tr(f"DLL названа как системная библиотека «{os.path.basename(path)}», но загружена не из папки "
+                             "Windows — подмена DLL (DLL hijacking / sideloading)",
+                             f'the DLL is named like the system library "{os.path.basename(path)}" but is not loaded '
+                             "from the Windows folder: DLL hijacking / sideloading")))
     return extra
 
 
@@ -487,23 +533,31 @@ def judge(p: Proc, par: Proc | None, scanner: files.FileScanner, look, parsed=No
         rules = []                      # только слабые признаки в команде подписанной программы
     forced = rules + list(forced)
     if p.exe and not img_ms and cmdline.system_twin(p.exe):
-        forced.append((35, f"имя системного файла Windows «{os.path.basename(p.exe)}», а запущен не из папки Windows "
-                           "— маскировка под системный процесс"))
+        forced.append((35, tr(f"имя системного файла Windows «{os.path.basename(p.exe)}», а запущен не из папки Windows "
+                              "— маскировка под системный процесс",
+                              f'Windows system file name "{os.path.basename(p.exe)}", but not started from the Windows '
+                              "folder: disguised as a system process")))
     exe_missing = bool(p.exe) and os.path.isabs(p.exe) and files.missing(p.exe)
     if exe_missing:
-        forced.append((40, "файла процесса нет на диске — удалён после запуска (так ВПО заметает следы; "
-                           "бывает и у программ, обновившихся на ходу)"))
+        forced.append((40, tr("файла процесса нет на диске — удалён после запуска (так ВПО заметает следы; "
+                              "бывает и у программ, обновившихся на ходу)",
+                              "the process file is not on disk: deleted after start (malware covers its tracks this "
+                              "way; it also happens with programs that updated themselves while running)")))
     finding, allowed = files.context_verdict(scanner, subject or p.name, out, [], forced)
     if finding:
         finding.module = "processes"
-        finding.title = f"Процесс {p.name} (PID {p.pid})"
+        finding.title = tr(f"Процесс {p.name} (PID {p.pid})", f"Process {p.name} (PID {p.pid})")
         finding.path = subject or p.exe or p.name
-        head = [f"Файл: {p.exe or 'неизвестен'}" + (" (не найден на диске)" if exe_missing else ""),
-                f"Командная строка: {p.command or '—'}",
-                f"Родитель: {par.name} (PID {par.pid})" if par else f"Родитель: PID {p.ppid} (уже завершён)",
-                f"Пользователь: {p.user or '?'}"]
-        head += [f"Проверяемый файл — аргумент команды: {subject}"] if subject != p.exe else []
-        head += [f"Раскодированная команда PowerShell: {parsed.decoded[:300]}"] if parsed and parsed.decoded else []
+        head = [tr(f"Файл: {p.exe or 'неизвестен'}", f"File: {p.exe or 'unknown'}")
+                + (tr(" (не найден на диске)", " (not found on disk)") if exe_missing else ""),
+                tr(f"Командная строка: {p.command or '—'}", f"Command line: {p.command or '—'}"),
+                tr(f"Родитель: {par.name} (PID {par.pid})", f"Parent: {par.name} (PID {par.pid})") if par
+                else tr(f"Родитель: PID {p.ppid} (уже завершён)", f"Parent: PID {p.ppid} (already ended)"),
+                tr(f"Пользователь: {p.user or '?'}", f"User: {p.user or '?'}")]
+        head += [tr(f"Проверяемый файл — аргумент команды: {subject}",
+                    f"Scanned file (a command argument): {subject}")] if subject != p.exe else []
+        head += [tr(f"Раскодированная команда PowerShell: {parsed.decoded[:300]}",
+                    f"Decoded PowerShell command: {parsed.decoded[:300]}")] if parsed and parsed.decoded else []
         finding.reasons[:0] = head
         finding.evidence.update(pid=p.pid, command=p.command)
     return finding, allowed, img_trust, img_ms
@@ -514,33 +568,42 @@ def scan(db, yara_engine, *, max_size: int, workers: int, use_cache: bool = True
     result = ScanResult(profile="memory", started=datetime.now())
     admin = winapi.is_admin()
     if admin and not winapi.enable_privilege("SeDebugPrivilege"):
-        result.skipped.append(Skipped("SeDebugPrivilege", "привилегия отладки не включена — процессы служб и "
-                                                          "других пользователей могут быть недоступны"))
+        result.skipped.append(Skipped("SeDebugPrivilege", tr("привилегия отладки не включена — процессы служб и "
+                                                             "других пользователей могут быть недоступны",
+                                                             "debug privilege not enabled: processes of services and "
+                                                             "other users may be out of reach")))
     procs, threads = snapshot()
     parents = parent_rules(procs)
     me = os.getpid()
     targets = [p for p in procs.values() if not pids or p.pid in pids]
     if pids:
-        result.skipped += [Skipped(f"PID {x}", "процесса с таким PID нет") for x in pids if x not in procs]
+        result.skipped += [Skipped(f"PID {x}", tr("процесса с таким PID нет", "no process with this PID"))
+                           for x in pids if x not in procs]
 
     def work(p: Proc):
         if p.pid in (0, 4, me) or p.name.lower() in PSEUDO:
-            return None, ("" if p.pid == me else "минимальный процесс ядра: пользовательской памяти нет "
-                                                 "(ядро и драйверы — этапы 6–7)")
+            return None, ("" if p.pid == me else tr("минимальный процесс ядра: пользовательской памяти нет "
+                                                    "(ядро и драйверы — этапы 6–7)",
+                                                    "minimal kernel process: no user memory (the kernel and drivers "
+                                                    "are checked separately)"))
         if memory.protection(p.pid):
-            return None, "защищённый процесс (PPL): память недоступна из пользовательского режима — " \
-                         "проверены файл, командная строка и родитель"
+            return None, tr("защищённый процесс (PPL): память недоступна из пользовательского режима — "
+                            "проверены файл, командная строка и родитель",
+                            "protected process (PPL): its memory cannot be read from user mode; the file, command "
+                            "line and parent were checked")
         try:
             return inspect(p.pid, p.name, p.exe, threads.get(p.pid, []), yara_engine, deep, p.created), ""
         except OSError as e:
             if e.winerror == 5:
-                return None, "нет доступа к памяти процесса" + ("" if admin else " (нужны права администратора)")
+                return None, tr("нет доступа к памяти процесса", "no access to process memory") + \
+                    ("" if admin else tr(" (нужны права администратора)", " (administrator rights required)"))
             if e.winerror == 87:
-                return None, "процесс завершился во время проверки"
-            return None, f"память не прочитана: {e.strerror or e}"
+                return None, tr("процесс завершился во время проверки", "the process ended during the scan")
+            return None, tr(f"память не прочитана: {e.strerror or e}", f"memory could not be read: {e.strerror or e}")
         except Exception:
             log.exception("Внутренняя ошибка при проверке памяти PID %d", p.pid)
-            return None, "внутренняя ошибка при проверке памяти (см. журнал)"
+            return None, tr("внутренняя ошибка при проверке памяти (см. журнал)",
+                            "internal error while scanning memory (see the log)")
 
     t0 = time.monotonic()
     with ThreadPoolExecutor(max_workers=workers, thread_name_prefix="memory") as pool:
@@ -607,7 +670,7 @@ def scan(db, yara_engine, *, max_size: int, workers: int, use_cache: bool = True
             "pid": p.pid, "ppid": p.ppid, "parent": par.name if par else "", "name": p.name, "exe": p.exe,
             "user": p.user, "command": p.command, "signature": trust.signature_text(img_trust),
             "ms": img_ms and not finding, "memory": m["summary"] if m else why,
-            "verdict": SEVERITY_RU[finding.severity] if finding else ("разрешён" if allowed else ""),
+            "verdict": SEVERITY_NAME[finding.severity] if finding else (tr("разрешён", "allowed") if allowed else ""),
         })
 
     module_findings = 0
@@ -620,16 +683,20 @@ def scan(db, yara_engine, *, max_size: int, workers: int, use_cache: bool = True
         t = trust_of(key)
         sys_hosts = [h for h in hs if h.pid in system]
         extra = _module_signs(path, t, sys_hosts) if exists else []
-        forced = [] if exists else [(30, "DLL загружена из файла, которого уже нет на диске — так прячут внедрённые "
-                                         "библиотеки (бывает и у программ, обновившихся на ходу)")]
+        forced = [] if exists else [(30, tr("DLL загружена из файла, которого уже нет на диске — так прячут внедрённые "
+                                            "библиотеки (бывает и у программ, обновившихся на ходу)",
+                                            "the DLL was loaded from a file that is no longer on disk, a way to hide "
+                                            "injected libraries (it also happens with programs that updated "
+                                            "themselves while running)"))]
         finding, _ = files.context_verdict(scanner, path, out, extra, forced)
         if finding:
             module_findings += 1
             finding.module = "processes"
-            finding.title = f"Модуль {os.path.basename(path)}"
+            finding.title = tr(f"Модуль {os.path.basename(path)}", f"Module {os.path.basename(path)}")
             finding.path = path
-            listing = ", ".join(f"{h.name} (PID {h.pid})" for h in hs[:10]) + (f" и ещё {len(hs) - 10}" if len(hs) > 10 else "")
-            finding.reasons.insert(0, f"Загружен в процессы: {listing}")
+            listing = ", ".join(f"{h.name} (PID {h.pid})" for h in hs[:10]) + \
+                (tr(f" и ещё {len(hs) - 10}", f" and {len(hs) - 10} more") if len(hs) > 10 else "")
+            finding.reasons.insert(0, tr(f"Загружен в процессы: {listing}", f"Loaded into processes: {listing}"))
             findings.append(finding)
 
     for k, (out, _) in inspected.items():

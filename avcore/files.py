@@ -23,6 +23,7 @@ import yara
 
 from . import cmdline, pe_heuristics, trust, vss, winapi
 from .db import CacheEntry, Database
+from .i18n import lang, tr
 from .models import Finding, ScanResult, Severity, Skipped
 from .signatures import YaraEngine
 from .verdict import file_verdict
@@ -127,13 +128,16 @@ def quick_targets() -> list[Target]:
 def skip_reason(e: OSError) -> str:
     w = getattr(e, "winerror", None)
     if w == ERROR_ACCESS_DENIED:
-        return ("нет доступа: запуск без прав администратора (тогда не работает SeBackupPrivilege) "
-                "или объект защищён иначе — шифрование EFS, самозащита антивируса")
+        return tr("нет доступа: запуск без прав администратора (тогда не работает SeBackupPrivilege) "
+                  "или объект защищён иначе — шифрование EFS, самозащита антивируса",
+                  "access denied: running without administrator rights (SeBackupPrivilege does not work then) "
+                  "or the object is protected another way: EFS encryption, antivirus self-protection")
     if w in (ERROR_SHARING_VIOLATION, ERROR_LOCK_VIOLATION):
-        return "файл занят другим процессом"
+        return tr("файл занят другим процессом", "file is in use by another process")
     if w == ERROR_CANT_ACCESS_FILE:
-        return "файл недоступен системе (особая точка повторной обработки)"
-    return f"ошибка чтения: {e.strerror or e} (код {w})"
+        return tr("файл недоступен системе (особая точка повторной обработки)",
+                  "file is not accessible to the system (special reparse point)")
+    return tr(f"ошибка чтения: {e.strerror or e} (код {w})", f"read error: {e.strerror or e} (code {w})")
 
 
 def _read_dir(d: str) -> list[tuple[str, bool, os.stat_result | None]]:
@@ -231,13 +235,14 @@ class LockedReader:
                 snap = self.snapshots.translate(path)
                 return "vss", open_shared(snap), snap
             except (vss.VssError, OSError) as e:
-                errors.append(f"теневая копия: {e}")
+                errors.append(tr(f"теневая копия: {e}", f"shadow copy: {e}"))
         if self.raw:
             try:
                 return "mft", self.raw.read(path, limit), path
             except OSError as e:
-                errors.append(f"чтение через MFT: {e}")
-        raise OSError("; ".join(errors) or "способ чтения занятых файлов не задан")
+                errors.append(tr(f"чтение через MFT: {e}", f"reading via MFT: {e}"))
+        raise OSError("; ".join(errors) or tr("способ чтения занятых файлов не задан",
+                                              "no way to read files in use is set"))
 
 
 class FileScanner:
@@ -249,7 +254,8 @@ class FileScanner:
         self.dedup_links = dedup_links   # False — жёсткие ссылки не пропускаются (автозапуск проверяет файлы поштучно)
         self.quick_filter, self.max_size, self.use_cache = quick_filter, max_size, use_cache
         self.locked = locked
-        self.ver = f"{yara_engine.version}-{ANALYZER_VERSION}"
+        # язык — в версии кэша: в анализе (pe.rules) лежат тексты признаков, после смены языка файл анализируется заново
+        self.ver = f"{yara_engine.version}-{ANALYZER_VERSION}-{lang()}"
         self.allowed = {row[0] for row in db.allow_list()}
         self._links_seen: set[bytes] = set()
         self._lock = threading.Lock()
@@ -260,7 +266,9 @@ class FileScanner:
             try:
                 streams = winapi.path_streams(path)
             except OSError as e:
-                return [Outcome("skipped", skipped=Skipped(to_display(path), "потоки ADS папки не прочитаны: " + skip_reason(e)))]
+                return [Outcome("skipped", skipped=Skipped(to_display(path), tr("потоки ADS папки не прочитаны: ",
+                                                                                "folder ADS streams not read: ")
+                                                           + skip_reason(e)))]
             return [self._guard(f"{path}:{n}", self._scan_stream, path, n, s) for n, s in streams]
         out = self._guard(path, self._scan, path, st)
         return [out] + [self._guard(f"{path}:{n}", self._scan_stream, path, n, s) for n, s in out.streams]
@@ -270,7 +278,8 @@ class FileScanner:
             return fn(*args)
         except Exception as e:  # ошибка в одном файле не должна ронять весь скан
             log.exception("Внутренняя ошибка при проверке %s", path)
-            return Outcome("skipped", skipped=Skipped(to_display(path), f"внутренняя ошибка сканера: {e!r}"))
+            return Outcome("skipped", skipped=Skipped(to_display(path), tr(f"внутренняя ошибка сканера: {e!r}",
+                                                                           f"internal scanner error: {e!r}")))
 
     def _scan(self, path: str, st) -> Outcome:
         shown = to_display(path)
@@ -280,7 +289,9 @@ class FileScanner:
             return Outcome("link")
         name = os.path.basename(path).lower()
         if name in SYSTEM_FILES and os.path.dirname(shown).rstrip("\\").endswith(":"):
-            return Outcome("skipped", skipped=Skipped(shown, "файл подкачки/гибернации: содержимое — память, не сканируется"))
+            return Outcome("skipped", skipped=Skipped(shown, tr(
+                "файл подкачки/гибернации: содержимое — память, не сканируется",
+                "page/hibernation file: its contents are memory, not scanned")))
         sniff = False
         if self.quick_filter:
             ext = os.path.splitext(name)[1]
@@ -310,7 +321,8 @@ class FileScanner:
         except OSError as e:
             return self._open_failed(e, path, shown, sniff)
         except ValueError:   # файл обнулили между fstat и mmap
-            return Outcome("skipped", skipped=Skipped(shown, "файл изменился во время проверки"))
+            return Outcome("skipped", skipped=Skipped(shown, tr("файл изменился во время проверки",
+                                                                "file changed during the scan")))
 
     def _scan_stream(self, host: str, name: str, size: int) -> Outcome:
         """Поток ADS проверяется как отдельный файл: хеши, YARA, PE (если внутри исполняемый код)."""
@@ -330,28 +342,34 @@ class FileScanner:
             except OSError as e:
                 out = self._open_failed(e, path, shown, False, suffix)
             except ValueError:
-                out = Outcome("skipped", skipped=Skipped(shown, "поток изменился во время проверки"))
+                out = Outcome("skipped", skipped=Skipped(shown, tr("поток изменился во время проверки",
+                                                                   "stream changed during the scan")))
         out.stream = True
         return out
 
     def _too_big(self, shown: str, size: int) -> Outcome:
         return Outcome("skipped", skipped=Skipped(
-            shown, f"размер {size // 2**20} МБ больше лимита {self.max_size // 2**20} МБ"))
+            shown, tr(f"размер {size // 2**20} МБ больше лимита {self.max_size // 2**20} МБ",
+                      f"size {size // 2**20} MB is over the {self.max_size // 2**20} MB limit")))
 
     def _open_failed(self, e: OSError, path: str, shown: str, sniff: bool, suffix: bytes = b"") -> Outcome:
         w = getattr(e, "winerror", None)
         if w in (ERROR_VIRUS_INFECTED, ERROR_VIRUS_DELETED):
             return Outcome("skipped", finding=Finding(
-                module="files", title="Файл заблокирован другим антивирусом", path=shown,
+                module="files", title=tr("Файл заблокирован другим антивирусом",
+                                         "File blocked by another antivirus"), path=shown,
                 severity=Severity.MEDIUM, confidence=80,
-                reasons=["Windows отказала в открытии с кодом ERROR_VIRUS_INFECTED: "
-                         "установленный антивирус (обычно Defender) считает файл заражённым"],
+                reasons=[tr("Windows отказала в открытии с кодом ERROR_VIRUS_INFECTED: "
+                            "установленный антивирус (обычно Defender) считает файл заражённым",
+                            "Windows refused to open it with code ERROR_VIRUS_INFECTED: "
+                            "the installed antivirus (usually Defender) considers the file infected")],
                 evidence={"winerror": w}))
         if w in (ERROR_SHARING_VIOLATION, ERROR_LOCK_VIOLATION):
             if self.locked:
                 return self._scan_locked(path, shown, sniff, suffix)
-            return Outcome("skipped", skipped=Skipped(shown, skip_reason(e) + " (теневая копия создаётся при полной "
-                                                      "проверке и проверке папки от администратора)"))
+            return Outcome("skipped", skipped=Skipped(shown, skip_reason(e) + tr(
+                " (теневая копия создаётся при полной проверке и проверке папки от администратора)",
+                " (a shadow copy is made in a full scan and a folder scan run as administrator)")))
         return Outcome("skipped", skipped=Skipped(shown, skip_reason(e)))
 
     def _scan_locked(self, path: str, shown: str, sniff: bool, suffix: bytes) -> Outcome:
@@ -371,7 +389,8 @@ class FileScanner:
         try:
             via, src, where = self.locked.open(path, self.max_size)
         except OSError as e:
-            return Outcome("skipped", skipped=Skipped(shown, f"файл занят другим процессом; {e}"))
+            return Outcome("skipped", skipped=Skipped(shown, tr(f"файл занят другим процессом; {e}",
+                                                                f"file is in use by another process; {e}")))
         if via == "vss":
             with src as f:
                 out = self._content(f, where, shown, st.st_size, st.st_mtime_ns, fkey, sniff)
@@ -383,7 +402,8 @@ class FileScanner:
         if out.kind == "scanned":
             out.kind = "locked"
         if out.finding:
-            out.finding.evidence["read_via"] = "теневая копия (VSS)" if via == "vss" else "MFT (сырое чтение тома)"
+            out.finding.evidence["read_via"] = (tr("теневая копия (VSS)", "shadow copy (VSS)") if via == "vss" else
+                                                tr("MFT (сырое чтение тома)", "MFT (raw volume read)"))
         return out
 
     def _duplicate(self, fst, fkey: bytes | None) -> bool:
@@ -470,9 +490,11 @@ class FileScanner:
         try:
             hits = self.yara.match(buf)
         except yara.TimeoutError:
-            hits, partial = [], "YARA не уложилась в таймаут — проверены хеш, подпись и эвристика"
+            hits, partial = [], tr("YARA не уложилась в таймаут — проверены хеш, подпись и эвристика",
+                                   "YARA timed out: hash, signature and heuristics were checked")
         except yara.Error as e:
-            hits, partial = [], f"ошибка YARA: {e} — проверены хеш, подпись и эвристика"
+            hits, partial = [], tr(f"ошибка YARA: {e} — проверены хеш, подпись и эвристика",
+                                   f"YARA error: {e}; hash, signature and heuristics were checked")
         pe = None
         if buf[:2] == b"MZ":
             pe = pe_heuristics.analyze(buf, len(buf))

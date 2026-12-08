@@ -14,6 +14,8 @@ from PySide6.QtWidgets import (QAbstractButton, QApplication, QButtonGroup, QCom
                                QProxyStyle, QPushButton, QSizePolicy, QSpinBox, QStyle, QStyledItemDelegate,
                                QStyleOptionViewItem, QToolButton, QVBoxLayout, QWidget)
 
+from avcore.i18n import Texts
+
 # Белая тема: белое меню и карточки на чуть серой странице. Тёмная — сланцевая: меню темнее страницы, карточки
 # светлее её. Контраст текста и подписей на своих фонах — не ниже 4,5:1, белого текста на кнопках — тоже.
 LIGHT = {
@@ -38,7 +40,7 @@ CHIPS = {   # уровень → (текст, фон) метки; критичн
     "dark": {"CRITICAL": ("#2A0D0D", "#FF7C7C"), "HIGH": ("#FF9C9C", "#3E2024"), "MEDIUM": ("#F2B84D", "#3A2D15"),
              "LOW": ("#A3AEBB", "#29313F"), "INFO": ("#A3AEBB", "#29313F")},
 }
-THEMES = {"system": "Как в Windows", "light": "Светлая", "dark": "Тёмная"}
+THEMES = Texts({"system": ("Как в Windows", "Same as Windows"), "light": ("Светлая", "Light"), "dark": ("Тёмная", "Dark")})
 T = dict(LIGHT, scheme="light")     # текущая тема: apply() меняет её на месте
 GLYPH = {"home": "", "scan": "", "threats": "", "quarantine": "", "shield": "",
          "settings": "", "check": "", "info": "", "folder": "", "history": "",

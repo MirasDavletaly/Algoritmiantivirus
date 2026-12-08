@@ -14,6 +14,8 @@ from collections.abc import Callable
 from ctypes import wintypes
 from dataclasses import dataclass
 
+from .i18n import tr
+
 log = logging.getLogger(__name__)
 advapi32 = ctypes.WinDLL("advapi32")
 tdh = ctypes.WinDLL("tdh")
@@ -188,8 +190,10 @@ def decode(layout: list[tuple[str, int, int]], data: bytes, ptr_size: int = 8) -
 
 def _error(code: int, what: str) -> OSError:
     if code == 5:
-        return PermissionError(5, f"{what}: нет прав — события ETW принимает только администратор")
-    return OSError(code, f"{what}: {ctypes.FormatError(code).strip()} (код {code})")
+        return PermissionError(5, tr(f"{what}: нет прав — события ETW принимает только администратор",
+                                     f"{what}: access denied, only an administrator can receive ETW events"))
+    return OSError(code, tr(f"{what}: {ctypes.FormatError(code).strip()} (код {code})",
+                            f"{what}: {ctypes.FormatError(code).strip()} (code {code})"))
 
 
 def _properties(name: str):

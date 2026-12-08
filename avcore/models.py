@@ -3,6 +3,8 @@ from dataclasses import asdict, dataclass, field
 from datetime import datetime
 from enum import IntEnum
 
+from .i18n import Texts, tr
+
 
 class Severity(IntEnum):
     INFO = 0
@@ -12,13 +14,13 @@ class Severity(IntEnum):
     CRITICAL = 4   # известное ВПО (точное совпадение хеша)
 
 
-SEVERITY_RU = {
-    Severity.INFO: "Инфо",
-    Severity.LOW: "Низкий",
-    Severity.MEDIUM: "Средний",
-    Severity.HIGH: "Высокий",
-    Severity.CRITICAL: "Критично",
-}
+SEVERITY_NAME = Texts({
+    Severity.INFO: ("Инфо", "Info"),
+    Severity.LOW: ("Низкий", "Low"),
+    Severity.MEDIUM: ("Средний", "Medium"),
+    Severity.HIGH: ("Высокий", "High"),
+    Severity.CRITICAL: ("Критично", "Critical"),
+})
 
 
 @dataclass
@@ -34,9 +36,11 @@ class Finding:
 
     def __post_init__(self):
         if not self.reasons:
-            raise ValueError(f"Находка без объяснения недопустима: {self.title}")
+            raise ValueError(tr(f"Находка без объяснения недопустима: {self.title}",
+                                f"A finding must explain why: {self.title}"))
         if not 0 <= self.confidence <= 100:
-            raise ValueError(f"confidence вне 0..100: {self.confidence}")
+            raise ValueError(tr(f"confidence вне 0..100: {self.confidence}",
+                                f"confidence outside 0..100: {self.confidence}"))
 
 
 @dataclass

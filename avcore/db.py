@@ -13,7 +13,7 @@ log = logging.getLogger(__name__)
 # EICAR — стандартный безвредный тестовый файл (68 байт без перевода строки).
 EICAR_SHA256 = bytes.fromhex("275a021bbfb6489e54d471899f7db9d1663fc695ec2fe2a2c4538aabf651fd0f")
 EICAR_MD5 = bytes.fromhex("44d88612fea8a8f36de82e1278abb02f")
-EICAR_NAME = "EICAR-Test-File (тестовый, не вредоносный)"
+EICAR_NAME = "EICAR-Test-File (тестовый, не вредоносный)"   # i18n: keep — имя в таблице badhash (данные)
 
 SCHEMA = """
 CREATE TABLE IF NOT EXISTS meta(key TEXT PRIMARY KEY, value TEXT NOT NULL);
@@ -77,7 +77,7 @@ CREATE TABLE IF NOT EXISTS events(  -- события монитора реал�
     detail TEXT NOT NULL,             -- JSON: причины, возможные действия, находка (для карантина)
     state TEXT NOT NULL               -- что с ним сделано
 );
-"""
+"""  # i18n: keep — SQL-схема (комментарии в ней — для разработчика)
 
 
 SCHEMA_VERSION = 2   # при изменении таблицы cache она пересоздаётся (это только кэш)

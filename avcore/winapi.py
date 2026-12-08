@@ -5,6 +5,8 @@ import os
 import struct
 from ctypes import wintypes
 
+from .i18n import tr
+
 kernel32 = ctypes.WinDLL("kernel32", use_last_error=True)
 advapi32 = ctypes.WinDLL("advapi32", use_last_error=True)
 shell32 = ctypes.WinDLL("shell32", use_last_error=True)
@@ -352,7 +354,7 @@ def open_at(directory: int, name: str, access: int, disposition: int, options: i
     """Открыть или создать name — один компонент пути — внутри открытой папки directory. По ссылкам не идёт:
     FILE_OPEN_REPARSE_POINT открывает саму ссылку, FILE_CREATE не перезаписывает ничего, что уже есть."""
     if not name or "\\" in name or "/" in name or name in (".", ".."):
-        raise ValueError(f"не имя файла: {name!r}")
+        raise ValueError(tr(f"не имя файла: {name!r}", f"not a file name: {name!r}"))
     buf = ctypes.create_unicode_buffer(name)
     n = len(name.encode("utf-16-le"))
     us = _UNICODE_STRING(n, n, ctypes.addressof(buf))

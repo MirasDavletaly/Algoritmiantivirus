@@ -20,6 +20,7 @@ import pywintypes
 
 from . import __version__, install, realtime, updclient, versions
 from .db import Database
+from .i18n import tr
 from .updater import UpdateError
 
 TASK_NAME = "Antivirus Update"
@@ -70,7 +71,7 @@ def _locked(path: Path):
         try:
             msvcrt.locking(fd, msvcrt.LK_NBLCK, 1)
         except OSError:
-            raise UpdateError("обновление программы уже идёт") from None
+            raise UpdateError(tr("обновление программы уже идёт", "a program update is already running")) from None
         yield
     finally:
         os.close(fd)
@@ -188,25 +189,30 @@ def _mark_bad(st: dict, version: str) -> None:
 
 def _install(data: Path, rel: updclient.Release, root: Path, cur_dir: Path | None, cur: str, st: dict) -> None:
     if rel.min_version and versions.parse(cur) < versions.parse(rel.min_version):
-        raise UpdateError(f"версия {rel.version} ставится только поверх {rel.min_version} и новее — "
-                          f"скачайте установщик")
+        raise UpdateError(tr(f"версия {rel.version} ставится только поверх {rel.min_version} и новее — "
+                             f"скачайте установщик",
+                             f"version {rel.version} installs only over {rel.min_version} or newer — "
+                             f"download the installer"))
     if cur_dir is None:
-        raise UpdateError("установить обновление можно только в установленной программе (установщик или "
-                          "avscan install)")
+        raise UpdateError(tr("установить обновление можно только в установленной программе (установщик или "
+                             "avscan install)",
+                             "an update can be installed only in an installed program (installer or "
+                             "avscan install)"))
     have: dict[str, Path] = {}
     for path, m in versions.file_hashes(cur_dir).items():
         have.setdefault(m["sha256"], cur_dir / path)
     need = {m["sha256"]: m["size"] for m in rel.files.values() if m["sha256"] not in have}
     dl = _dir(data) / "download"
     got = updclient.download_blobs(rel.mirror, need, dl)
-    _log(data, f"{rel.version}: файлов {len(rel.files)}, новых {len(need)}, скачано {got // 1024} КБ")
+    _log(data, f"{rel.version}: файлов {len(rel.files)}, новых {len(need)}, скачано {got // 1024} КБ")  # i18n: keep — журнал
     vdir = versions.stage(root, rel.version, rel.files, have, dl, cur_dir)
     ok, out = versions.selftest(vdir, data)
     if not ok:
         shutil.rmtree(vdir, ignore_errors=True)
         _mark_bad(st, rel.version)
-        _log(data, f"{rel.version}: самопроверка не прошла:\n{out}")
-        raise UpdateError(f"версия {rel.version} не прошла самопроверку, оставлена {cur}"
+        _log(data, f"{rel.version}: самопроверка не прошла:\n{out}")         # i18n: keep — журнал
+        raise UpdateError(tr(f"версия {rel.version} не прошла самопроверку, оставлена {cur}",
+                             f"version {rel.version} failed the self-test, {cur} is kept")
                           + (f": {out.splitlines()[-1]}" if out else ""))
     mon = Monitor(data)
     was_running = mon.running()
@@ -214,10 +220,10 @@ def _install(data: Path, rel: updclient.Release, root: Path, cur_dir: Path | Non
     since = time.time()
     versions.link(root, vdir)
     install.set_display_version(root, rel.version)
-    _log(data, f"переключено на {rel.version}")
+    _log(data, f"переключено на {rel.version}")                             # i18n: keep — журнал
     if was_running:
         if not mon.start():
-            _log(data, "монитор не перезапущен: его задачи нет или пользователь вышел — запустится при входе")
+            _log(data, "монитор не перезапущен: его задачи нет или пользователь вышел — запустится при входе")  # i18n: keep
         elif not mon.healthy(since):
             mon.stop([vdir, root / "app"])
             versions.link(root, cur_dir)
@@ -225,12 +231,14 @@ def _install(data: Path, rel: updclient.Release, root: Path, cur_dir: Path | Non
             mon.start()
             shutil.rmtree(vdir, ignore_errors=True)
             _mark_bad(st, rel.version)
-            raise UpdateError(f"монитор версии {rel.version} не запустился за {HEALTH_TIMEOUT} с — возвращена {cur}")
+            raise UpdateError(tr(f"монитор версии {rel.version} не запустился за {HEALTH_TIMEOUT} с — возвращена {cur}",
+                                 f"the monitor of version {rel.version} did not start within {HEALTH_TIMEOUT} s — "
+                                 f"{cur} is restored"))
     versions.cleanup(root, {vdir.name, cur_dir.name})
     shutil.rmtree(dl, ignore_errors=True)
-    st.update(current=rel.version, available=None, result=f"Обновлено до {rel.version}", updated=_now(),
-              notice=f"Обновлено до {rel.version}")
-    _log(data, f"обновлено до {rel.version}")
+    done = tr(f"Обновлено до {rel.version}", f"Updated to {rel.version}")
+    st.update(current=rel.version, available=None, result=done, updated=_now(), notice=done)
+    _log(data, f"обновлено до {rel.version}")                               # i18n: keep — журнал
 
 
 def _run(data: Path, settings, action: str, root: Path | None, st: dict) -> None:
@@ -248,22 +256,25 @@ def _run(data: Path, settings, action: str, root: Path | None, st: dict) -> None
     newer = versions.parse(rel.version) > versions.parse(cur)
     was = (st.get("available") or {}).get("version")
     st["available"] = {"version": rel.version, "notes": rel.notes, "date": rel.date} if newer else None
-    st["result"] = f"Доступна версия {rel.version}" if newer else "Установлена последняя версия"
-    _log(data, f"проверено: текущая {cur}, в канале {settings.update_channel} — {rel.version}")
+    st["result"] = (tr(f"Доступна версия {rel.version}", f"Version {rel.version} is available") if newer
+                    else tr("Установлена последняя версия", "The latest version is installed"))
+    _log(data, f"проверено: текущая {cur}, в канале {settings.update_channel} — {rel.version}")   # i18n: keep
     if not newer or action == "check" or (action == "auto" and settings.update_mode != "auto"):
         if newer and action == "auto" and rel.version != was:
-            st["notice"] = f"Доступна версия {rel.version} — установить: «Настройки» → «Обновления программы»"
+            st["notice"] = tr(f"Доступна версия {rel.version} — установить: «Настройки» → «Обновления программы»",
+                              f"Version {rel.version} is available — to install: \"Settings\" → \"Program updates\"")
         return
     if action == "auto" and rel.version in st.get("bad", []):
-        st["result"] = f"Версия {rel.version} не прошла проверку при установке — ждём следующую"
+        st["result"] = tr(f"Версия {rel.version} не прошла проверку при установке — ждём следующую",
+                          f"Version {rel.version} failed the check during installation — waiting for the next one")
         return
     if action == "auto" and busy(data):
-        _log(data, "установка отложена: окно проверяет файлы")
+        _log(data, "установка отложена: окно проверяет файлы")              # i18n: keep — журнал
         return
     try:
         _install(data, rel, root, cur_dir, cur, st)
     except (UpdateError, OSError, ValueError) as e:
-        st["notice"] = f"Обновление до {rel.version} отменено: {e}"
+        st["notice"] = tr(f"Обновление до {rel.version} отменено: {e}", f"Update to {rel.version} cancelled: {e}")
         raise
 
 
@@ -278,7 +289,7 @@ def run(data: Path, settings, action: str = "auto", root: Path | None = None) ->
             _run(data, settings, action, root, st)
         except (UpdateError, OSError, ValueError) as e:
             st["error"] = str(e)
-            _log(data, f"ошибка: {e}")
+            _log(data, f"ошибка: {e}")                                      # i18n: keep — журнал
         st["finished"] = _now()
         save_state(data, st)
         return st
@@ -294,10 +305,12 @@ def install_task(exe: str, data: Path) -> None:
     """Раз в день (в случайное время 12–16 ч, пропущенный запуск — при первой возможности) и по кнопке окна.
     Только из установленной программы: задача от SYSTEM из папки, куда пишет пользователь, — повышение прав."""
     if getattr(sys, "frozen", False) and not install.is_installed(Path(exe).parent):
-        raise PermissionError("задача обновлений создаётся только для установленной программы")
+        raise PermissionError(tr("задача обновлений создаётся только для установленной программы",
+                                 "the update task is created only for an installed program"))
     svc = realtime._scheduler()
     td = svc.NewTask(0)
-    td.RegistrationInfo.Description = "Проверка и установка обновлений антивируса (режим — в его настройках)"
+    td.RegistrationInfo.Description = tr("Проверка и установка обновлений антивируса (режим — в его настройках)",
+                                         "Checks for and installs antivirus updates (the mode is in its settings)")
     td.Principal.UserId, td.Principal.LogonType, td.Principal.RunLevel = "SYSTEM", 5, 1      # служебная учётная
     s = td.Settings
     s.DisallowStartIfOnBatteries = s.StopIfGoingOnBatteries = False

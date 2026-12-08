@@ -7,16 +7,18 @@ import ctypes
 from ctypes import wintypes
 from datetime import datetime, timedelta, timezone
 
+from .i18n import Texts, tr
 from .winapi import is_admin
 
 BEGIN_SYSTEM_CHANGE, END_SYSTEM_CHANGE = 100, 101
 MODIFY_SETTINGS = 12
-REASONS = {
-    1058: "восстановление системы отключено: «Защита системы» выключена для системного диска или запрещена политикой",
-    1060: "служба восстановления системы не установлена",
-    1460: "служба восстановления системы не ответила вовремя",
-    112: "на диске не хватает места для точки восстановления",
-}
+REASONS = Texts({
+    1058: ("восстановление системы отключено: «Защита системы» выключена для системного диска или запрещена политикой",
+           "System Restore is off: \"System Protection\" is turned off for the system drive or blocked by a policy"),
+    1060: ("служба восстановления системы не установлена", "the System Restore service is not installed"),
+    1460: ("служба восстановления системы не ответила вовремя", "the System Restore service did not respond in time"),
+    112: ("на диске не хватает места для точки восстановления", "not enough disk space for a restore point"),
+})
 
 
 class _Info(ctypes.Structure):          # RESTOREPOINTINFOW, srrestoreptapi.h: #pragma pack(1)
@@ -67,29 +69,38 @@ def _local(t: datetime) -> str:
 def create(description: str) -> tuple[bool, str]:
     """Создать точку восстановления → (есть ли точка, к которой можно откатиться, объяснение)."""
     if not is_admin():
-        return False, "точку восстановления создаёт только администратор — запустите программу от администратора"
+        return False, tr("точку восстановления создаёт только администратор — запустите программу от администратора",
+                         "only an administrator can create a restore point — run the program as administrator")
     before = _list()
     try:
         ok, code, seq = _call(BEGIN_SYSTEM_CHANGE, 0, description)
     except OSError as e:
-        return False, f"восстановление системы недоступно (srclient.dll: {e})"
+        return False, tr(f"восстановление системы недоступно (srclient.dll: {e})",
+                         f"System Restore is not available (srclient.dll: {e})")
     if not ok:
-        return False, REASONS.get(code) or f"Windows вернула ошибку {code}: {ctypes.FormatError(code).strip()}"
+        return False, REASONS.get(code) or tr(f"Windows вернула ошибку {code}: {ctypes.FormatError(code).strip()}",
+                                              f"Windows returned error {code}: {ctypes.FormatError(code).strip()}")
     _call(END_SYSTEM_CHANGE, seq)
     after = _list()
     if after is None:
-        return True, f"точка восстановления №{seq} создана (список точек проверить не удалось)"
+        return True, tr(f"точка восстановления №{seq} создана (список точек проверить не удалось)",
+                        f"restore point #{seq} created (could not check the list of restore points)")
     now = datetime.now(timezone.utc)
     if before is not None:
         new = [p for p in after if p[0] not in {q[0] for q in before}]
     else:
         new = [p for p in after if p[2] == description[:255] and now - p[1] < timedelta(minutes=10)]
     if new:
-        return True, f"создана точка восстановления №{new[-1][0]} «{new[-1][2]}», {_local(new[-1][1])}"
+        return True, tr(f"создана точка восстановления №{new[-1][0]} «{new[-1][2]}», {_local(new[-1][1])}",
+                        f"restore point #{new[-1][0]} \"{new[-1][2]}\" created, {_local(new[-1][1])}")
     if after:
         num, when, desc = after[-1]
         if now - when < timedelta(hours=24):
-            return True, (f"Windows не создала новую точку: последняя (№{num} «{desc}», {_local(when)}) моложе суток — "
-                          f"чаще раза в сутки Windows их не создаёт. Откатиться можно к ней")
-    return False, ("Windows сообщила об успехе, но точки восстановления нет — проверьте, включена ли «Защита системы» "
-                   "для диска C: (Панель управления → Система → Защита системы)")
+            return True, tr(f"Windows не создала новую точку: последняя (№{num} «{desc}», {_local(when)}) моложе суток — "
+                            f"чаще раза в сутки Windows их не создаёт. Откатиться можно к ней",
+                            f"Windows did not create a new restore point: the last one (#{num} \"{desc}\", {_local(when)}) "
+                            f"is less than a day old — Windows creates at most one a day. You can roll back to it")
+    return False, tr("Windows сообщила об успехе, но точки восстановления нет — проверьте, включена ли «Защита системы» "
+                     "для диска C: (Панель управления → Система → Защита системы)",
+                     "Windows reported success, but there is no restore point — check that \"System Protection\" is on "
+                     "for drive C: (Control Panel → System → System Protection)")

@@ -15,7 +15,8 @@ from concurrent.futures import ThreadPoolExecutor
 from datetime import datetime
 
 from . import cmdline, files, memory, trust
-from .models import SEVERITY_RU, ScanResult, Skipped
+from .i18n import Texts, tr
+from .models import SEVERITY_NAME, ScanResult, Skipped
 from .registry import LiveRegistry
 from .verdict import file_verdict
 
@@ -25,8 +26,8 @@ SystemModuleInformation, SystemCodeIntegrityInformation = 11, 103
 CI_ENABLED, CI_TESTSIGN, CI_DEBUGMODE, CI_FLIGHTING, CI_HVCI = 0x01, 0x02, 0x80, 0x200, 0x400
 SERVICES = r"HKLM\SYSTEM\CurrentControlSet\Services"
 CI_CONFIG = r"HKLM\SYSTEM\CurrentControlSet\Control\CI\Config"
-START = {0: "при загрузке (boot)", 1: "системный (system)", 2: "автоматически", 3: "по требованию", 4: "отключён"}
-CI_TITLE = "Параметры проверки подписи драйверов (Code Integrity)"
+START = Texts({0: ("при загрузке (boot)", "at boot"), 1: ("системный (system)", "system"), 2: ("автоматически", "automatic"),
+               3: ("по требованию", "on demand"), 4: ("отключён", "disabled")})
 
 
 def kernel_modules() -> list[str]:
@@ -88,34 +89,49 @@ def ci_findings(opts: int | None, blocklist) -> list:
     forced = []
     if opts is not None:
         if not opts & CI_ENABLED:
-            forced.append((80, "проверка подписи кода ядра выключена — загрузится любой драйвер, в том числе руткит"))
+            forced.append((80, tr("проверка подписи кода ядра выключена — загрузится любой драйвер, в том числе руткит",
+                                  "kernel code signature enforcement is off: any driver will load, including a rootkit")))
         if opts & CI_TESTSIGN:
-            forced.append((60, "включён тестовый режим подписи (bcdedit /set testsigning on): Windows загружает драйверы, "
-                               "подписанные любым самодельным сертификатом. Так ставят руткиты и читы; разработчикам "
-                               "драйверов он нужен — тогда это ожидаемо"))
+            forced.append((60, tr("включён тестовый режим подписи (bcdedit /set testsigning on): Windows загружает драйверы, "
+                                  "подписанные любым самодельным сертификатом. Так ставят руткиты и читы; разработчикам "
+                                  "драйверов он нужен — тогда это ожидаемо",
+                                  "test signing mode is on (bcdedit /set testsigning on): Windows loads drivers signed "
+                                  "with any home-made certificate. Rootkits and cheats are installed this way; driver "
+                                  "developers need it, and then it is expected")))
         if opts & CI_DEBUGMODE:
-            forced.append((30, "включена отладка ядра (bcdedit /debug on): при подключённом отладчике проверка подписи "
-                               "драйверов не мешает загрузке"))
+            forced.append((30, tr("включена отладка ядра (bcdedit /debug on): при подключённом отладчике проверка подписи "
+                                  "драйверов не мешает загрузке",
+                                  "kernel debugging is on (bcdedit /debug on): with a debugger attached, driver "
+                                  "signature enforcement does not block loading")))
     if blocklist == 0:
-        forced.append((30, "список блокировки уязвимых драйверов Microsoft выключен (VulnerableDriverBlocklistEnable = 0) "
-                           "— так готовят загрузку уязвимого драйвера; бывает, что его выключают ради старой утилиты"))
+        forced.append((30, tr("список блокировки уязвимых драйверов Microsoft выключен (VulnerableDriverBlocklistEnable = 0) "
+                              "— так готовят загрузку уязвимого драйвера; бывает, что его выключают ради старой утилиты",
+                              "the Microsoft vulnerable driver blocklist is off (VulnerableDriverBlocklistEnable = 0), "
+                              "a way to prepare loading a vulnerable driver; sometimes it is turned off for an old tool")))
     if not forced:
         return []
-    f = file_verdict(CI_TITLE, b"", b"", None, {"yara": [], "pe": None}, forced=forced)
-    f.module, f.title, f.action = "drivers", "Проверка подписи драйверов ослаблена", "review"
+    f = file_verdict(tr("Параметры проверки подписи драйверов (Code Integrity)",
+                        "Driver signature enforcement settings (Code Integrity)"),
+                     b"", b"", None, {"yara": [], "pe": None}, forced=forced)
+    f.module, f.title, f.action = "drivers", tr("Проверка подписи драйверов ослаблена",
+                                                "Driver signature enforcement weakened"), "review"
     return [f]
 
 
 def ci_info(opts: int | None, blocklist) -> dict:
     if opts is None:
-        return {"Проверка подписи драйверов": "не удалось узнать"}
-    yes = lambda flag: "да" if opts & flag else "нет"
-    return {"Проверка подписи драйверов": "включена" if opts & CI_ENABLED else "ВЫКЛЮЧЕНА",
-            "Тестовый режим подписи": yes(CI_TESTSIGN), "Отладка ядра": yes(CI_DEBUGMODE),
-            "Целостность памяти (HVCI)": yes(CI_HVCI),
-            "Подписи тестовых сборок Microsoft (Insider)": yes(CI_FLIGHTING),
-            "Список блокировки уязвимых драйверов Microsoft": {0: "выключен", 1: "включён"}.get(
-                blocklist, "по умолчанию (в Windows 11 включён)")}
+        return {tr("Проверка подписи драйверов", "Driver signature enforcement"): tr("не удалось узнать",
+                                                                                    "could not be determined")}
+    yes = lambda flag: tr("да", "yes") if opts & flag else tr("нет", "no")
+    return {tr("Проверка подписи драйверов", "Driver signature enforcement"):
+            tr("включена", "on") if opts & CI_ENABLED else tr("ВЫКЛЮЧЕНА", "OFF"),
+            tr("Тестовый режим подписи", "Test signing mode"): yes(CI_TESTSIGN),
+            tr("Отладка ядра", "Kernel debugging"): yes(CI_DEBUGMODE),
+            tr("Целостность памяти (HVCI)", "Memory integrity (HVCI)"): yes(CI_HVCI),
+            tr("Подписи тестовых сборок Microsoft (Insider)", "Microsoft test build signatures (Insider)"): yes(CI_FLIGHTING),
+            tr("Список блокировки уязвимых драйверов Microsoft", "Microsoft vulnerable driver blocklist"):
+                {0: tr("выключен", "off"), 1: tr("включён", "on")}.get(
+                    blocklist, tr("по умолчанию (в Windows 11 включён)", "default (on in Windows 11)"))}
 
 
 def evaluate(paths: list[str], services: dict, scanner: files.FileScanner, workers: int, loaded: bool = True):
@@ -153,44 +169,65 @@ def evaluate(paths: list[str], services: dict, scanner: files.FileScanner, worke
         hit = scanner.db.lookup_driver(out.sha256, out.md5, auth) if out and out.sha256 else None
         forced = []
         if missing and loaded:
-            forced.append((60, "драйвер загружен в ядро, а файла на диске нет — его удалили после загрузки, поэтому ни "
-                               "подпись, ни содержимое не проверить. Так прячутся руткиты и загрузчики уязвимых "
-                               "драйверов, но так же делают и разовые утилиты (антивирусные сканеры вроде Kaspersky "
-                               "KVRT, Process Explorer): их драйвер остаётся в памяти до перезагрузки. Перезагрузите "
-                               "компьютер: если драйвер после этого снова в списке, а таких утилит вы не запускали — "
-                               "это повод для глубокой проверки (офлайн-режим, этап 9)"))
+            forced.append((60, tr("драйвер загружен в ядро, а файла на диске нет — его удалили после загрузки, поэтому ни "
+                                  "подпись, ни содержимое не проверить. Так прячутся руткиты и загрузчики уязвимых "
+                                  "драйверов, но так же делают и разовые утилиты (антивирусные сканеры вроде Kaspersky "
+                                  "KVRT, Process Explorer): их драйвер остаётся в памяти до перезагрузки. Перезагрузите "
+                                  "компьютер: если драйвер после этого снова в списке, а таких утилит вы не запускали — "
+                                  "это повод для глубокой проверки (офлайн-режим, этап 9)",
+                                  "the driver is loaded into the kernel, but its file is not on disk: it was deleted "
+                                  "after loading, so neither its signature nor its content can be checked. Rootkits and "
+                                  "vulnerable driver loaders hide this way, but so do one-off tools (antivirus scanners "
+                                  "like Kaspersky KVRT, Process Explorer): their driver stays in memory until a restart. "
+                                  "Restart the computer: if the driver is still in the list afterwards and you did not "
+                                  "run such tools, it is a reason for a deep scan (offline scan)")))
         low = os.path.normcase(real)
         if low.startswith(users) or "\\temp\\" in low:
-            forced.append((30, f"драйвер {'загружен' if loaded else 'зарегистрирован'} из профиля пользователя или временной папки — установленные драйверы "
-                               "лежат в System32\\drivers или DriverStore"))
+            forced.append((30, tr(f"драйвер {'загружен' if loaded else 'зарегистрирован'} из профиля пользователя или временной папки — установленные драйверы "
+                                  "лежат в System32\\drivers или DriverStore",
+                                  f"driver {'loaded' if loaded else 'registered'} from a user profile or a temporary "
+                                  "folder; installed drivers live in System32\\drivers or DriverStore")))
         if t and t["status"] in ("unsigned", "bad_digest"):
-            forced.append((50, "у загруженного драйвера нет действительной подписи — 64-битная Windows такой не "
-                               "загружает, значит проверка подписи драйверов отключена или обойдена") if loaded else
-                          (30, "у драйвера нет действительной подписи — 64-битная Windows загрузит его, только если "
-                               "проверка подписи драйверов отключена или обойдена"))
+            forced.append((50, tr("у загруженного драйвера нет действительной подписи — 64-битная Windows такой не "
+                                  "загружает, значит проверка подписи драйверов отключена или обойдена",
+                                  "the loaded driver has no valid signature; 64-bit Windows does not load such drivers, "
+                                  "so driver signature enforcement is off or bypassed")) if loaded else
+                          (30, tr("у драйвера нет действительной подписи — 64-битная Windows загрузит его, только если "
+                                  "проверка подписи драйверов отключена или обойдена",
+                                  "the driver has no valid signature; 64-bit Windows loads it only if driver signature "
+                                  "enforcement is off or bypassed")))
         if out is not None and out.skipped:
             skipped.append(out.skipped)
         finding, allowed = files.context_verdict(scanner, real, out, [], forced, driver_hit=hit)
         if finding:
             finding.module = "drivers"
-            finding.title = (f"Драйвер {os.path.basename(path)}" + (f" (служба {svc})" if svc else "") +
-                             (f" — {'вредоносный' if hit['category'] == 'malicious' else 'уязвимый'} (LOLDrivers)"
-                              if hit else ""))
-            head = [f"{'Загружен в ядро' if loaded else 'Файл драйвера'}: {path}" + (" — файл не найден" if missing else "") +
-                    (f" (копия {real} для аварийного дампа)" if real != path else ""),
-                    f"Служба: {svc}, запуск {START.get(start, start)}" +
-                    (f"; в записи службы другой путь: {other}" if other else "") if svc else
-                    "Служба: не найдена (драйвер загрузил другой драйвер или запись службы удалена после загрузки)"]
+            bad = hit and hit["category"] == "malicious"
+            finding.title = (tr(f"Драйвер {os.path.basename(path)}", f"Driver {os.path.basename(path)}") +
+                             (tr(f" (служба {svc})", f" (service {svc})") if svc else "") +
+                             (tr(f" — {'вредоносный' if bad else 'уязвимый'} (LOLDrivers)",
+                                 f" — {'malicious' if bad else 'vulnerable'} (LOLDrivers)") if hit else ""))
+            head = [tr(f"{'Загружен в ядро' if loaded else 'Файл драйвера'}: {path}",
+                       f"{'Loaded into the kernel' if loaded else 'Driver file'}: {path}") +
+                    (tr(" — файл не найден", " — file not found") if missing else "") +
+                    (tr(f" (копия {real} для аварийного дампа)", f" (copy {real} kept for crash dumps)") if real != path else ""),
+                    tr(f"Служба: {svc}, запуск {START.get(start, start)}", f"Service: {svc}, start: {START.get(start, start)}") +
+                    (tr(f"; в записи службы другой путь: {other}", f"; the service entry has a different path: {other}")
+                     if other else "") if svc else
+                    tr("Служба: не найдена (драйвер загрузил другой драйвер или запись службы удалена после загрузки)",
+                       "Service: not found (another driver loaded this driver, or the service entry was deleted after "
+                       "loading)")]
             finding.reasons[:0] = head
             findings.append(finding)
         inventory.append({
-            "name": os.path.basename(path), "path": path if real == path else f"{path} → копия {real}",
+            "name": os.path.basename(path), "path": path if real == path else tr(f"{path} → копия {real}", f"{path} → copy {real}"),
             "service": svc + (f" ({other})" if other else ""), "start": START.get(start, ""),
             "signature": trust.signature_text(t), "ms": ms and not finding,
             "sha256": out.sha256.hex() if out and out.sha256 else "",
-            "status": "файл не найден" if missing else ("не проверен" if out is not None and analysis is None else ""),
-            "lol": f"{hit['name']} ({'вредоносный' if hit['category'] == 'malicious' else 'уязвимый'})" if hit else "",
-            "verdict": SEVERITY_RU[finding.severity] if finding else ("разрешён" if allowed else ""),
+            "status": tr("файл не найден", "file not found") if missing else (
+                tr("не проверен", "not scanned") if out is not None and analysis is None else ""),
+            "lol": tr(f"{hit['name']} ({'вредоносный' if hit['category'] == 'malicious' else 'уязвимый'})",
+                      f"{hit['name']} ({'malicious' if hit['category'] == 'malicious' else 'vulnerable'})") if hit else "",
+            "verdict": SEVERITY_NAME[finding.severity] if finding else (tr("разрешён", "allowed") if allowed else ""),
         })
     cache = [out.cache for _, out, _ in checked if out and out.cache]
     return findings, skipped, inventory, cache
@@ -203,7 +240,8 @@ def scan(db, yara_engine, *, max_size: int, workers: int, use_cache: bool = True
         paths = [win32_path(p) for p in kernel_modules()]
     except OSError as e:
         paths = []
-        result.skipped.append(Skipped("список драйверов ядра", f"не получен: {e}"))
+        result.skipped.append(Skipped(tr("список драйверов ядра", "kernel driver list"),
+                                      tr(f"не получен: {e}", f"not available: {e}")))
     scanner = files.FileScanner(db, yara_engine, quick_filter=False, max_size=max_size, use_cache=use_cache,
                                 dedup_links=False)
     result.findings, result.skipped[len(result.skipped):], inventory, cache = \
@@ -212,7 +250,8 @@ def scan(db, yara_engine, *, max_size: int, workers: int, use_cache: bool = True
     opts, blocklist = code_integrity(), reg.value(CI_CONFIG, "VulnerableDriverBlocklistEnable")
     result.findings += ci_findings(opts, blocklist)
     result.info = ci_info(opts, blocklist)
-    result.skipped += [Skipped(p, "раздел реестра не прочитан (нет доступа)") for p in dict.fromkeys(reg.denied)]
+    result.skipped += [Skipped(p, tr("раздел реестра не прочитан (нет доступа)", "registry key could not be read (access denied)"))
+                       for p in dict.fromkeys(reg.denied)]
     result.inventory["drivers"] = inventory
     result.finished = datetime.now()
     result.stats = {"drivers": len(inventory), "drivers_lol": sum(1 for i in inventory if i["lol"]),

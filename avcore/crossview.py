@@ -33,6 +33,7 @@ import pefile
 import psutil
 
 from . import cmdline, drivers, files, hive, kernel, memory, processes, rawdisk, trust, winapi
+from .i18n import Texts, tr
 from .models import ScanResult, Skipped
 from .registry import LiveRegistry
 
@@ -97,12 +98,23 @@ USER_KEYS = [(r"Software\Microsoft\Windows\CurrentVersion\Run", 0), (r"Software\
 TREE = r"HKLM\SOFTWARE\Microsoft\Windows NT\CurrentVersion\Schedule\TaskCache\Tree"
 TASKS = TREE.rsplit("\\", 1)[0] + r"\Tasks"
 SVC_TYPES = 0x0B | 0x30 | 0x50 | 0x60       # драйверы, службы Win32, службы пользователя (шаблоны)
-NEED_ADMIN = "не проверено: нужны права администратора"
+# Снаружи (тесты) они видны как crossview.NEED_ADMIN, crossview.KERNEL_ROW — через __getattr__ ниже
+TEXT = Texts({"NEED_ADMIN": ("не проверено: нужны права администратора", "not checked: administrator rights needed"),
+              "KERNEL_ROW": ("Ядро (драйвер avkm)", "Kernel (avkm driver)")})
+VERDICT = Texts({"legit": ("законный", "legitimate"), "suspicious": ("подозрительный", "suspicious")})
+
+
+def __getattr__(name: str) -> str:
+    """crossview.NEED_ADMIN и т. п. — текст на текущем языке в момент обращения."""
+    if name in TEXT:
+        return TEXT[name]
+    raise AttributeError(f"module {__name__!r} has no attribute {name!r}")
 
 
 def _row(check: str, how: str, count: str, hidden: int, status: str = "") -> dict:
     return {"check": check, "how": how, "count": count, "hidden": hidden,
-            "status": status or (f"найдено скрытых: {hidden}" if hidden else "расхождений нет")}
+            "status": status or (tr(f"найдено скрытых: {hidden}", f"hidden found: {hidden}") if hidden
+                                 else tr("расхождений нет", "no mismatches"))}
 
 
 def _finding(scanner, title: str, shown: str, file: str, head: list[str], forced, outs: list):
@@ -114,7 +126,7 @@ def _finding(scanner, title: str, shown: str, file: str, head: list[str], forced
     finding, _ = files.context_verdict(scanner, file if out and out.analysis else shown, out, [], forced)
     if finding:
         finding.module, finding.title, finding.path = "rootkit", title, shown
-        finding.reasons[:0] = head + ([f"Файл: {file}"] if file and file != shown else [])
+        finding.reasons[:0] = head + ([tr(f"Файл: {file}", f"File: {file}")] if file and file != shown else [])
     return finding
 
 
@@ -181,14 +193,17 @@ def find_hidden(before: dict[int, list[int]], relist, conns: list[tuple[int, str
             continue
         st = pid_probe(n)
         if st == "alive":
-            found.setdefault(n, []).append("открывается по номеру (OpenProcess), а в списке процессов его нет")
+            found.setdefault(n, []).append(tr("открывается по номеру (OpenProcess), а в списке процессов его нет",
+                                              "opens by its number (OpenProcess), but it is not in the process list"))
         elif st == "denied":
             denied.append(n)
         elif st is None and (r := tid_probe(n)) and r[1] and r[0] not in before:
-            found.setdefault(r[0], []).append(f"ему принадлежит работающий поток TID {n}, которого нет в списке потоков")
+            found.setdefault(r[0], []).append(tr(f"ему принадлежит работающий поток TID {n}, которого нет в списке потоков",
+                                                 f"it owns a running thread TID {n} that is not in the thread list"))
     for pid, what in conns:
         if pid and pid not in before:
-            found.setdefault(pid, []).append(f"ему принадлежит сетевое соединение {what}")
+            found.setdefault(pid, []).append(tr(f"ему принадлежит сетевое соединение {what}",
+                                                f"it owns the network connection {what}"))
     after = relist()
     hidden = {pid: how for pid, how in found.items() if pid not in after and pid_probe(pid) in ("alive", "denied")}
     return hidden, [n for n in denied if n not in after]
@@ -208,24 +223,36 @@ def check_processes(scanner, admin: bool, outs: list):
     try:
         conns = [(c.pid, _conn_text(c)) for c in psutil.net_connections(kind="inet") if c.pid]
     except (psutil.Error, OSError) as e:
-        skipped.append(Skipped("сетевые соединения", f"список не получен: {e}"))
+        skipped.append(Skipped(tr("сетевые соединения", "network connections"),
+                               tr(f"список не получен: {e}", f"could not get the list: {e}")))
     hidden, denied = find_hidden(before, snap, conns)
     for pid, how in hidden.items():
         exe = image_path(pid)
-        f = _finding(scanner, f"Скрытый процесс {os.path.basename(exe) or '?'} (PID {pid})", exe or f"PID {pid}", exe,
+        f = _finding(scanner, tr(f"Скрытый процесс {os.path.basename(exe) or '?'} (PID {pid})",
+                                 f"Hidden process {os.path.basename(exe) or '?'} (PID {pid})"), exe or f"PID {pid}", exe,
                      [f"PID {pid}: " + "; ".join(how)],
-                     [(80, "процесс работает, но не виден в списке процессов Windows (диспетчер задач, tasklist, "
-                           "Process Explorer его не покажут) — его прячет руткит, перехватывающий "
-                           "NtQuerySystemInformation или отцепивший процесс от списка ядра (DKOM)")], outs)
+                     [(80, tr("процесс работает, но не виден в списке процессов Windows (диспетчер задач, tasklist, "
+                              "Process Explorer его не покажут) — его прячет руткит, перехватывающий "
+                              "NtQuerySystemInformation или отцепивший процесс от списка ядра (DKOM)",
+                              "the process is running but is not in the Windows process list (Task Manager, tasklist "
+                              "and Process Explorer will not show it): it is hidden by a rootkit that hooks "
+                              "NtQuerySystemInformation or has unlinked the process from the kernel list (DKOM)"))], outs)
         findings.append(f)
     if denied:
-        skipped.append(Skipped(f"процессы вне списка: {len(denied)} номер(ов)",
-                               "не удалось открыть даже для проверки «работает ли»" +
-                               (" (нужны права администратора); обычно это завершённые процессы, "
-                                "объекты которых ещё держит система" if not admin else "")))
+        skipped.append(Skipped(tr(f"процессы вне списка: {len(denied)} номер(ов)",
+                                  f"processes outside the list: {len(denied)} number(s)"),
+                               tr("не удалось открыть даже для проверки «работает ли»",
+                                  'could not be opened even to check "is it running"') +
+                               (tr(" (нужны права администратора); обычно это завершённые процессы, "
+                                   "объекты которых ещё держит система",
+                                   " (administrator rights needed); usually these are ended processes whose objects "
+                                   "the system still holds") if not admin else "")))
     threads = sum(len(t) for t in before.values())
-    row = _row("Процессы", "список процессов ядра ↔ перебор всех PID и TID, владельцы сетевых соединений",
-               f"процессов {len(before)}, потоков {threads}, соединений {len(conns)}", len(hidden))
+    row = _row(tr("Процессы", "Processes"),
+               tr("список процессов ядра ↔ перебор всех PID и TID, владельцы сетевых соединений",
+                  "kernel process list ↔ trying every PID and TID, owners of network connections"),
+               tr(f"процессов {len(before)}, потоков {threads}, соединений {len(conns)}",
+                  f"processes {len(before)}, threads {threads}, connections {len(conns)}"), len(hidden))
     return findings, [row], skipped
 
 
@@ -339,13 +366,14 @@ def module_hooks(p: memory.Process, base: int, path: str, regions: list) -> list
     """Изменения кода модуля в памяти процесса → [описание места]; строка — почему не проверен."""
     img = load_image(os.path.normcase(path))
     if img is None:
-        return "файл модуля не прочитан"
+        return tr("файл модуля не прочитан", "the module file could not be read")
     if img.stamp and _stamp(p.read(base, 4096)) != img.stamp:
-        return "файл на диске другой версии, чем в памяти (обновление ждёт перезагрузки)"
+        return tr("файл на диске другой версии, чем в памяти (обновление ждёт перезагрузки)",
+                  "the file on disk is a different version than in memory (an update is waiting for a restart)")
     pages = [(va + off, min(4096, vsize - off)) for va, vsize, _, _ in img.secs for off in range(0, vsize, 4096)]
     attrs = working_set(p.h, [base + rva for rva, _ in pages])
     if attrs is None:
-        return "атрибуты страниц не получены"
+        return tr("атрибуты страниц не получены", "could not get the page attributes")
     spots = []
     for (rva, n), attr in zip(pages, attrs):
         if attr >> 15 & 1:
@@ -428,7 +456,8 @@ def hidden_images(p: memory.Process, mods: list, regions: list) -> list[tuple[in
             except pefile.PEFormatError:
                 pass
         else:
-            note = "заголовок PE в памяти стёрт — так заметают следы загруженного кода"
+            note = tr("заголовок PE в памяти стёрт — так заметают следы загруженного кода",
+                      "the PE header in memory is wiped, a way to cover the tracks of loaded code")
         out.append((r.alloc, p.mapped_file(r.alloc), note))
     if out:          # DLL могла догрузиться, пока шла проверка
         bases = {m[0] for m in p.modules()}
@@ -462,23 +491,32 @@ def classify(h: dict, signature) -> tuple[int, str]:
     if h["where"] == "image":
         t = signature(h["owner"])
         if t and t["status"] == "valid":
-            return 0, f"переход в подписанный модуль {h['owner']} ({t.get('signer', '')})"
-        pts, text = 50, f"переход в модуль без действительной подписи: {h['owner'] or '?'}"
+            return 0, tr(f"переход в подписанный модуль {h['owner']} ({t.get('signer', '')})",
+                         f"jump into the signed module {h['owner']} ({t.get('signer', '')})")
+        pts, text = 50, tr(f"переход в модуль без действительной подписи: {h['owner'] or '?'}",
+                           f"jump into a module without a valid signature: {h['owner'] or '?'}")
     elif h["where"] == "unbacked":
-        pts, text = 60, f"переход в исполняемую память без файла на диске (0x{h['target']:x}) — внедрённый код"
+        pts, text = 60, tr(f"переход в исполняемую память без файла на диске (0x{h['target']:x}) — внедрённый код",
+                           f"jump into executable memory with no file on disk (0x{h['target']:x}): injected code")
     elif h["where"] == "unallocated":
-        pts, text = 50, f"переход по адресу 0x{h['target']:x}, где нет выделенной памяти"
+        pts, text = 50, tr(f"переход по адресу 0x{h['target']:x}, где нет выделенной памяти",
+                           f"jump to address 0x{h['target']:x}, where no memory is allocated")
     elif base in ANTIDEBUG:
-        return 0, "изменена функция отладки — так защищаются от отладчика игры, античиты и защита от копирования"
+        return 0, tr("изменена функция отладки — так защищаются от отладчика игры, античиты и защита от копирования",
+                     "a debugging function is changed: games, anti-cheats and copy protection do this to block debuggers")
     elif fn in EVASION:
-        pts, text = 60, "код функции заменён заглушкой — так отключают журнал событий ETW или проверку AMSI, " \
-                        "чтобы защита не видела действий программы"
+        pts, text = 60, tr("код функции заменён заглушкой — так отключают журнал событий ETW или проверку AMSI, "
+                           "чтобы защита не видела действий программы",
+                           "the function code is replaced with a stub: this is how ETW event logging or AMSI scanning "
+                           "is turned off so that protection cannot see what the program does")
     else:
-        pts, text = 20, "код функции изменён (не переход)"
+        pts, text = 20, tr("код функции изменён (не переход)", "the function code is changed (not a jump)")
     if base in HIDING:
         pts += 20
-        text += "; через эту функцию программы видят процессы, файлы, реестр или соединения — её перехватывают, " \
-                "чтобы прятать"
+        text += tr("; через эту функцию программы видят процессы, файлы, реестр или соединения — её перехватывают, "
+                   "чтобы прятать",
+                   "; programs see processes, files, the registry or connections through this function, so it is "
+                   "hooked to hide things")
     return pts, text
 
 
@@ -513,15 +551,17 @@ def check_memory(scanner, workers: int, admin: bool, outs: list):
             reasons[why] += 1
             continue
         for part in r["partial"]:
-            skipped.append(Skipped(f"{name} (PID {pid})", f"перехваты проверены не во всех модулях — {part}"))
+            skipped.append(Skipped(f"{name} (PID {pid})", tr(f"перехваты проверены не во всех модулях — {part}",
+                                                             f"hooks were not checked in all modules: {part}")))
         exe = image_path(pid)
         bad = []
         for h in r["hooks"]:
             pts, text = classify(h, signature)
-            target = h["owner"] or (f"0x{h['target']:x}" if h["target"] is not None else "заплатка без перехода")
+            target = h["owner"] or (f"0x{h['target']:x}" if h["target"] is not None else
+                                    tr("заплатка без перехода", "patch without a jump"))
             key = (name.lower(), h["fn"], os.path.normcase(target) if h["owner"] else h["where"] or "patch")
             row = inventory.setdefault(key, {"process": name, "pids": [], "function": h["fn"], "target": target,
-                                             "verdict": "подозрительный" if pts else "законный", "note": text})
+                                             "verdict": VERDICT["suspicious" if pts else "legit"], "note": text})
             row["pids"].append(pid)
             if pts:
                 bad.append((pts, h, text))
@@ -529,41 +569,66 @@ def check_memory(scanner, workers: int, admin: bool, outs: list):
             hooked += 1
             pts = max(p for p, _, _ in bad)
             first = max(bad, key=lambda b: b[0])[1]
-            head = [f"{h['fn']}: {text}; байты в памяти {h['patch']}, в файле {h['orig']}" for _, h, text in bad[:10]]
+            head = [tr(f"{h['fn']}: {text}; байты в памяти {h['patch']}, в файле {h['orig']}",
+                       f"{h['fn']}: {text}; bytes in memory {h['patch']}, in the file {h['orig']}") for _, h, text in bad[:10]]
             if len(bad) > 10:
-                head.append(f"… и ещё {len(bad) - 10} мест")
+                head.append(tr(f"… и ещё {len(bad) - 10} мест", f"… and {len(bad) - 10} more places"))
             if pid == me:
-                head.insert(0, "Это процесс самого антивируса: проверки через API в нём ненадёжны — опирайтесь на "
-                               "сравнение с диском (файлы, реестр) и офлайн-проверку (этап 9)")
+                head.insert(0, tr("Это процесс самого антивируса: проверки через API в нём ненадёжны — опирайтесь на "
+                                  "сравнение с диском (файлы, реестр) и офлайн-проверку (этап 9)",
+                                  "This is the antivirus's own process: checks through the API are unreliable in it. "
+                                  "Rely on the comparison with the disk (files, registry) and the offline scan (stage 9)"))
             subject = first["owner"] if first["where"] == "image" else exe
-            findings.append(_finding(scanner, f"Перехват функций в процессе {name} (PID {pid})", exe or name,
+            findings.append(_finding(scanner, tr(f"Перехват функций в процессе {name} (PID {pid})",
+                                                 f"Function hooks in process {name} (PID {pid})"), exe or name,
                                      subject, head,
-                                     [(pts, f"код системных библиотек изменён в памяти процесса ({len(bad)} мест(а)): "
-                                            "перехват функций (hook) — так руткиты прячут процессы, файлы и "
-                                            "автозапуск, а шпионские программы читают вводимые данные")], outs))
+                                     [(pts, tr(f"код системных библиотек изменён в памяти процесса ({len(bad)} мест(а)): "
+                                               "перехват функций (hook) — так руткиты прячут процессы, файлы и "
+                                               "автозапуск, а шпионские программы читают вводимые данные",
+                                               f"system library code is changed in the process memory ({len(bad)} "
+                                               "place(s)): function hooks. Rootkits use them to hide processes, files "
+                                               "and autoruns, and spyware to read what you type"))], outs))
         for addr, path, note in r["unlinked"]:
             unlinked_total += 1
             findings.append(_finding(
-                scanner, f"Скрытая DLL в процессе {name} (PID {pid})", path or f"{name}: 0x{addr:x}", path,
-                [f"Образ по адресу 0x{addr:x}: {path or 'файл неизвестен'}" + (f"; {note}" if note else "")],
-                [(60, "образ исполняется в памяти процесса, но его нет в списке модулей загрузчика — DLL спрятана "
-                      "(удалена из списков PEB) или загружена в обход загрузчика. Ни диспетчер задач, ни Process "
-                      "Explorer её не покажут")], outs))
+                scanner, tr(f"Скрытая DLL в процессе {name} (PID {pid})", f"Hidden DLL in process {name} (PID {pid})"),
+                path or f"{name}: 0x{addr:x}", path,
+                [tr(f"Образ по адресу 0x{addr:x}: {path or 'файл неизвестен'}",
+                    f"Image at address 0x{addr:x}: {path or 'file unknown'}") + (f"; {note}" if note else "")],
+                [(60, tr("образ исполняется в памяти процесса, но его нет в списке модулей загрузчика — DLL спрятана "
+                         "(удалена из списков PEB) или загружена в обход загрузчика. Ни диспетчер задач, ни Process "
+                         "Explorer её не покажут",
+                         "the image runs in the process memory but is not in the loader's module list: the DLL is "
+                         "hidden (removed from the PEB lists) or loaded bypassing the loader. Neither Task Manager nor "
+                         "Process Explorer will show it"))], outs))
     if reasons["ppl"]:
-        skipped.append(Skipped(f"защищённые процессы (PPL): {reasons['ppl']}",
-                               "память защищённых процессов не читается из пользовательского режима — перехваты в них "
-                               "не проверены"))
+        skipped.append(Skipped(tr(f"защищённые процессы (PPL): {reasons['ppl']}",
+                                  f"protected processes (PPL): {reasons['ppl']}"),
+                               tr("память защищённых процессов не читается из пользовательского режима — перехваты в них "
+                                  "не проверены",
+                                  "the memory of protected processes cannot be read from user mode, so hooks in them "
+                                  "were not checked")))
     if reasons["denied"]:
-        skipped.append(Skipped(f"процессы без доступа: {reasons['denied']}", "нет доступа к памяти процесса" +
-                               ("" if admin else " (нужны права администратора)") + " — перехваты не проверены"))
+        skipped.append(Skipped(tr(f"процессы без доступа: {reasons['denied']}",
+                                  f"processes without access: {reasons['denied']}"),
+                               tr("нет доступа к памяти процесса", "no access to the process memory") +
+                               ("" if admin else tr(" (нужны права администратора)", " (administrator rights needed)")) +
+                               tr(" — перехваты не проверены", ", hooks not checked")))
     if reasons["error"]:
-        skipped.append(Skipped(f"процессы с ошибкой проверки: {reasons['error']}", "внутренняя ошибка (см. журнал)"))
+        skipped.append(Skipped(tr(f"процессы с ошибкой проверки: {reasons['error']}",
+                                  f"processes with a scan error: {reasons['error']}"),
+                               tr("внутренняя ошибка (см. журнал)", "internal error (see the log)")))
     checked = sum(1 for r, why in results.values() if not why)
-    rows = [_row("Перехваты функций", "код ntdll, kernelbase, kernel32, sechost, advapi32, amsi в памяти ↔ файлы на диске",
-                 f"процессов проверено {checked} из {len(targets)}", hooked),
-            _row("Скрытые DLL", "образы в памяти процесса ↔ список модулей загрузчика",
-                 f"процессов проверено {checked}", unlinked_total)]
-    hooks = sorted(inventory.values(), key=lambda i: (i["verdict"] == "законный", i["process"].lower(), i["function"]))
+    rows = [_row(tr("Перехваты функций", "Function hooks"),
+                 tr("код ntdll, kernelbase, kernel32, sechost, advapi32, amsi в памяти ↔ файлы на диске",
+                    "ntdll, kernelbase, kernel32, sechost, advapi32, amsi code in memory ↔ files on disk"),
+                 tr(f"процессов проверено {checked} из {len(targets)}", f"processes checked {checked} of {len(targets)}"),
+                 hooked),
+            _row(tr("Скрытые DLL", "Hidden DLLs"),
+                 tr("образы в памяти процесса ↔ список модулей загрузчика", "images in process memory ↔ loader module list"),
+                 tr(f"процессов проверено {checked}", f"processes checked {checked}"), unlinked_total)]
+    legit = VERDICT.pairs()["legit"]
+    hooks = sorted(inventory.values(), key=lambda i: (i["verdict"] in legit, i["process"].lower(), i["function"]))
     return findings, rows, skipped, hooks
 
 
@@ -580,24 +645,36 @@ def compare_services(registry: dict[str, int], scm: dict[str, bool], open_error,
             continue
         err = open_error(name)
         if err is None:
-            out.append((name, 70, "служба открывается по имени, но диспетчер служб не показывает её в списке — её "
-                                  "прячет перехват перечисления служб"))
+            out.append((name, 70, tr("служба открывается по имени, но диспетчер служб не показывает её в списке — её "
+                                     "прячет перехват перечисления служб",
+                                     "the service opens by name, but the Service Control Manager does not show it in "
+                                     "the list: it is hidden by a hook on service enumeration")))
         elif err == 5 and admin:
-            out.append((name, 70, "права службы запрещают даже администраторам узнать её состояние, поэтому sc query, "
-                                  "services.msc и диспетчер задач её не показывают — так прячут службы (запрет "
-                                  "SERVICE_QUERY_STATUS в дескрипторе безопасности службы)"))
+            out.append((name, 70, tr("права службы запрещают даже администраторам узнать её состояние, поэтому sc query, "
+                                     "services.msc и диспетчер задач её не показывают — так прячут службы (запрет "
+                                     "SERVICE_QUERY_STATUS в дескрипторе безопасности службы)",
+                                     "the service permissions forbid even administrators to query its state, so sc "
+                                     "query, services.msc and Task Manager do not show it. This is a way to hide "
+                                     "services (SERVICE_QUERY_STATUS denied in the service security descriptor)")))
         elif err == 5:
             unknown.append(name)
         elif err == 1060:
-            out.append((name, 40, "раздел службы есть в реестре, а диспетчер служб о ней не знает — раздел создан "
-                                  "в обход диспетчера (не через sc create): служба появится после перезагрузки"))
+            out.append((name, 40, tr("раздел службы есть в реестре, а диспетчер служб о ней не знает — раздел создан "
+                                     "в обход диспетчера (не через sc create): служба появится после перезагрузки",
+                                     "the service key is in the registry, but the Service Control Manager does not know "
+                                     "the service: the key was created bypassing it (not with sc create). The service "
+                                     "will appear after a restart")))
     for name, running in scm.items():
         if name.lower() not in reg_low:
             out.append((name, 30 if running else 20,
-                        "диспетчер служб знает службу, а раздела в реестре нет: раздел удалили в обход диспетчера или "
-                        "его прячут от чтения реестра. Так бывает после разовых утилит (антивирусный сканер KVRT "
-                        "удаляет свои разделы сам) — после перезагрузки запись исчезнет" +
-                        ("; служба сейчас работает" if running else "")))
+                        tr("диспетчер служб знает службу, а раздела в реестре нет: раздел удалили в обход диспетчера или "
+                           "его прячут от чтения реестра. Так бывает после разовых утилит (антивирусный сканер KVRT "
+                           "удаляет свои разделы сам) — после перезагрузки запись исчезнет",
+                           "the Service Control Manager knows the service, but there is no registry key: the key was "
+                           "deleted bypassing it or is hidden from registry reads. This happens after one-off tools "
+                           "(the KVRT antivirus scanner deletes its own keys), and the entry will disappear after a "
+                           "restart") +
+                        (tr("; служба сейчас работает", "; the service is running now") if running else "")))
     return out, unknown
 
 
@@ -642,17 +719,23 @@ def check_services(scanner, reg, admin: bool, outs: list):
             if isinstance(image, str) and image.strip():
                 cmd = cmdline.expand(image.strip())
                 file = drivers.win32_path(cmd) if isinstance(typ, int) and typ < 0x10 else cmdline.parse(cmd).target
-            f = _finding(scanner, f"Скрытая служба {name}" if in_registry else f"Служба {name} без раздела реестра",
-                         f"{drivers.SERVICES}\\{name}", file, [f"Служба: {name}, команда: {image or '?'}"],
+            f = _finding(scanner, tr(f"Скрытая служба {name}", f"Hidden service {name}") if in_registry
+                         else tr(f"Служба {name} без раздела реестра", f"Service {name} without a registry key"),
+                         f"{drivers.SERVICES}\\{name}", file,
+                         [tr(f"Служба: {name}, команда: {image or '?'}", f"Service: {name}, command: {image or '?'}")],
                          [(pts, why)], outs)
             if f:
                 findings.append(f)
     finally:
         win32service.CloseServiceHandle(scm)
-    skipped = [Skipped(f"службы: {', '.join(unknown)}", "права службы не дают узнать её состояние без прав "
-                                                        "администратора — скрыта ли она, не проверить")] if unknown else []
-    row = _row("Службы", "разделы реестра ↔ диспетчер служб (SCM)",
-               f"в реестре {len(registry)}, в диспетчере {len(listed)}", len(findings))
+    skipped = [Skipped(tr(f"службы: {', '.join(unknown)}", f"services: {', '.join(unknown)}"),
+                       tr("права службы не дают узнать её состояние без прав администратора — скрыта ли она, не проверить",
+                          "the service permissions do not allow querying its state without administrator rights, so "
+                          "whether it is hidden cannot be checked"))] if unknown else []
+    row = _row(tr("Службы", "Services"), tr("разделы реестра ↔ диспетчер служб (SCM)",
+                                            "registry keys ↔ Service Control Manager (SCM)"),
+               tr(f"в реестре {len(registry)}, в диспетчере {len(listed)}",
+                  f"in the registry {len(registry)}, in the SCM {len(listed)}"), len(findings))
     return findings, [row], skipped
 
 
@@ -698,40 +781,59 @@ def compare_tasks(tree: dict[str, tuple[bool, str]], com: set[str], denied: list
     for path, (sd, _) in tree.items():
         low, signs = path.lower(), []
         if not sd:
-            signs.append((80, "у задачи удалён дескриптор безопасности (параметр SD в TaskCache\\Tree) — задача "
-                              "выполняется, но ни schtasks, ни Планировщик заданий её не показывают (техника Tarrask)"))
+            signs.append((80, tr("у задачи удалён дескриптор безопасности (параметр SD в TaskCache\\Tree) — задача "
+                                 "выполняется, но ни schtasks, ни Планировщик заданий её не показывают (техника Tarrask)",
+                                 "the task's security descriptor has been removed (the SD value in TaskCache\\Tree): "
+                                 "the task runs, but neither schtasks nor Task Scheduler shows it (the Tarrask "
+                                 "technique)")))
         elif low not in com and not any(low.startswith(d) for d in denied):
-            signs.append((60, "задача есть в реестре планировщика, но сам планировщик её не показывает — её прячут "
-                              "правами или перехватом"))
+            signs.append((60, tr("задача есть в реестре планировщика, но сам планировщик её не показывает — её прячут "
+                                 "правами или перехватом",
+                                 "the task is in the Task Scheduler registry, but Task Scheduler itself does not show "
+                                 "it: it is hidden by permissions or a hook")))
         if not has_file(path):
-            signs.append((30, "нет XML-файла задачи в System32\\Tasks: задача выполняется из реестра, а файл удалён, "
-                              "чтобы её не нашли по файлам"))
+            signs.append((30, tr("нет XML-файла задачи в System32\\Tasks: задача выполняется из реестра, а файл удалён, "
+                                 "чтобы её не нашли по файлам",
+                                 "no task XML file in System32\\Tasks: the task runs from the registry, and the file "
+                                 "was deleted so that it cannot be found by its files")))
         if signs:
             out[path] = signs
     return out
 
 
+def _tasks_how() -> str:
+    return tr("реестр планировщика ↔ Планировщик (COM) ↔ файлы задач",
+              "Task Scheduler registry ↔ Task Scheduler (COM) ↔ task files")
+
+
 def check_tasks(reg, admin: bool, outs: list, scanner):
     if not admin:
-        return [], [_row("Задачи планировщика", "реестр планировщика ↔ Планировщик (COM) ↔ файлы задач", "—", 0,
-                         NEED_ADMIN)], [Skipped("задачи планировщика (cross-view)",
-                                                "реестр планировщика (TaskCache) читается только администратором")]
+        return [], [_row(tr("Задачи планировщика", "Scheduled tasks"), _tasks_how(), "—", 0, TEXT["NEED_ADMIN"])], [
+            Skipped(tr("задачи планировщика (cross-view)", "scheduled tasks (cross-view)"),
+                    tr("реестр планировщика (TaskCache) читается только администратором",
+                       "only an administrator can read the Task Scheduler registry (TaskCache)"))]
     tree = tree_tasks(reg)
     com, denied = com_tasks()
     tasks_dir = os.path.join(cmdline.SYSTEM32, "Tasks")
     diffs = compare_tasks(tree, com, denied, lambda p: os.path.isfile(files.to_long(tasks_dir + p)))
     findings = []
     for path, signs in diffs.items():
-        f = _finding(scanner, f"Скрытая задача планировщика {path}", f"Планировщик: {path}", "",
-                     [f"Задача {path}, Id {tree[path][1]} — действия в реестре: "
-                      rf"HKLM\SOFTWARE\Microsoft\Windows NT\CurrentVersion\Schedule\TaskCache\Tasks\{tree[path][1]}"],
+        tid = tree[path][1]
+        actions = rf"HKLM\SOFTWARE\Microsoft\Windows NT\CurrentVersion\Schedule\TaskCache\Tasks\{tid}"
+        f = _finding(scanner, tr(f"Скрытая задача планировщика {path}", f"Hidden scheduled task {path}"),
+                     tr(f"Планировщик: {path}", f"Task Scheduler: {path}"), "",
+                     [tr(f"Задача {path}, Id {tid} — действия в реестре: {actions}",
+                         f"Task {path}, Id {tid}, actions in the registry: {actions}")],
                      signs, outs)
         if f:
             findings.append(f)
-    skipped = [Skipped(f"Планировщик: {d}", "папка задач не прочитана через COM — её задачи не сравнивались")
+    skipped = [Skipped(tr(f"Планировщик: {d}", f"Task Scheduler: {d}"),
+                       tr("папка задач не прочитана через COM — её задачи не сравнивались",
+                          "the task folder could not be read through COM, so its tasks were not compared"))
                for d in denied]
-    row = _row("Задачи планировщика", "реестр планировщика ↔ Планировщик (COM) ↔ файлы задач",
-               f"в реестре {len(tree)}, в планировщике {len(com)}", len(findings))
+    row = _row(tr("Задачи планировщика", "Scheduled tasks"), _tasks_how(),
+               tr(f"в реестре {len(tree)}, в планировщике {len(com)}",
+                  f"in the registry {len(tree)}, in Task Scheduler {len(com)}"), len(findings))
     return findings, [row], skipped
 
 
@@ -783,12 +885,13 @@ def compare_dirs(raw: rawdisk.RawReader, targets, skipped: list) -> tuple[dict[s
         try:
             names, dirs = _listing(d)
         except OSError as e:
-            skipped.append(Skipped(d, "папка не прочитана через Windows: " + files.skip_reason(e)))
+            skipped.append(Skipped(d, tr("папка не прочитана через Windows: ", "folder could not be read through Windows: ")
+                                   + files.skip_reason(e)))
             continue
         try:
             rn = raw.listdir(d)
         except rawdisk.RawError as e:
-            skipped.append(Skipped(d, f"папка не прочитана из MFT: {e}"))
+            skipped.append(Skipped(d, tr(f"папка не прочитана из MFT: {e}", f"folder could not be read from the MFT: {e}")))
             continue
         count += 1
         extra = raw_only(rn, names, len(d.rstrip("\\")) == 2)
@@ -800,10 +903,13 @@ def compare_dirs(raw: rawdisk.RawReader, targets, skipped: list) -> tuple[dict[s
 
 
 def check_files(reg, admin: bool, outs: list, scanner):
-    how = "индекс папок в MFT (чтение диска напрямую) ↔ просмотр папок через Windows"
+    how = tr("индекс папок в MFT (чтение диска напрямую) ↔ просмотр папок через Windows",
+             "folder index in the MFT (raw disk read) ↔ folder listing through Windows")
     if not admin:
-        return [], [_row("Файлы", how, "—", 0, NEED_ADMIN)], [
-            Skipped("файлы (cross-view)", "чтение диска напрямую (MFT) доступно только администратору")]
+        return [], [_row(tr("Файлы", "Files"), how, "—", 0, TEXT["NEED_ADMIN"])], [
+            Skipped(tr("файлы (cross-view)", "files (cross-view)"),
+                    tr("чтение диска напрямую (MFT) доступно только администратору",
+                       "only an administrator can read the disk directly (MFT)"))]
     skipped = []
     targets = file_targets(reg)
     raw = rawdisk.RawReader()
@@ -831,16 +937,24 @@ def check_files(reg, admin: bool, outs: list, scanner):
         for name in names:
             path = os.path.join(d, name)
             opens = os.path.lexists(files.to_long(path))
-            pts, why = (80, "файл есть на диске (в MFT) и открывается по имени, но при просмотре папки Windows его "
-                            "не показывает — его прячет руткит (перехват NtQueryDirectoryFile или драйвер-фильтр)") \
+            pts, why = (80, tr("файл есть на диске (в MFT) и открывается по имени, но при просмотре папки Windows его "
+                               "не показывает — его прячет руткит (перехват NtQueryDirectoryFile или драйвер-фильтр)",
+                               "the file is on disk (in the MFT) and opens by name, but Windows does not show it in the "
+                               "folder listing: it is hidden by a rootkit (a hook on NtQueryDirectoryFile or a filter "
+                               "driver)")) \
                 if opens else \
-                (60, "файл есть на диске (в MFT), но Windows его не показывает и не открывает — его прячет драйвер-"
-                     "фильтр руткита (или файл удалён в последние секунды)")
-            f = _finding(scanner, f"Скрытый файл {name}", path, path if opens else "",
-                         [f"Папка: {d}", "Открывается по имени: " + ("да" if opens else "нет")], [(pts, why)], outs)
+                (60, tr("файл есть на диске (в MFT), но Windows его не показывает и не открывает — его прячет драйвер-"
+                        "фильтр руткита (или файл удалён в последние секунды)",
+                        "the file is on disk (in the MFT), but Windows neither shows nor opens it: it is hidden by a "
+                        "rootkit filter driver (or the file was deleted in the last few seconds)"))
+            f = _finding(scanner, tr(f"Скрытый файл {name}", f"Hidden file {name}"), path, path if opens else "",
+                         [tr(f"Папка: {d}", f"Folder: {d}"),
+                          tr("Открывается по имени: ", "Opens by name: ") + (tr("да", "yes") if opens else tr("нет", "no"))],
+                         [(pts, why)], outs)
             if f:
                 findings.append(f)
-    return findings, [_row("Файлы", how, f"папок сравнено {count}", len(findings))], skipped
+    return findings, [_row(tr("Файлы", "Files"), how, tr(f"папок сравнено {count}", f"folders compared {count}"),
+                           len(findings))], skipped
 
 
 # ============================== реестр ==============================
@@ -850,7 +964,7 @@ def load_hive(raw: rawdisk.RawReader, path: str) -> tuple[hive.Hive, int]:
     folder, name = os.path.split(path)
     names = {n.lower(): n for n in raw.listdir(folder)}
     if name.lower() not in names:
-        raise rawdisk.RawError(f"в MFT нет файла {path}")
+        raise rawdisk.RawError(tr(f"в MFT нет файла {path}", f"no file {path} in the MFT"))
     data = raw.read(os.path.join(folder, names[name.lower()]), HIVE_MAX)
     logs = [raw.read(os.path.join(folder, names[n]), HIVE_MAX) for n in (f"{name.lower()}.log1", f"{name.lower()}.log2")
             if n in names]
@@ -860,9 +974,11 @@ def load_hive(raw: rawdisk.RawReader, path: str) -> tuple[hive.Hive, int]:
 
 def _summary(h: hive.Hive, path: str) -> str:
     vals = h.values(path) or {}
-    text = ", ".join(f"{n or '(по умолчанию)'}={v}" if v is not None else (n or "(по умолчанию)") for n, v in vals.items())
+    default = tr("(по умолчанию)", "(default)")
+    text = ", ".join(f"{n or default}={v}" if v is not None else (n or default) for n, v in vals.items())
     subs = h.subkeys(path) or []
-    return (f"параметры: {text[:400]}" if text else "параметров нет") + (f"; подразделов: {len(subs)}" if subs else "")
+    return ((tr(f"параметры: {text[:400]}", f"values: {text[:400]}") if text else tr("параметров нет", "no values")) +
+            (tr(f"; подразделов: {len(subs)}", f"; subkeys: {len(subs)}") if subs else ""))
 
 
 def diff_hive(h: hive.Hive, api, root: str, targets) -> list[tuple[str, str | None, str, str]]:
@@ -910,10 +1026,12 @@ def hive_sources(reg) -> list[tuple[str, str, list]]:
 
 
 def check_registry(reg, admin: bool, outs: list, scanner):
-    how = "файлы кустов с диска (MFT + журналы) ↔ API реестра"
+    how = tr("файлы кустов с диска (MFT + журналы) ↔ API реестра", "hive files from disk (MFT + logs) ↔ registry API")
     if not admin:
-        return [], [_row("Реестр", how, "—", 0, NEED_ADMIN)], [
-            Skipped("реестр (cross-view)", "файлы кустов читаются с диска напрямую — только администратором")]
+        return [], [_row(tr("Реестр", "Registry"), how, "—", 0, TEXT["NEED_ADMIN"])], [
+            Skipped(tr("реестр (cross-view)", "registry (cross-view)"),
+                    tr("файлы кустов читаются с диска напрямую — только администратором",
+                       "hive files are read directly from disk, by an administrator only"))]
 
     def diff(path, root, keys):
         raw = rawdisk.RawReader()
@@ -932,39 +1050,48 @@ def check_registry(reg, admin: bool, outs: list, scanner):
                 again, applied = diff(path, root, keys)
                 found = [x for x in found if x in again]
         except (rawdisk.RawError, hive.HiveError, OSError, struct.error) as e:
-            skipped.append(Skipped(path, f"куст не прочитан с диска: {e}"))
+            skipped.append(Skipped(path, tr(f"куст не прочитан с диска: {e}", f"hive could not be read from disk: {e}")))
             continue
         keys_checked += 1
-        notes.append(f"{os.path.basename(path)}: записей журнала применено {applied}")
+        notes.append(tr(f"{os.path.basename(path)}: записей журнала применено {applied}",
+                        f"{os.path.basename(path)}: log records applied {applied}"))
         if len(found) > HIDDEN_MAX:
-            skipped.append(Skipped(path, f"расхождений слишком много ({len(found)}) — вероятнее, журнал куста применён "
-                                         "не полностью, чем столько спрятанных разделов; результат не учитывается"))
+            skipped.append(Skipped(path, tr(f"расхождений слишком много ({len(found)}) — вероятнее, журнал куста применён "
+                                            "не полностью, чем столько спрятанных разделов; результат не учитывается",
+                                            f"too many mismatches ({len(found)}): more likely the hive log was not fully "
+                                            "applied than so many hidden keys; the result is ignored")))
             continue
+        default = tr("(по умолчанию)", "(default)")
         for key, value, inside, command in found:
-            shown = key if value is None else f"{key}\\{value or '(по умолчанию)'}"
+            shown = key if value is None else f"{key}\\{value or default}"
             nul = "\0" in shown
             target = cmdline.parse(cmdline.expand(command)).target if command else ""
-            f = _finding(scanner, f"Скрытый {'раздел' if value is None else 'параметр'} реестра", shown.replace("\0", "\\0"),
+            f = _finding(scanner, tr(f"Скрытый {'раздел' if value is None else 'параметр'} реестра",
+                                     f"Hidden registry {'key' if value is None else 'value'}"), shown.replace("\0", "\\0"),
                          target if target and os.path.isfile(target) else "",
-                         [f"Раздел: {key}" + (f", параметр: {value or '(по умолчанию)'} = {inside[:300]}" if value is not None
-                                              else f" — {inside}")],
-                         [(80, ("имя содержит нулевой символ — обычные программы (regedit, reg.exe) не могут показать "
-                                "такой раздел, это известный приём скрытия; " if nul else "") +
-                           "есть в файле куста на диске, но не виден через API реестра — так руткиты прячут автозапуск "
-                           "(перехват NtEnumerateKey/NtEnumerateValueKey или фильтр реестра в ядре)")], outs)
+                         [tr(f"Раздел: {key}", f"Key: {key}") +
+                          (tr(f", параметр: {value or default} = {inside[:300]}", f", value: {value or default} = {inside[:300]}")
+                           if value is not None else f" — {inside}")],
+                         [(80, (tr("имя содержит нулевой символ — обычные программы (regedit, reg.exe) не могут показать "
+                                   "такой раздел, это известный приём скрытия; ",
+                                   "the name contains a null character: ordinary programs (regedit, reg.exe) cannot show "
+                                   "such a key, a known hiding trick; ") if nul else "") +
+                           tr("есть в файле куста на диске, но не виден через API реестра — так руткиты прячут автозапуск "
+                              "(перехват NtEnumerateKey/NtEnumerateValueKey или фильтр реестра в ядре)",
+                              "it is in the hive file on disk but not visible through the registry API: this is how "
+                              "rootkits hide autoruns (a hook on NtEnumerateKey/NtEnumerateValueKey or a registry filter "
+                              "in the kernel)"))], outs)
             if f:
                 findings.append(f)
-    row = _row("Реестр", how, f"кустов сравнено {keys_checked}" + (f" ({'; '.join(notes)})" if notes else ""),
-               len(findings))
+    row = _row(tr("Реестр", "Registry"), how,
+               tr(f"кустов сравнено {keys_checked}", f"hives compared {keys_checked}") +
+               (f" ({'; '.join(notes)})" if notes else ""), len(findings))
     return findings, [row], skipped
 
 
 # ============================== всё вместе ==============================
 
 # ============================== ядро (свой драйвер, этап 15) ==============================
-
-KERNEL_ROW = "Ядро (драйвер avkm)"
-
 
 def _signature_cache():
     """signature(путь) → trust.verify или None, с кэшем. Без лимита размера сканера: Electron-программы весят
@@ -989,10 +1116,12 @@ def check_kernel(scanner, reg, outs: list):
     try:
         handle = kernel.open_device()
     except PermissionError:
-        return [], [_row(KERNEL_ROW, "", "—", 0, NEED_ADMIN)], []
+        return [], [_row(TEXT["KERNEL_ROW"], "", "—", 0, TEXT["NEED_ADMIN"])], []
     if handle is None:
-        return [], [_row(KERNEL_ROW, "объекты драйверов, IRP, callbacks, процессы — данными из ядра", "—", 0,
-                         "не проверено: драйвер этапа 15 не загружен (необязательный, только для ВМ)")], []
+        return [], [_row(TEXT["KERNEL_ROW"], tr("объекты драйверов, IRP, callbacks, процессы — данными из ядра",
+                                                "driver objects, IRP, callbacks, processes, from kernel data"), "—", 0,
+                         tr("не проверено: драйвер этапа 15 не загружен (необязательный, только для ВМ)",
+                            "not checked: the stage 15 driver is not loaded (optional, VM only)"))], []
     try:
         mods, objs = kernel.modules(handle), kernel.driver_objects(handle)
         cbs, found = kernel.callbacks(handle)
@@ -1019,55 +1148,91 @@ def check_kernel(scanner, reg, outs: list):
     issues = kernel.driver_issues(objs, mm, legit)
     for i in issues:
         d = i["driver"]
-        forced, head = [], [f"Объект драйвера {d.name}: образ 0x{d.start:x}, {d.size} байт"]
+        forced, head = [], [tr(f"Объект драйвера {d.name}: образ 0x{d.start:x}, {d.size} байт",
+                               f"Driver object {d.name}: image 0x{d.start:x}, {d.size} bytes")]
         if i["hidden"]:
-            forced.append((80, "образа этого драйвера нет в списке модулей ядра — драйвер убрал себя из списка "
-                               "(DKOM) или загружен в обход загрузчика Windows: так прячутся руткиты ядра"))
+            forced.append((80, tr("образа этого драйвера нет в списке модулей ядра — драйвер убрал себя из списка "
+                                  "(DKOM) или загружен в обход загрузчика Windows: так прячутся руткиты ядра",
+                                  "this driver's image is not in the kernel module list: the driver removed itself from "
+                                  "the list (DKOM) or was loaded bypassing the Windows loader. Kernel rootkits hide this "
+                                  "way")))
         if i["outside"]:
-            forced.append((80, f"обработчики {', '.join('IRP_MJ_' + m for m in i['outside'])} ведут в память вне "
-                               f"любого модуля ядра — перехват IRP кодом без файла (загруженным вручную)"))
+            irp = ", ".join("IRP_MJ_" + m for m in i["outside"])
+            forced.append((80, tr(f"обработчики {irp} ведут в память вне "
+                                  f"любого модуля ядра — перехват IRP кодом без файла (загруженным вручную)",
+                                  f"handlers {irp} lead to memory outside any kernel module: an IRP hook by code with "
+                                  f"no file (loaded manually)")))
         for module, majors in i["foreign"].items():
-            forced.append((40, f"обработчики {', '.join('IRP_MJ_' + m for m in majors)} ведут в чужой модуль "
-                               f"{path(module)} без подписи Microsoft и не того же издателя — так перехватывают IRP "
-                               f"(бывает и у программ одного производителя с общей библиотекой)"))
+            irp = ", ".join("IRP_MJ_" + m for m in majors)
+            forced.append((40, tr(f"обработчики {irp} ведут в чужой модуль "
+                                  f"{path(module)} без подписи Microsoft и не того же издателя — так перехватывают IRP "
+                                  f"(бывает и у программ одного производителя с общей библиотекой)",
+                                  f"handlers {irp} lead to another module {path(module)} that is not signed by Microsoft "
+                                  f"or by the same publisher: this is how IRPs are hooked (it also happens with programs "
+                                  f"of one vendor sharing a library)")))
         name = d.name.rsplit("\\", 1)[-1]
         file = (services.get(name.lower(), "") if i["hidden"] else
                 path(next(iter(i["foreign"]))) if i["foreign"] and not i["outside"] else "")
-        title = ("Скрытый драйвер " if i["hidden"] else "Перехват IRP драйвера ") + name
+        title = (tr("Скрытый драйвер ", "Hidden driver ") if i["hidden"] else
+                 tr("Перехват IRP драйвера ", "IRP hook in driver ")) + name
         findings.append(_finding(scanner, title, d.name, file, head, forced, outs))
     outside, unread = kernel.callback_issues(cbs, mm)
     for c in outside:
+        kind = kernel.CB_NAME[c.kind].split(" (")[0]
         findings.append(_finding(
-            scanner, f"Callback ядра вне модулей (уведомление о {kernel.CB_RU[c.kind].split(' (')[0]})",
-            f"callback 0x{c.function:x}", "", [f"Запись {c.index} в массиве ядра, код по адресу 0x{c.function:x}"],
-            [(80, f"ядро вызывает этот код при {kernel.CB_RU[c.kind]}, но он не принадлежит ни одному модулю ядра — "
-                  f"так подписываются на события драйверы, загруженные вручную (kdmapper) или скрывшие себя")], outs))
+            scanner, tr(f"Callback ядра вне модулей (уведомление о {kind})",
+                        f"Kernel callback outside modules (notification of {kind})"),
+            f"callback 0x{c.function:x}", "", [tr(f"Запись {c.index} в массиве ядра, код по адресу 0x{c.function:x}",
+                                                  f"Entry {c.index} in the kernel array, code at address 0x{c.function:x}")],
+            [(80, tr(f"ядро вызывает этот код при {kernel.CB_NAME[c.kind]}, но он не принадлежит ни одному модулю ядра — "
+                     f"так подписываются на события драйверы, загруженные вручную (kdmapper) или скрывшие себя",
+                     f"the kernel calls this code on {kernel.CB_NAME[c.kind]}, but it does not belong to any kernel "
+                     f"module: this is how drivers that were loaded manually (kdmapper) or hid themselves subscribe to "
+                     f"events"))], outs))
     if unread:
-        skipped.append(Skipped(f"callbacks ядра: {unread}", "блок не прочитан (страница выгружена из памяти или "
-                                                           "callback только что снят) — не проверено"))
-    missing = [kernel.CB_RU[k].split(" (")[0] for k in kernel.CB_RU if k not in found]
+        skipped.append(Skipped(tr(f"callbacks ядра: {unread}", f"kernel callbacks: {unread}"),
+                               tr("блок не прочитан (страница выгружена из памяти или callback только что снят) — "
+                                  "не проверено",
+                                  "block not read (the page is paged out of memory or the callback was just removed), "
+                                  "not checked")))
+    missing = [kernel.CB_NAME[k].split(" (")[0] for k in kernel.CB_NAME if k not in found]
     if missing:
-        skipped.append(Skipped("callbacks ядра: " + ", ".join(missing),
-                               "массив не найден на этой сборке Windows (структура ядра не документирована) — "
-                               "не проверено"))
+        skipped.append(Skipped(tr("callbacks ядра: ", "kernel callbacks: ") + ", ".join(missing),
+                               tr("массив не найден на этой сборке Windows (структура ядра не документирована) — "
+                                  "не проверено",
+                                  "array not found on this Windows build (the kernel structure is undocumented), "
+                                  "not checked")))
     for p in hidden:
         exe = drivers.win32_path(p.image) if p.image else ""
         findings.append(_finding(
-            scanner, f"Скрытый процесс {os.path.basename(exe) or '?'} (PID {p.pid}) — виден только ядру",
-            exe or f"PID {p.pid}", exe, [f"PID {p.pid}: находится в ядре перебором PID, а в списке процессов его нет"],
-            [(80, "процесс работает, но его нет в списке процессов Windows — его прячет руткит (перехват "
-                  "NtQuerySystemInformation или отцепление от списка ядра)")], outs))
-    per_kind = {k: sum(1 for c in cbs if c.kind == k) for k in kernel.CB_RU}
-    rows = [_row("Ядро: объекты драйверов", "\\Driver и \\FileSystem ↔ модули ядра; обработчики IRP ↔ образы",
-                 f"драйверов {len(objs)}, модулей {len(mods)}", len(issues),
-                 f"скрытых {sum(i['hidden'] for i in issues)}, с перехватом IRP "
-                 f"{sum(bool(i['outside'] or i['foreign']) for i in issues)}" if issues else ""),
-            _row("Ядро: callbacks", "массивы уведомлений ядра ↔ модули ядра",
-                 f"процессы {per_kind[1]}, потоки {per_kind[2]}, образы {per_kind[3]}", len(outside),
-                 f"вне модулей: {len(outside)}" if outside else
-                 ("массив не найден: " + ", ".join(missing)) if missing else ""),
-            _row("Ядро: процессы", "перебор PID в ядре ↔ список процессов",
-                 f"процессов {sum(not p.exited for p in kprocs)}", len(hidden))]
+            scanner, tr(f"Скрытый процесс {os.path.basename(exe) or '?'} (PID {p.pid}) — виден только ядру",
+                        f"Hidden process {os.path.basename(exe) or '?'} (PID {p.pid}), visible only to the kernel"),
+            exe or f"PID {p.pid}", exe, [tr(f"PID {p.pid}: находится в ядре перебором PID, а в списке процессов его нет",
+                                            f"PID {p.pid}: found in the kernel by trying PIDs, but not in the process "
+                                            f"list")],
+            [(80, tr("процесс работает, но его нет в списке процессов Windows — его прячет руткит (перехват "
+                     "NtQuerySystemInformation или отцепление от списка ядра)",
+                     "the process is running but is not in the Windows process list: it is hidden by a rootkit (a hook "
+                     "on NtQuerySystemInformation or unlinking from the kernel list)"))], outs))
+    per_kind = {k: sum(1 for c in cbs if c.kind == k) for k in kernel.CB_NAME}
+    n_hidden, n_irp = sum(i["hidden"] for i in issues), sum(bool(i["outside"] or i["foreign"]) for i in issues)
+    rows = [_row(tr("Ядро: объекты драйверов", "Kernel: driver objects"),
+                 tr("\\Driver и \\FileSystem ↔ модули ядра; обработчики IRP ↔ образы",
+                    "\\Driver and \\FileSystem ↔ kernel modules; IRP handlers ↔ images"),
+                 tr(f"драйверов {len(objs)}, модулей {len(mods)}", f"drivers {len(objs)}, modules {len(mods)}"),
+                 len(issues),
+                 tr(f"скрытых {n_hidden}, с перехватом IRP {n_irp}", f"hidden {n_hidden}, with IRP hooks {n_irp}")
+                 if issues else ""),
+            _row(tr("Ядро: callbacks", "Kernel: callbacks"),
+                 tr("массивы уведомлений ядра ↔ модули ядра", "kernel notification arrays ↔ kernel modules"),
+                 tr(f"процессы {per_kind[1]}, потоки {per_kind[2]}, образы {per_kind[3]}",
+                    f"processes {per_kind[1]}, threads {per_kind[2]}, images {per_kind[3]}"), len(outside),
+                 tr(f"вне модулей: {len(outside)}", f"outside modules: {len(outside)}") if outside else
+                 (tr("массив не найден: ", "array not found: ") + ", ".join(missing)) if missing else ""),
+            _row(tr("Ядро: процессы", "Kernel: processes"),
+                 tr("перебор PID в ядре ↔ список процессов", "trying PIDs in the kernel ↔ process list"),
+                 tr(f"процессов {sum(not p.exited for p in kprocs)}", f"processes {sum(not p.exited for p in kprocs)}"),
+                 len(hidden))]
     return [f for f in findings if f], rows, skipped
 
 
@@ -1081,21 +1246,22 @@ def scan(db, yara_engine, *, max_size: int, workers: int, use_cache: bool = True
     scanner = files.FileScanner(db, yara_engine, quick_filter=False, max_size=max_size, use_cache=use_cache,
                                 dedup_links=False)
     outs, rows, hooks = [], [], []
-    parts = [("Процессы", lambda: check_processes(scanner, admin, outs)),
-             ("Перехваты функций", lambda: check_memory(scanner, workers, admin, outs)),
-             ("Службы", lambda: check_services(scanner, reg, admin, outs)),
-             ("Задачи планировщика", lambda: check_tasks(reg, admin, outs, scanner)),
-             ("Файлы", lambda: check_files(reg, admin, outs, scanner)),
-             ("Реестр", lambda: check_registry(reg, admin, outs, scanner)),
-             ("Ядро (драйвер)", lambda: check_kernel(scanner, reg, outs))]
+    parts = [(tr("Процессы", "Processes"), lambda: check_processes(scanner, admin, outs)),
+             (tr("Перехваты функций", "Function hooks"), lambda: check_memory(scanner, workers, admin, outs)),
+             (tr("Службы", "Services"), lambda: check_services(scanner, reg, admin, outs)),
+             (tr("Задачи планировщика", "Scheduled tasks"), lambda: check_tasks(reg, admin, outs, scanner)),
+             (tr("Файлы", "Files"), lambda: check_files(reg, admin, outs, scanner)),
+             (tr("Реестр", "Registry"), lambda: check_registry(reg, admin, outs, scanner)),
+             (tr("Ядро (драйвер)", "Kernel (driver)"), lambda: check_kernel(scanner, reg, outs))]
     for name, part in parts:
         t0 = time.monotonic()
         try:
             got = part()
         except Exception as e:
             log.exception("Cross-view: ошибка в части «%s»", name)
-            rows.append(_row(name, "", "—", 0, f"ошибка: {type(e).__name__}: {e}"))
-            result.skipped.append(Skipped(f"cross-view: {name}", f"проверка прервалась с ошибкой: {e} (см. журнал)"))
+            rows.append(_row(name, "", "—", 0, tr(f"ошибка: {type(e).__name__}: {e}", f"error: {type(e).__name__}: {e}")))
+            result.skipped.append(Skipped(f"cross-view: {name}", tr(f"проверка прервалась с ошибкой: {e} (см. журнал)",
+                                                                    f"the scan stopped with an error: {e} (see the log)")))
             continue
         findings, part_rows, skipped = got[:3]
         if len(got) > 3:
@@ -1108,11 +1274,12 @@ def scan(db, yara_engine, *, max_size: int, workers: int, use_cache: bool = True
         if out.skipped:
             result.skipped.append(out.skipped)
     db.cache_put_many([out.cache for out in outs if out.cache])
-    result.skipped += [Skipped(p, "раздел реестра не прочитан (нет доступа)") for p in dict.fromkeys(reg.denied)]
+    result.skipped += [Skipped(p, tr("раздел реестра не прочитан (нет доступа)", "registry key could not be read (no access)"))
+                       for p in dict.fromkeys(reg.denied)]
     result.inventory["crossview"] = rows
     result.inventory["hooks"] = hooks
     result.finished = datetime.now()
     result.stats = {"crossview_hidden": sum(r["hidden"] for r in rows),
-                    "hooks_legit": sum(1 for h in hooks if h["verdict"] == "законный"),
+                    "hooks_legit": sum(1 for h in hooks if h["verdict"] in VERDICT.pairs()["legit"]),
                     "findings": len(result.findings), "skipped": len(result.skipped)}
     return result

@@ -11,6 +11,8 @@ import os
 import re
 from dataclasses import dataclass, field
 
+from .i18n import Texts, tr
+
 # Пути системы, которую проверяем. Обычно это работающая Windows; в офлайн-режиме (use_target) — другая
 # установка Windows, чей системный диск подключён папкой ROOT (флешка WinPE, диск другого компьютера).
 # ponytail: состояние модуля — одна цель на процесс (avscan offline); тесты возвращают use_live()
@@ -72,30 +74,52 @@ SCRIPT_EXT = frozenset({".ps1", ".vbs", ".vbe", ".js", ".jse", ".wsf", ".bat", "
 # речь о том, ЧТО запускается, а не о файле. Слабые признаки обычны у инструментов разработчика и установщиков
 # (Claude Code, VS Code, npm): в команде, которую запустила подписанная программа, они не считаются
 # (processes.trusted_launcher). Сильные — загрузка, -EncodedCommand, certutil, mshta… — считаются всегда.
+# Объяснения — в REASON по ключу правила (на текущем языке).
+REASON = Texts({
+    "encoded": ("PowerShell с закодированной командой (-EncodedCommand) — так прячут содержимое",
+                "PowerShell with an encoded command (-EncodedCommand), a way to hide what it does"),
+    "download": ("команда скачивает данные из интернета", "the command downloads data from the internet"),
+    "iex": ("строка выполняется как код (Invoke-Expression)", "a string is run as code (Invoke-Expression)"),
+    "base64": ("в команде декодируется base64", "the command decodes base64"),
+    "hidden": ("окно PowerShell скрыто", "the PowerShell window is hidden"),
+    "bypass": ("отключена политика выполнения PowerShell", "the PowerShell execution policy is turned off"),
+    "url": ("в команде — адрес в интернете (загрузка при запуске)",
+            "the command contains an internet address (download at launch)"),
+    "script": ("скрипт записан прямо в командной строке (javascript:/vbscript:)",
+               "a script is written right in the command line (javascript:/vbscript:)"),
+    "squiblydoo": ("regsvr32 загружает скриптлет — техника Squiblydoo, обход контроля приложений",
+                   "regsvr32 loads a scriptlet: the Squiblydoo technique, a way around application control"),
+    "mshtml": ("rundll32 выполняет HTML-приложение (скрипт) через mshtml",
+               "rundll32 runs an HTML application (a script) through mshtml"),
+    "certutil": ("certutil скачивает или декодирует файл — частый приём загрузчиков",
+                 "certutil downloads or decodes a file, a common downloader trick"),
+    "bitsadmin": ("bitsadmin скачивает файл", "bitsadmin downloads a file"),
+    "headless": ("conhost --headless — запуск без окна", "conhost --headless: runs without a window"),
+    # Раскодированная команда оценивается по содержимому (правила ниже применяются и к нему) — сама кодировка тогда
+    # слабый признак: так передают скрипты Claude Code, VS Code и установщики. Не раскодированная — сильный.
+    "encoded_read": ("PowerShell с закодированной командой (-EncodedCommand); раскодирована, содержимое проверено",
+                     "PowerShell with an encoded command (-EncodedCommand); decoded, contents checked"),
+})
 RULES = [
-    (r"(^|\s)-(e|ec|en|enc|enco|encodedcommand)\s+[a-z0-9+/=]{16,}", 40,
-     "PowerShell с закодированной командой (-EncodedCommand) — так прячут содержимое"),
+    (r"(^|\s)-(e|ec|en|enc|enco|encodedcommand)\s+[a-z0-9+/=]{16,}", 40, "encoded"),
     (r"downloadstring|downloadfile|downloaddata|invoke-webrequest|\biwr\b|invoke-restmethod|\birm\b|net\.webclient"
-     r"|start-bitstransfer|\bwget\b|\bcurl\b", 35, "команда скачивает данные из интернета"),
-    (r"\biex\b|invoke-expression", 30, "строка выполняется как код (Invoke-Expression)", True),
-    (r"frombase64string", 20, "в команде декодируется base64", True),
-    (r"(^|\s)-w(i|in|ind|indo|indow|indows|indowst|indowsty|indowstyl|indowstyle)?\s+(hidden|1)\b", 15,
-     "окно PowerShell скрыто", True),
-    (r"(^|\s)-(ep|exec|executionpolicy)\s+bypass", 10, "отключена политика выполнения PowerShell", True),
-    (r"https?://|\\\\[^\\\s]+@ssl\\|\\\\[^\\\s]+\\davwwwroot", 25, "в команде — адрес в интернете (загрузка при запуске)"),
-    (r"javascript:|vbscript:", 50, "скрипт записан прямо в командной строке (javascript:/vbscript:)"),
-    (r"scrobj\.dll|/i:\s*https?:", 50, "regsvr32 загружает скриптлет — техника Squiblydoo, обход контроля приложений"),
-    (r"mshtml,\s*#?runhtmlapplication", 50, "rundll32 выполняет HTML-приложение (скрипт) через mshtml"),
-    (r"certutil[^|&]*(-urlcache|-decode|-decodehex)", 40, "certutil скачивает или декодирует файл — частый приём загрузчиков"),
-    (r"bitsadmin[^|&]*/(transfer|addfile)", 30, "bitsadmin скачивает файл"),
-    (r"--headless", 20, "conhost --headless — запуск без окна", True),      # так же работают терминалы VS Code
+     r"|start-bitstransfer|\bwget\b|\bcurl\b", 35, "download"),
+    (r"\biex\b|invoke-expression", 30, "iex", True),
+    (r"frombase64string", 20, "base64", True),
+    (r"(^|\s)-w(i|in|ind|indo|indow|indows|indowst|indowsty|indowstyl|indowstyle)?\s+(hidden|1)\b", 15, "hidden", True),
+    (r"(^|\s)-(ep|exec|executionpolicy)\s+bypass", 10, "bypass", True),
+    (r"https?://|\\\\[^\\\s]+@ssl\\|\\\\[^\\\s]+\\davwwwroot", 25, "url"),
+    (r"javascript:|vbscript:", 50, "script"),
+    (r"scrobj\.dll|/i:\s*https?:", 50, "squiblydoo"),
+    (r"mshtml,\s*#?runhtmlapplication", 50, "mshtml"),
+    (r"certutil[^|&]*(-urlcache|-decode|-decodehex)", 40, "certutil"),
+    (r"bitsadmin[^|&]*/(transfer|addfile)", 30, "bitsadmin"),
+    (r"--headless", 20, "headless", True),      # так же работают терминалы VS Code
 ]
-ENCODED = RULES[0][2]
-# Раскодированная команда оценивается по содержимому (правила выше применяются и к нему) — сама кодировка тогда
-# слабый признак: так передают скрипты Claude Code, VS Code и установщики. Не раскодированная — сильный.
-ENCODED_READ = "PowerShell с закодированной командой (-EncodedCommand); раскодирована, содержимое проверено"
-WEAK = frozenset([t for _, _, t, *weak in RULES if weak] + [ENCODED_READ])
-RULES = [(re.compile(r, re.I), p, t) for r, p, t, *_ in RULES]
+# Тексты слабых признаков на обоих языках: processes сравнивает с ними объяснения из parse() (t in WEAK)
+WEAK = frozenset(text for k in [k for _, _, k, *weak in RULES if weak] + ["encoded_read"]
+                 for text in REASON.pairs()[k])
+RULES = [(re.compile(r, re.I), p, k) for r, p, k, *_ in RULES]
 
 kernel32 = ctypes.WinDLL("kernel32", use_last_error=True)
 kernel32.ExpandEnvironmentStringsW.argtypes = [ctypes.c_wchar_p, ctypes.c_wchar_p, ctypes.c_uint]
@@ -240,15 +264,18 @@ def parse(cmd: str, profile: str = "", depth: int = 0) -> Parsed:
                 p.target = inner.target
 
     if name in LOLBINS_NET and re.search(r'https?://|(^|\s|")\\\\[^\\]', args):   # URL или UNC \\сервер\
-        p.rules.append((50, f"{name} загружает и выполняет код по сети (адрес в аргументах) — системная программа "
-                            "используется как загрузчик"))
+        p.rules.append((50, tr(f"{name} загружает и выполняет код по сети (адрес в аргументах) — системная программа "
+                               "используется как загрузчик",
+                               f"{name} downloads and runs code over the network (address in the arguments): a system "
+                               "program is used as a downloader")))
     seen = {r for _, r in p.rules}
     p.rules += [r for r in text_rules(text, p.decoded) if r[1] not in seen]
     if p.decoded and sum(" " <= c <= "~" or c in "\r\n\t" for c in p.decoded) >= 0.9 * len(p.decoded):
-        p.rules = [(pts, ENCODED_READ if r == ENCODED else r) for pts, r in p.rules]    # текст скрипта, не мусор
+        encoded = REASON.pairs()["encoded"]                                             # текст скрипта, не мусор
+        p.rules = [(pts, REASON["encoded_read"] if r in encoded else r) for pts, r in p.rules]
     return p
 
 
 def text_rules(*texts: str) -> list[tuple[int, str]]:
     """Признаки RULES в тексте команды/скрипта (каждое правило — не больше одного раза)."""
-    return [(points, reason) for rx, points, reason in RULES if any(t and rx.search(t) for t in texts)]
+    return [(points, REASON[key]) for rx, points, key in RULES if any(t and rx.search(t) for t in texts)]

@@ -15,6 +15,7 @@ from dataclasses import dataclass
 from pathlib import Path
 
 from . import versions
+from .i18n import tr
 from .updater import USER_AGENT, UpdateError, _opener
 
 ROOT_FILE = Path(__file__).with_name("update_root.json")
@@ -80,12 +81,14 @@ class Release:
 def _release(man, version: str, mirror: str) -> Release:
     """Манифест подписан (TUF), но его поля всё равно проверяются: по ним пишутся файлы от SYSTEM."""
     if not isinstance(man, dict) or man.get("version") != version:
-        raise UpdateError(f"манифест выпуска {version} — не той версии")
+        raise UpdateError(tr(f"манифест выпуска {version} — не той версии",
+                             f"the release manifest {version} is for a different version"))
     files = man.get("files")
     if not isinstance(files, dict) or not files:
-        raise UpdateError("в манифесте выпуска нет файлов")
+        raise UpdateError(tr("в манифесте выпуска нет файлов", "the release manifest has no files"))
     if len({k.lower() for k in files}) != len(files):
-        raise UpdateError("в манифесте выпуска файлы, различающиеся только регистром")
+        raise UpdateError(tr("в манифесте выпуска файлы, различающиеся только регистром",
+                             "the release manifest has files that differ only in letter case"))
     for rel, m in files.items():
         try:
             versions.safe_rel(rel)
@@ -93,16 +96,17 @@ def _release(man, version: str, mirror: str) -> Release:
             raise UpdateError(str(e)) from None
         if not (isinstance(m, dict) and isinstance(m.get("sha256"), str) and _SHA256.fullmatch(m["sha256"])
                 and type(m.get("size")) is int and 0 <= m["size"] <= MAX_FILE):
-            raise UpdateError(f"в манифесте выпуска неверная запись файла {rel}")
+            raise UpdateError(tr(f"в манифесте выпуска неверная запись файла {rel}",
+                                 f"the release manifest has an invalid file entry {rel}"))
     for exe in ("avscan.exe", "avgui.exe"):
         if exe not in files:
-            raise UpdateError(f"в выпуске нет {exe}")
+            raise UpdateError(tr(f"в выпуске нет {exe}", f"the release has no {exe}"))
     min_version, notes = man.get("min_version"), man.get("notes", "")
     try:
         if min_version is not None:
             versions.parse(min_version)
     except ValueError as e:
-        raise UpdateError(f"манифест выпуска: {e}") from None
+        raise UpdateError(tr(f"манифест выпуска: {e}", f"release manifest: {e}")) from None
     return Release(version, notes[:20000] if isinstance(notes, str) else "", str(man.get("date", ""))[:20],
                    min_version, files, mirror)
 
@@ -120,7 +124,7 @@ def _check(mirror: str, metadata_dir: Path, channel: str, root: bytes) -> Releas
             if info is None:
                 return None
             if info.length > MAX_JSON:
-                raise UpdateError(f"{path}: слишком большой")
+                raise UpdateError(tr(f"{path}: слишком большой", f"{path}: too large"))
             return json.loads(Path(up.download_target(info)).read_bytes())
 
         found = []
@@ -131,11 +135,11 @@ def _check(mirror: str, metadata_dir: Path, channel: str, root: bytes) -> Releas
                 versions.parse(v)
                 found.append(v)
         if not found:
-            raise UpdateError("в канале обновлений ещё нет выпусков")
+            raise UpdateError(tr("в канале обновлений ещё нет выпусков", "there are no releases in the update channel yet"))
         version = max(found, key=versions.parse)
         man = target(f"releases/{version}.json")
         if man is None:
-            raise UpdateError(f"нет манифеста выпуска {version}")
+            raise UpdateError(tr(f"нет манифеста выпуска {version}", f"no release manifest for {version}"))
         return _release(man, version, mirror)
 
 
@@ -145,14 +149,16 @@ def check(metadata_dir: Path, channel: str = "stable", mirror_list: list[str] | 
     try:
         root = ROOT_FILE.read_bytes()
     except OSError:
-        raise UpdateError("обновления программы не настроены (нет update_root.json)") from None
+        raise UpdateError(tr("обновления программы не настроены (нет update_root.json)",
+                             "program updates are not set up (no update_root.json)")) from None
     errors = []
     for m in mirrors() if mirror_list is None else mirror_list:
         try:
             return _check(m, metadata_dir, channel, root)
         except Exception as e:      # tuf, сеть, JSON, проверка манифеста — следующее зеркало
             errors.append(f"{urllib.parse.urlsplit(m).netloc}: {e or type(e).__name__}")
-    raise UpdateError("обновления не проверены — " + "; ".join(errors) if errors else "нет зеркал обновлений")
+    raise UpdateError(tr("обновления не проверены — ", "could not check for updates — ") + "; ".join(errors) if errors
+                      else tr("нет зеркал обновлений", "no update mirrors"))
 
 
 def _get(url: str, out: Path, size: int, sha: str) -> None:
@@ -164,17 +170,20 @@ def _get(url: str, out: Path, size: int, sha: str) -> None:
             while b := resp.read(1 << 20):
                 n += len(b)
                 if n > size:
-                    raise UpdateError(f"файл {sha[:12]}… больше, чем записано в манифесте")
+                    raise UpdateError(tr(f"файл {sha[:12]}… больше, чем записано в манифесте",
+                                         f"file {sha[:12]}… is larger than the manifest says"))
                 h.update(b)
                 f.write(b)
         if n != size or h.hexdigest() != sha:
-            raise UpdateError(f"файл {sha[:12]}…: не совпал SHA-256 — повреждён или подменён")
+            raise UpdateError(tr(f"файл {sha[:12]}…: не совпал SHA-256 — повреждён или подменён",
+                                 f"file {sha[:12]}…: SHA-256 does not match — damaged or tampered with"))
     except urllib.error.HTTPError as e:
         part.unlink(missing_ok=True)
-        raise UpdateError(f"файл {sha[:12]}…: HTTP {e.code}") from None
+        raise UpdateError(tr(f"файл {sha[:12]}…: HTTP {e.code}", f"file {sha[:12]}…: HTTP {e.code}")) from None
     except (urllib.error.URLError, OSError) as e:
         part.unlink(missing_ok=True)
-        raise UpdateError(f"файл {sha[:12]}… не скачан: {getattr(e, 'reason', e)}") from None
+        why = getattr(e, 'reason', e)
+        raise UpdateError(tr(f"файл {sha[:12]}… не скачан: {why}", f"file {sha[:12]}… not downloaded: {why}")) from None
     except BaseException:
         part.unlink(missing_ok=True)
         raise

@@ -24,6 +24,7 @@ import win32file
 import win32service
 
 from . import drivers, winapi
+from .i18n import Texts, tr
 
 DEVICE = r"\\.\AvKm"
 SERVICE = "avkm"
@@ -34,8 +35,9 @@ DRIVER = struct.Struct("<192s4Q2I28Q")        # AVKM_DRIVER
 CALLBACK = struct.Struct("<IIQ")              # AVKM_CALLBACK
 PROCESS = struct.Struct("<IIq520s")           # AVKM_PROCESS
 CB_PROCESS, CB_THREAD, CB_IMAGE = 1, 2, 3
-CB_RU = {CB_PROCESS: "запуске и завершении процессов", CB_THREAD: "создании потоков",
-         CB_IMAGE: "загрузке образов (EXE, DLL, драйверов)"}
+CB_NAME = Texts({CB_PROCESS: ("запуске и завершении процессов", "process start and exit"),
+                 CB_THREAD: ("создании потоков", "thread creation"),
+                 CB_IMAGE: ("загрузке образов (EXE, DLL, драйверов)", "image loading (EXE, DLL, drivers)")})
 PROC_EXITED = 1
 MAJORS = ("CREATE", "CREATE_NAMED_PIPE", "CLOSE", "READ", "WRITE", "QUERY_INFORMATION", "SET_INFORMATION",
           "QUERY_EA", "SET_EA", "FLUSH_BUFFERS", "QUERY_VOLUME_INFORMATION", "SET_VOLUME_INFORMATION",
@@ -43,13 +45,18 @@ MAJORS = ("CREATE", "CREATE_NAMED_PIPE", "CLOSE", "READ", "WRITE", "QUERY_INFORM
           "LOCK_CONTROL", "CLEANUP", "CREATE_MAILSLOT", "QUERY_SECURITY", "SET_SECURITY", "POWER", "SYSTEM_CONTROL",
           "DEVICE_CHANGE", "QUERY_QUOTA", "SET_QUOTA", "PNP")
 VM_MARKERS = ("virtual machine", "vmware", "virtualbox", "innotek", "qemu", "kvm", "xen", "parallels", "bochs", "bhyve")
-START_ERRORS = {
-    577: "Windows не принял подпись драйвера (ERROR_INVALID_IMAGE_HASH). Проверьте: тестовый режим включён "
-         "(bcdedit /set testsigning on) и ВМ перезагружена, Secure Boot в настройках ВМ выключен. Если всё так — "
-         "импортируйте avkm-test.cer (лежит рядом с avkm.sys) в «Доверенные корневые центры» и «Доверенные "
-         "издатели» локального компьютера ВМ",
-    1275: "драйвер заблокирован политикой Windows (список блокировки драйверов, WDAC или «Целостность памяти»)",
-}
+START_ERRORS = Texts({
+    577: ("Windows не принял подпись драйвера (ERROR_INVALID_IMAGE_HASH). Проверьте: тестовый режим включён "
+          "(bcdedit /set testsigning on) и ВМ перезагружена, Secure Boot в настройках ВМ выключен. Если всё так — "
+          "импортируйте avkm-test.cer (лежит рядом с avkm.sys) в «Доверенные корневые центры» и «Доверенные "
+          "издатели» локального компьютера ВМ",
+          "Windows did not accept the driver signature (ERROR_INVALID_IMAGE_HASH). Check that test signing mode is on "
+          "(bcdedit /set testsigning on) and the VM has been restarted, and that Secure Boot is off in the VM "
+          "settings. If all of that is so, import avkm-test.cer (next to avkm.sys) into \"Trusted Root "
+          "Certification Authorities\" and \"Trusted Publishers\" of the VM's local computer"),
+    1275: ("драйвер заблокирован политикой Windows (список блокировки драйверов, WDAC или «Целостность памяти»)",
+           'the driver is blocked by Windows policy (driver blocklist, WDAC or "Memory integrity")'),
+})
 
 
 def ioctl(n: int) -> int:
@@ -103,8 +110,10 @@ def parse(raw: bytes, rec: struct.Struct) -> tuple[list[tuple], int, int]:
     """Ответ IOCTL → (записи, всего у драйвера, флаги)."""
     version, count, total, flags = HEADER.unpack_from(raw)
     if version != VERSION:
-        raise RuntimeError(f"драйвер отвечает по протоколу {version}, а программа ждёт {VERSION} — "
-                           f"пересоберите драйвер (driver\\build.ps1) из этой же версии программы")
+        raise RuntimeError(tr(f"драйвер отвечает по протоколу {version}, а программа ждёт {VERSION} — "
+                              f"пересоберите драйвер (driver\\build.ps1) из этой же версии программы",
+                              f"the driver speaks protocol {version}, but the program expects {VERSION}. "
+                              f"Rebuild the driver (driver\\build.ps1) from this same program version"))
     count = min(count, (len(raw) - HEADER.size) // rec.size)
     return [rec.unpack_from(raw, HEADER.size + i * rec.size) for i in range(count)], total, flags
 
@@ -133,8 +142,10 @@ def open_device():
         if e.winerror in (2, 3):
             return None
         if e.winerror == 5:
-            raise PermissionError("устройство драйвера открывают только администраторы") from None
-        raise OSError(f"драйвер не открылся: {e.strerror} (код {e.winerror})") from None
+            raise PermissionError(tr("устройство драйвера открывают только администраторы",
+                                     "only administrators can open the driver device")) from None
+        raise OSError(tr(f"драйвер не открылся: {e.strerror} (код {e.winerror})",
+                         f"the driver could not be opened: {e.strerror} (code {e.winerror})")) from None
 
 
 def query(handle, code: int, rec: struct.Struct) -> tuple[list[tuple], int]:
@@ -159,7 +170,7 @@ def driver_objects(handle) -> list[DriverObject]:
 def callbacks(handle) -> tuple[list[Callback], set[int]]:
     """(callbacks, виды, массивы которых драйвер нашёл)."""
     recs, flags = query(handle, IOCTL_CALLBACKS, CALLBACK)
-    return to_callbacks(recs), {k for k in CB_RU if flags & (1 << k)}
+    return to_callbacks(recs), {k for k in CB_NAME if flags & (1 << k)}
 
 
 def processes(handle) -> list[KProcess]:
@@ -287,29 +298,36 @@ def _delete_service() -> bool:
 def load(path: str) -> list[str]:
     """Загрузить драйвер. Отказ (PermissionError/RuntimeError/FileNotFoundError) — до любых изменений в системе."""
     if not winapi.is_admin():
-        raise PermissionError("загрузка драйвера — только от имени администратора")
+        raise PermissionError(tr("загрузка драйвера — только от имени администратора",
+                                 "the driver can only be loaded as administrator"))
     if not in_vm():
         maker, model = machine()
-        raise RuntimeError(f"драйвер загружается только в виртуальной машине, а это «{maker} {model}». "
-                           f"Код ядра без подписи Microsoft и с ошибкой — это синий экран; проверяйте в ВМ")
+        raise RuntimeError(tr(f"драйвер загружается только в виртуальной машине, а это «{maker} {model}». "
+                              f"Код ядра без подписи Microsoft и с ошибкой — это синий экран; проверяйте в ВМ",
+                              f'the driver is loaded only in a virtual machine, and this is "{maker} {model}". '
+                              f"Kernel code not signed by Microsoft that has a bug means a blue screen; test in a VM"))
     ci = drivers.code_integrity()
     if ci is not None and not ci & drivers.CI_TESTSIGN:
-        raise RuntimeError("не включён тестовый режим подписи: в ВМ выключите Secure Boot (настройки ВМ → "
-                           "Безопасность), выполните bcdedit /set testsigning on от администратора и перезагрузите ВМ")
+        raise RuntimeError(tr("не включён тестовый режим подписи: в ВМ выключите Secure Boot (настройки ВМ → "
+                              "Безопасность), выполните bcdedit /set testsigning on от администратора и перезагрузите ВМ",
+                              "test signing mode is off: in the VM turn off Secure Boot (VM settings → Security), run "
+                              "bcdedit /set testsigning on as administrator and restart the VM"))
     src = Path(path)
     if not src.is_file():
-        raise FileNotFoundError(f"нет файла {src}")
+        raise FileNotFoundError(tr(f"нет файла {src}", f"file not found: {src}"))
     try:
         native = pefile.PE(str(src), fast_load=True).OPTIONAL_HEADER.Subsystem == 1
     except pefile.PEFormatError:
         native = False
     if not native:
-        raise RuntimeError(f"{src} — не драйвер ядра (у PE-файла не подсистема native)")
+        raise RuntimeError(tr(f"{src} — не драйвер ядра (у PE-файла не подсистема native)",
+                              f"{src} is not a kernel driver (the PE file's subsystem is not native)"))
     if service_state() == win32service.SERVICE_RUNNING:
-        raise RuntimeError("драйвер уже загружен — сначала avscan driver unload")
+        raise RuntimeError(tr("драйвер уже загружен — сначала avscan driver unload",
+                              "the driver is already loaded, run avscan driver unload first"))
     dst = installed_path()
     shutil.copyfile(src, dst)
-    lines = [f"Файл скопирован в {dst}"]
+    lines = [tr(f"Файл скопирован в {dst}", f"File copied to {dst}")]
     scm = _scm()
     try:
         try:
@@ -321,16 +339,19 @@ def load(path: str) -> list[str]:
                                            win32service.SERVICE_ALL_ACCESS, win32service.SERVICE_KERNEL_DRIVER,
                                            win32service.SERVICE_DEMAND_START, win32service.SERVICE_ERROR_NORMAL,
                                            r"System32\drivers\avkm.sys", None, 0, None, None, None)
-            lines.append(f"Создана служба драйвера «{SERVICE}» (запуск вручную — после перезагрузки не загрузится)")
+            lines.append(tr(f"Создана служба драйвера «{SERVICE}» (запуск вручную — после перезагрузки не загрузится)",
+                            f'Driver service "{SERVICE}" created (manual start, it will not load after a restart)'))
         try:
             win32service.StartService(h, None)
         except pywintypes.error as e:
-            why = START_ERRORS.get(e.winerror, f"Windows не загрузил драйвер: {e.strerror} (код {e.winerror})")
+            why = START_ERRORS.get(e.winerror) or tr(f"Windows не загрузил драйвер: {e.strerror} (код {e.winerror})",
+                                                     f"Windows did not load the driver: {e.strerror} (code {e.winerror})")
             win32service.CloseServiceHandle(h)
             h = None
             _delete_service()
             dst.unlink(missing_ok=True)
-            raise RuntimeError(why + ". Служба и файл драйвера убраны") from None
+            raise RuntimeError(why + tr(". Служба и файл драйвера убраны", ". The driver service and file were removed")) \
+                from None
         finally:
             if h is not None:
                 win32service.CloseServiceHandle(h)
@@ -338,10 +359,14 @@ def load(path: str) -> list[str]:
         win32service.CloseServiceHandle(scm)
     handle = open_device()
     if handle is None:
-        raise RuntimeError("драйвер запущен, но его устройство \\\\.\\AvKm не открывается")
+        raise RuntimeError(tr("драйвер запущен, но его устройство \\\\.\\AvKm не открывается",
+                              "the driver is running, but its device \\\\.\\AvKm does not open"))
     try:
-        lines.append(f"Драйвер загружен: модулей ядра {len(modules(handle))}, объектов драйверов "
-                     f"{len(driver_objects(handle))} — теперь avscan rootkit сверит и данные ядра")
+        n_mods, n_objs = len(modules(handle)), len(driver_objects(handle))
+        lines.append(tr(f"Драйвер загружен: модулей ядра {n_mods}, объектов драйверов "
+                        f"{n_objs} — теперь avscan rootkit сверит и данные ядра",
+                        f"Driver loaded: kernel modules {n_mods}, driver objects {n_objs}. "
+                        f"avscan rootkit will now also check the kernel data"))
     finally:
         handle.Close()
     return lines
@@ -349,15 +374,18 @@ def load(path: str) -> list[str]:
 
 def unload() -> list[str]:
     if not winapi.is_admin():
-        raise PermissionError("выгрузка драйвера — только от имени администратора")
-    lines = ["Драйвер выгружен, служба «avkm» удалена" if _delete_service() else "Службы драйвера не было"]
+        raise PermissionError(tr("выгрузка драйвера — только от имени администратора",
+                                 "the driver can only be unloaded as administrator"))
+    lines = [tr("Драйвер выгружен, служба «avkm» удалена", 'Driver unloaded, service "avkm" deleted') if _delete_service()
+             else tr("Службы драйвера не было", "There was no driver service")]
     try:
         installed_path().unlink()
-        lines.append(f"Файл {installed_path()} удалён")
+        lines.append(tr(f"Файл {installed_path()} удалён", f"File {installed_path()} deleted"))
     except FileNotFoundError:
         pass
     except OSError as e:
-        lines.append(f"Файл {installed_path()} не удалён ({e.strerror}) — удалится после перезагрузки вручную")
+        lines.append(tr(f"Файл {installed_path()} не удалён ({e.strerror}) — удалится после перезагрузки вручную",
+                        f"File {installed_path()} not deleted ({e.strerror}); delete it by hand after a restart"))
     return lines
 
 
@@ -365,21 +393,29 @@ def status() -> list[str]:
     maker, model = machine()
     ci = drivers.code_integrity()
     state = service_state()
-    lines = [f"Компьютер: {maker} {model} — {'виртуальная машина' if in_vm() else 'не виртуальная машина: драйвер здесь не загружается'}",
-             "Тестовый режим подписи: " + ("не узнать" if ci is None else "включён" if ci & drivers.CI_TESTSIGN else "выключен"),
-             "Служба драйвера: " + {None: "нет", win32service.SERVICE_RUNNING: "работает",
-                                    win32service.SERVICE_STOPPED: "остановлена"}.get(state, f"состояние {state}")]
+    vm = (tr("виртуальная машина", "virtual machine") if in_vm() else
+          tr("не виртуальная машина: драйвер здесь не загружается", "not a virtual machine: the driver is not loaded here"))
+    sign = (tr("не узнать", "unknown") if ci is None else tr("включён", "on") if ci & drivers.CI_TESTSIGN
+            else tr("выключен", "off"))
+    svc = {None: tr("нет", "none"), win32service.SERVICE_RUNNING: tr("работает", "running"),
+           win32service.SERVICE_STOPPED: tr("остановлена", "stopped")}.get(state, tr(f"состояние {state}", f"state {state}"))
+    lines = [tr(f"Компьютер: {maker} {model} — {vm}", f"Computer: {maker} {model} — {vm}"),
+             tr("Тестовый режим подписи: ", "Test signing mode: ") + sign,
+             tr("Служба драйвера: ", "Driver service: ") + svc]
     try:
         handle = open_device()
     except (PermissionError, OSError) as e:
-        return lines + [f"Устройство драйвера: {e}"]
+        return lines + [tr(f"Устройство драйвера: {e}", f"Driver device: {e}")]
     if handle is None:
-        return lines + ["Устройство драйвера: нет (драйвер не загружен)"]
+        return lines + [tr("Устройство драйвера: нет (драйвер не загружен)", "Driver device: none (driver not loaded)")]
     try:
         cbs, found = callbacks(handle)
-        lines.append(f"Устройство драйвера: отвечает (протокол {VERSION}); модулей ядра {len(modules(handle))}, "
-                     f"callbacks {len(cbs)}, найдены массивы: "
-                     + (", ".join(CB_RU[k].split(" (")[0] for k in sorted(found)) or "ни одного"))
+        n_mods = len(modules(handle))
+        arrays = ", ".join(CB_NAME[k].split(" (")[0] for k in sorted(found)) or tr("ни одного", "none")
+        lines.append(tr(f"Устройство драйвера: отвечает (протокол {VERSION}); модулей ядра {n_mods}, "
+                        f"callbacks {len(cbs)}, найдены массивы: {arrays}",
+                        f"Driver device: responding (protocol {VERSION}); kernel modules {n_mods}, "
+                        f"callbacks {len(cbs)}, arrays found: {arrays}"))
     finally:
         handle.Close()
     return lines

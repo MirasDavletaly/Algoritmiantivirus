@@ -16,6 +16,7 @@ from pathlib import Path
 import yara
 
 from .db import Database
+from .i18n import tr
 
 log = logging.getLogger(__name__)
 
@@ -48,7 +49,8 @@ class _HttpsOnly(urllib.request.HTTPRedirectHandler):
     def redirect_request(self, req, fp, code, msg, headers, newurl):
         scheme = urllib.parse.urlsplit(newurl).scheme.lower()
         if scheme != "https":                   # адрес не в тексте ошибки: в пути запроса бывает ключ abuse.ch
-            raise UpdateError(f"сервер перенаправил загрузку на {scheme}:// — разрешён только https")
+            raise UpdateError(tr(f"сервер перенаправил загрузку на {scheme}:// — разрешён только https",
+                                 f"the server redirected the download to {scheme}:// — only https is allowed"))
         return super().redirect_request(req, fp, code, msg, headers, newurl)
 
 
@@ -64,21 +66,25 @@ def download(url: str, dest: Path, label: str) -> Path:
             while chunk := resp.read(1 << 20):
                 got += len(chunk)
                 if got > MAX_DOWNLOAD:
-                    raise UpdateError(f"{label}: ответ больше {MAX_DOWNLOAD >> 20} МБ — не загружен")
+                    raise UpdateError(tr(f"{label}: ответ больше {MAX_DOWNLOAD >> 20} МБ — не загружен",
+                                         f"{label}: the response is larger than {MAX_DOWNLOAD >> 20} MB — not downloaded"))
                 out.write(chunk)
     except UpdateError:
         tmp.unlink(missing_ok=True)
         raise
     except urllib.error.HTTPError as e:
         if e.code == 429:
-            raise UpdateError(f"{label}: суточный лимит загрузок исчерпан, повторите через "
-                              f"{e.headers.get('Retry-After', '?')} с") from None
+            wait = e.headers.get('Retry-After', '?')
+            raise UpdateError(tr(f"{label}: суточный лимит загрузок исчерпан, повторите через {wait} с",
+                                 f"{label}: the daily download limit is used up, try again in {wait} s")) from None
         if e.code in (401, 403):
-            raise UpdateError(f"{label}: доступ запрещён (HTTP {e.code})"
-                              + (" — ключ abuse.ch не принят" if "abuse.ch" in url else "")) from None
-        raise UpdateError(f"{label}: сервер ответил HTTP {e.code}") from None
+            raise UpdateError(tr(f"{label}: доступ запрещён (HTTP {e.code})", f"{label}: access denied (HTTP {e.code})")
+                              + (tr(" — ключ abuse.ch не принят", " — the abuse.ch key was not accepted")
+                                 if "abuse.ch" in url else "")) from None
+        raise UpdateError(tr(f"{label}: сервер ответил HTTP {e.code}", f"{label}: the server responded HTTP {e.code}")) from None
     except (urllib.error.URLError, TimeoutError) as e:
-        raise UpdateError(f"{label}: сеть недоступна ({getattr(e, 'reason', e)})") from None
+        why = getattr(e, 'reason', e)
+        raise UpdateError(tr(f"{label}: сеть недоступна ({why})", f"{label}: network unavailable ({why})")) from None
     os.replace(tmp, dest)
     return dest
 
@@ -91,13 +97,15 @@ def _lines(path: Path) -> Iterator[str]:
     try:
         zf = zipfile.ZipFile(path)
     except zipfile.BadZipFile:                     # страница ошибки или обрыв вместо архива — не роняет всё обновление
-        raise UpdateError(f"{path.name}: сервер прислал не zip-архив — повторите обновление позже") from None
+        raise UpdateError(tr(f"{path.name}: сервер прислал не zip-архив — повторите обновление позже",
+                             f"{path.name}: the server did not send a zip archive — try the update again later")) from None
     with zf:
         member = next((n for n in zf.namelist() if n.lower().endswith((".csv", ".txt"))), None)
         if member is None:
-            raise UpdateError(f"в архиве {path.name} нет CSV")
+            raise UpdateError(tr(f"в архиве {path.name} нет CSV", f"no CSV in the archive {path.name}"))
         if zf.getinfo(member).file_size > MAX_STREAMED:   # zipfile не отдаёт больше объявленного размера
-            raise UpdateError(f"{member} в {path.name}: больше {MAX_STREAMED >> 30} ГБ — не читается")
+            raise UpdateError(tr(f"{member} в {path.name}: больше {MAX_STREAMED >> 30} ГБ — не читается",
+                                 f"{member} in {path.name}: larger than {MAX_STREAMED >> 30} GB — not read"))
         try:
             raw = zf.open(member)
         except RuntimeError:                       # архивы abuse.ch бывают с паролем "infected"
@@ -147,8 +155,10 @@ def parse_mb_csv(lines: Iterable[str]) -> Iterator[tuple[bytes | None, bytes | N
 
 def update_hashes(db: Database, key: str, work_dir: Path, force_full: bool = False) -> dict:
     if not key:
-        raise UpdateError("Нужен бесплатный Auth-Key abuse.ch: зарегистрируйтесь на https://auth.abuse.ch/ "
-                          "и укажите ключ (в окне: «Настройки», в консоли: avscan update --key ВАШ_КЛЮЧ)")
+        raise UpdateError(tr("Нужен бесплатный Auth-Key abuse.ch: зарегистрируйтесь на https://auth.abuse.ch/ "
+                             "и укажите ключ (в окне: «Настройки», в консоли: avscan update --key ВАШ_КЛЮЧ)",
+                             "A free abuse.ch Auth-Key is needed: sign up at https://auth.abuse.ch/ and enter the key "
+                             "(in the window: \"Settings\", in the console: avscan update --key YOUR_KEY)"))
     now = datetime.now(timezone.utc)
     last_full = db.get_meta("mb_full_at")
     full = force_full or not last_full or now - datetime.fromisoformat(last_full) > FULL_INTERVAL
@@ -170,7 +180,7 @@ def update_hashes(db: Database, key: str, work_dir: Path, force_full: bool = Fal
         added = db.add_hashes(rows())
         if parsed == 0:
             head = path.read_bytes()[:300].decode("utf-8", "replace").replace(key, "***")
-            raise UpdateError(f"MalwareBazaar вернул не CSV: {head!r}")
+            raise UpdateError(tr(f"MalwareBazaar вернул не CSV: {head!r}", f"MalwareBazaar did not return CSV: {head!r}"))
 
     db.set_meta("mb_full_at" if full else "mb_recent_at", now.isoformat())
     return {"file": name, "records": parsed, "added": added, "total": db.hash_count()}
@@ -198,7 +208,7 @@ def parse_cscb(lines: Iterable[str]) -> Iterator[tuple[bytes, str, str]]:
         if len(thumb) not in (40, 64) or not _is_hex(thumb):
             continue
         get = lambda k: rec[idx[k]].strip() if idx[k] is not None and idx[k] < len(rec) else ""
-        yield bytes.fromhex(thumb), get("name"), get("reason") or "в блок-листе abuse.ch"
+        yield bytes.fromhex(thumb), get("name"), get("reason") or tr("в блок-листе abuse.ch", "on the abuse.ch blocklist")
 
 
 def _is_hex(s: str) -> bool:
@@ -211,13 +221,15 @@ def _is_hex(s: str) -> bool:
 
 def update_certs(db: Database, key: str, work_dir: Path) -> int:
     if not key:
-        raise UpdateError("нужен Auth-Key abuse.ch (см. avscan update --key)")
+        raise UpdateError(tr("нужен Auth-Key abuse.ch (см. avscan update --key)",
+                             "an abuse.ch Auth-Key is needed (see avscan update --key)"))
     url = MB_EXPORT.format(key=urllib.parse.quote(key, safe=""), name="cscb.csv")
     with tempfile.TemporaryDirectory(dir=work_dir) as tmp:
         path = download(url, Path(tmp) / "cscb.csv", "MalwareBazaar cscb.csv")
         rows = list(parse_cscb(_lines(path)))
     if not rows:
-        raise UpdateError("cscb.csv: не найдено ни одного отпечатка (формат изменился?)")
+        raise UpdateError(tr("cscb.csv: не найдено ни одного отпечатка (формат изменился?)",
+                             "cscb.csv: no thumbprints found (has the format changed?)"))
     db.replace_certs(rows)
     db.set_meta("cscb_at", datetime.now(timezone.utc).isoformat(timespec="seconds"))
     return len(rows)
@@ -249,31 +261,35 @@ def update_loldrivers(db: Database, work_dir: Path) -> int:
         try:
             entries = json.loads(path.read_bytes())
         except ValueError as e:
-            raise UpdateError(f"LOLDrivers: ответ не JSON ({e})") from None
+            raise UpdateError(tr(f"LOLDrivers: ответ не JSON ({e})", f"LOLDrivers: the response is not JSON ({e})")) from None
     rows = parse_loldrivers(entries if isinstance(entries, list) else [])
     if not rows:
-        raise UpdateError("LOLDrivers: в списке нет ни одного хеша (формат изменился?)")
+        raise UpdateError(tr("LOLDrivers: в списке нет ни одного хеша (формат изменился?)",
+                             "LOLDrivers: the list has no hashes (has the format changed?)"))
     db.set_meta("loldrivers_at", datetime.now(timezone.utc).isoformat(timespec="seconds"))
     return db.replace_drivers(rows)
 
 
 def update_yara(rules_dir: Path, package: str) -> Path:
     if package not in YARA_PACKAGES:
-        raise UpdateError(f"неизвестный пакет YARA Forge: {package} (есть {', '.join(YARA_PACKAGES)})")
+        raise UpdateError(tr(f"неизвестный пакет YARA Forge: {package} (есть {', '.join(YARA_PACKAGES)})",
+                             f"unknown YARA Forge package: {package} (available: {', '.join(YARA_PACKAGES)})"))
     rules_dir.mkdir(parents=True, exist_ok=True)
     with tempfile.TemporaryDirectory(dir=rules_dir.parent) as tmp:
         z = download(YARA_FORGE.format(pkg=package), Path(tmp) / "yara-forge.zip", "YARA Forge")
         with zipfile.ZipFile(z) as zf:
             member = next((n for n in zf.namelist() if n.lower().endswith(".yar")), None)
             if member is None:
-                raise UpdateError("в архиве YARA Forge нет .yar")
+                raise UpdateError(tr("в архиве YARA Forge нет .yar", "no .yar file in the YARA Forge archive"))
             if zf.getinfo(member).file_size > MAX_IN_MEMORY:
-                raise UpdateError(f"{member} в архиве YARA Forge больше {MAX_IN_MEMORY >> 20} МБ — не читается")
+                raise UpdateError(tr(f"{member} в архиве YARA Forge больше {MAX_IN_MEMORY >> 20} МБ — не читается",
+                                     f"{member} in the YARA Forge archive is larger than {MAX_IN_MEMORY >> 20} MB "
+                                     f"— not read"))
             data = zf.read(member)
     try:   # не подменяем рабочие правила сломанными
         yara.compile(source=data.decode("utf-8", "replace"), includes=False)
     except yara.Error as e:
-        raise UpdateError(f"правила YARA Forge не компилируются: {e}") from None
+        raise UpdateError(tr(f"правила YARA Forge не компилируются: {e}", f"YARA Forge rules do not compile: {e}")) from None
     dest = rules_dir / f"yara-forge-{package}.yar"
     tmp_dest = dest.with_suffix(".tmp")
     tmp_dest.write_bytes(data)
@@ -314,7 +330,8 @@ def parse_threatfox(lines: Iterable[str]) -> Iterator[tuple[str, str, str]]:
         r = dict(zip(cols, rec))
         value, kind = r.get("ioc_value", "").strip(), r.get("ioc_type", "").strip()
         threat = f"{r.get('malware_printable') or r.get('fk_malware') or '?'} ({r.get('threat_type', '?')}" + \
-                 (f", достоверность {r['confidence_level']}%" if r.get("confidence_level") else "") + ")"
+                 (tr(f", достоверность {r['confidence_level']}%", f", confidence {r['confidence_level']}%")
+                  if r.get("confidence_level") else "") + ")"
         try:
             if kind == "ip:port":
                 host, _, port = value.rpartition(":")
@@ -347,20 +364,24 @@ def update_network(db: Database, key: str, work_dir: Path, force: bool = False) 
                             "ThreatFox")
             rows = list(parse_threatfox(_lines(path)))
             if not rows:
-                raise UpdateError("ThreatFox: в экспорте нет ни одного адреса или домена (формат изменился?)")
+                raise UpdateError(tr("ThreatFox: в экспорте нет ни одного адреса или домена (формат изменился?)",
+                                     "ThreatFox: the export has no addresses or domains (has the format changed?)"))
             out["ThreatFox"] = db.replace_net("threatfox", rows)
             db.set_meta("threatfox_at", datetime.now(timezone.utc).isoformat(timespec="seconds"))
         else:
-            out["ThreatFox"] = "пропущен — нужен Auth-Key abuse.ch (avscan update --key КЛЮЧ)"
+            out["ThreatFox"] = tr("пропущен — нужен Auth-Key abuse.ch (avscan update --key КЛЮЧ)",
+                                  "skipped — an abuse.ch Auth-Key is needed (avscan update --key KEY)")
         last = db.get_meta("drop_at")
         if not force and last and datetime.now(timezone.utc) - datetime.fromisoformat(last) < DROP_INTERVAL:
-            out["Spamhaus DROP"] = "обновлён меньше суток назад — Spamhaus просит не качать чаще"
+            out["Spamhaus DROP"] = tr("обновлён меньше суток назад — Spamhaus просит не качать чаще",
+                                      "updated less than a day ago — Spamhaus asks not to download more often")
         else:
             rows = []
             for i, url in enumerate(SPAMHAUS_DROP):
                 rows += parse_drop(_lines(download(url, Path(tmp) / f"drop{i}.json", "Spamhaus DROP")))
             if not rows:
-                raise UpdateError("Spamhaus DROP: в списке нет ни одной сети (формат изменился?)")
+                raise UpdateError(tr("Spamhaus DROP: в списке нет ни одной сети (формат изменился?)",
+                                     "Spamhaus DROP: the list has no networks (has the format changed?)"))
             out["Spamhaus DROP"] = db.replace_net("spamhaus-drop", rows)
             db.set_meta("drop_at", datetime.now(timezone.utc).isoformat(timespec="seconds"))
     return out

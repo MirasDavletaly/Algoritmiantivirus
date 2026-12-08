@@ -4,6 +4,7 @@ import ctypes
 import hashlib
 import json
 import os
+import re
 
 import pytest
 
@@ -269,6 +270,82 @@ def test_theme_switch(win):
         assert config.load_settings(win.data).theme == "system"
     finally:
         gui.design.apply(app, "system")
+
+
+def ui_texts(w) -> list[str]:
+    """Всё, что окно показывает словами: подписи, кнопки, пункты списков, заголовки и ячейки таблиц, подсказки,
+    тексты подробностей и журналов. Путь к исходникам (в нём «Антивирус») — не текст интерфейса."""
+    from PySide6.QtWidgets import (QAbstractButton, QComboBox, QLabel, QLineEdit, QPlainTextEdit, QSpinBox,
+                                   QTableWidget, QTextEdit, QWidget)
+    out = [w.windowTitle()]
+    for c in w.findChildren(QWidget):
+        out.append(c.toolTip())
+        if isinstance(c, (QLabel, QAbstractButton)):
+            out.append(c.text())
+        if isinstance(c, QComboBox):
+            out += [c.itemText(i) for i in range(c.count())]
+        if isinstance(c, QLineEdit):
+            out.append(c.placeholderText())
+        if isinstance(c, QSpinBox):
+            out += [c.suffix(), c.specialValueText()]
+        if isinstance(c, (QPlainTextEdit, QTextEdit)):
+            out.append(c.toPlainText())
+        if isinstance(c, QTableWidget):
+            out += [c.horizontalHeaderItem(i).text() for i in range(c.columnCount()) if c.horizontalHeaderItem(i)]
+            out += [c.item(r, k).text() for r in range(c.rowCount()) for k in range(c.columnCount()) if c.item(r, k)]
+    root = os.path.dirname(os.path.abspath(gui.__file__))
+    return [t.replace(root, "<root>") for t in out if t]
+
+
+def test_window_in_english(win, tmp_path):
+    """Английский — язык по умолчанию: после проверки с находкой и с событием монитора ни в одной подписи, кнопке,
+    списке, таблице, подсказке, подробностях и журнале нет русских букв. Исключения — название языка «Русский» в
+    списке языков и подпись этого списка «Language / Язык» (её находят, не зная текущего языка)."""
+    from avcore import i18n
+    i18n.set_lang("en")
+    w = gui.MainWindow(win.data)            # окно строится заново — уже на английском
+    try:
+        bad = tmp_path / "victim" / "invoice.exe"
+        bad.parent.mkdir()
+        bad.write_bytes(os.urandom(4096))
+        w.db.add_hashes([(hashlib.sha256(bad.read_bytes()).digest(), "Test.Harmless", "test")])
+        w.scan_page.paths.addItem(str(bad.parent))
+        w.scan_page.start("scan")
+        wait(w)
+        w.findings_page.table.selectRow(0)
+        w.findings_page.toggle_tech()                       # и технические сведения
+        w.db.ev_add("file", 3, "Threat in a new file: x.exe", r"C:\x.exe", 0, '{"reasons": ["reason"]}', "новое")
+        w.monitor_page.refresh(force=True)
+        w.monitor_page.table.selectRow(0)
+        w.overview.refresh()
+        assert w.findings_page.table.item(0, 0).text() == "Critical"
+        assert "Why this is suspicious" in w.findings_page.detail.toPlainText()
+        assert "new" in w.monitor_page.detail.toPlainText()
+        allowed = {"Русский", "Language / Язык:"}
+        russian = [t for t in ui_texts(w) if t not in allowed and re.search("[А-Яа-яЁё]", t)]
+        assert not russian, "\n".join(russian[:40])
+    finally:
+        w.close()
+        i18n.set_lang("ru")
+
+
+def test_language_switch(win, monkeypatch):
+    """«Язык» в настройках: выбор сохраняется в settings.json, программа предлагает перезапуск; перезапуск — то же
+    окно новым процессом (с монитором в трее — и монитор), этот процесс выходит."""
+    restarted, started = [], []
+    monkeypatch.setattr(win, "restart", lambda: restarted.append(True))
+    combo = win.settings_page.language
+    assert [combo.itemText(i) for i in range(combo.count())] == ["English", "Русский"]
+    assert combo.currentText() == "English"                 # по умолчанию
+    combo.setCurrentIndex(1)
+    assert config.load_settings(win.data).language == "ru" and restarted and "перезапуска" in win.said[-1]
+    monkeypatch.undo()
+    monkeypatch.setattr(gui.subprocess, "Popen", lambda cmd: started.append(cmd))
+    monkeypatch.setattr(gui, "QApplication", type("App", (), {"quit": staticmethod(lambda: started.append("quit"))}))
+    win.host = True
+    win.restart()
+    assert started[-1] == "quit" and len(started) == 3
+    assert "--tray" in started[0] and "--tray" not in started[1] and str(win.data) in started[1]
 
 
 def test_elevate_uses_runas(monkeypatch, tmp_path):

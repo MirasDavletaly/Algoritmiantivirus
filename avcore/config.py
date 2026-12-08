@@ -34,6 +34,7 @@ class Settings:
     update_mode: str = "ask"       # обновления программы: ask (проверять, ставить по кнопке) | auto | manual
     update_channel: str = "stable" # stable | beta
     theme: str = "system"          # оформление окна: system (как в Windows) | light | dark
+    language: str = "en"           # язык интерфейса: en | ru (avcore.i18n)
 
     def worker_count(self) -> int:
         # libyara допускает не больше 32 одновременных сканов одним набором правил

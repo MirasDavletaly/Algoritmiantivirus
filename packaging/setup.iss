@@ -20,9 +20,9 @@
 #endif
 
 [Setup]
-AppName=Антивирус
+AppName={cm:AppName}
 AppVersion={#AppVersion}
-AppPublisher=Антивирус
+AppPublisher={cm:AppName}
 PrivilegesRequired={#Privileges}
 ArchitecturesAllowed=x64compatible
 ArchitecturesInstallIn64BitMode=x64compatible
@@ -36,20 +36,43 @@ SetupIconFile={#Icon}
 OutputBaseFilename=Antivirus-Setup
 Compression=lzma2/max
 SolidCompression=yes
+; язык установщика — окно выбора при запуске, по умолчанию английский (первый в [Languages]); тот же язык получает
+; программа: avscan install --lang (RunInstall)
+ShowLanguageDialog=yes
+LanguageDetectionMethod=none
 
 [Languages]
+Name: "en"; MessagesFile: "compiler:Default.isl"
 Name: "ru"; MessagesFile: "compiler:Languages\Russian.isl"
 
+[CustomMessages]
+en.AppName=Antivirus
+ru.AppName=Антивирус
+en.ShortcutTask=Antivirus shortcut in the Start menu (for all users)
+ru.ShortcutTask=Ярлык «Антивирус» в меню «Пуск» (для всех пользователей)
+en.AutostartTask=Real-time monitor at Windows sign-in (tray icon)
+ru.AutostartTask=Монитор в реальном времени при входе в Windows (значок в трее)
+en.OpenApp=Open Antivirus
+ru.OpenApp=Открыть Антивирус
+en.NotStarted=avscan.exe did not start:
+ru.NotStarted=avscan.exe не запустился:
+en.Installing=Installing to %1: folder permissions, shortcut, monitor…
+ru.Installing=Установка в %1: права папок, ярлык, монитор…
+en.InstallFailed=Installation failed:
+ru.InstallFailed=Установка не выполнена:
+en.NotInstalled=Antivirus is not installed
+ru.NotInstalled=Антивирус не установлен
+
 [Tasks]
-Name: "shortcut"; Description: "Ярлык «Антивирус» в меню «Пуск» (для всех пользователей)"
-Name: "autostart"; Description: "Монитор в реальном времени при входе в Windows (значок в трее)"
+Name: "shortcut"; Description: "{cm:ShortcutTask}"
+Name: "autostart"; Description: "{cm:AutostartTask}"
 
 [Files]
 Source: "{#Dist}\*"; DestDir: "{tmp}\Antivirus"; Flags: recursesubdirs createallsubdirs ignoreversion
 
 [Run]
 ; setup.exe уже с правами администратора — окно программы откроется без второго запроса UAC
-Filename: "{code:InstallDir}\avgui.exe"; Description: "Открыть Антивирус"; \
+Filename: "{code:InstallDir}\avgui.exe"; Description: "{cm:OpenApp}"; \
   Flags: postinstall nowait skipifsilent runascurrentuser; Check: Installed
 
 [Code]
@@ -81,7 +104,7 @@ var
   Code: Integer;
   Output: TExecOutput;
 begin
-  Params := 'install --target "' + InstallDir('') + '"';
+  Params := 'install --target "' + InstallDir('') + '" --lang ' + ActiveLanguage;
   if not WizardIsTaskSelected('shortcut') then
     Params := Params + ' --no-shortcut';
   if not WizardIsTaskSelected('autostart') then
@@ -92,7 +115,7 @@ begin
     Done := Code = 0;
     Failure := Trim(StringJoin(#13#10, Output.StdErr) + #13#10 + StringJoin(#13#10, Output.StdOut));
   end else
-    Failure := 'avscan.exe не запустился: ' + SysErrorMessage(Code);
+    Failure := CustomMessage('NotStarted') + ' ' + SysErrorMessage(Code);
   Log('код ' + IntToStr(Code) + ': ' + Failure);
 end;
 
@@ -101,18 +124,19 @@ begin
   if CurStep <> ssPostInstall then
     exit;
   SetEnvironmentVariable('AV_UTF8_OUTPUT', '1');
-  WizardForm.StatusLabel.Caption := 'Установка в ' + InstallDir('') + ': права папок, ярлык, монитор…';
+  SetEnvironmentVariable('AV_LANG', ActiveLanguage);         { сообщения avscan install — на языке установщика }
+  WizardForm.StatusLabel.Caption := FmtMessage(CustomMessage('Installing'), [InstallDir('')]);
   repeat
     RunInstall;
   { «Программа сейчас работает» и другие ошибки: можно закрыть программу и повторить }
-  until Done or (SuppressibleMsgBox('Установка не выполнена:' + #13#10#13#10 + Failure, mbError, MB_RETRYCANCEL,
+  until Done or (SuppressibleMsgBox(CustomMessage('InstallFailed') + #13#10#13#10 + Failure, mbError, MB_RETRYCANCEL,
                                     IDCANCEL) <> IDRETRY);
 end;
 
 procedure CurPageChanged(CurPageID: Integer);
 begin
   if (CurPageID = wpFinished) and not Done then begin
-    WizardForm.FinishedHeadingLabel.Caption := 'Антивирус не установлен';
+    WizardForm.FinishedHeadingLabel.Caption := CustomMessage('NotInstalled');
     WizardForm.FinishedLabel.Caption := Failure;
     WizardForm.AdjustLabelHeight(WizardForm.FinishedLabel);
   end;

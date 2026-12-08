@@ -11,29 +11,42 @@ from pathlib import Path
 
 from . import boot, config, crossview, drivers, files, network, persistence, processes, rawdisk, updater, vss
 from .db import Database
-from .models import SEVERITY_RU, ScanResult, Severity
+from .i18n import Texts, tr
+from .models import SEVERITY_NAME, ScanResult, Severity
 from .signatures import YaraEngine
 from .winapi import enable_privilege, is_admin
 
 log = logging.getLogger(__name__)
 QUICK_MAX_MB = 32     # быстрая проверка не читает большие установщики/архивы — они в «не удалось проверить»
 
-KINDS = {
-    "quick": "Быстрая проверка", "full": "Полная проверка", "scan": "Проверка файлов и папок",
-    "autoruns": "Автозапуск", "memory": "Процессы и память", "drivers": "Драйверы ядра",
-    "rootkit": "Поиск скрытого (cross-view)", "boot": "Загрузочные области", "network": "Сеть",
-}
-SOURCE = {"hashes": "MalwareBazaar", "yara": "YARA Forge", "loldrivers": "LOLDrivers", "network": "Сетевые блок-листы"}
-NOT_ADMIN = {
-    "memory": "Без прав администратора память процессов служб, других пользователей и программ, запущенных от "
-              "администратора, не читается.",
-    "rootkit": "Без прав администратора не сравниваются файлы и реестр с диском, задачи планировщика, перехваты в "
-               "процессах служб и других пользователей.",
-    "boot": "Без прав администратора проверяются только тип прошивки, Secure Boot и разметка дисков по данным Windows: "
-            "MBR, GPT, VBR, раздел EFI и записи загрузки UEFI не читаются.",
-    "network": "Без прав администратора не читается кэш DNS: домены, к которым обращался компьютер, не сверяются с "
-               "блок-листами (адреса соединений сверяются).",
-}
+KINDS = Texts({
+    "quick": ("Быстрая проверка", "Quick scan"), "full": ("Полная проверка", "Full scan"),
+    "scan": ("Проверка файлов и папок", "File and folder scan"),
+    "autoruns": ("Автозапуск", "Autorun"), "memory": ("Процессы и память", "Processes and memory"),
+    "drivers": ("Драйверы ядра", "Kernel drivers"),
+    "rootkit": ("Поиск скрытого (cross-view)", "Hidden object search (cross-view)"),
+    "boot": ("Загрузочные области", "Boot areas"), "network": ("Сеть", "Network"),
+})
+SOURCE = Texts({"hashes": ("MalwareBazaar", "MalwareBazaar"), "yara": ("YARA Forge", "YARA Forge"),
+                "loldrivers": ("LOLDrivers", "LOLDrivers"), "network": ("Сетевые блок-листы", "Network blocklists")})
+NOT_ADMIN = Texts({
+    "memory": ("Без прав администратора память процессов служб, других пользователей и программ, запущенных от "
+               "администратора, не читается.",
+               "Without administrator rights, the memory of service processes, other users' processes and programs "
+               "run as administrator is not read."),
+    "rootkit": ("Без прав администратора не сравниваются файлы и реестр с диском, задачи планировщика, перехваты в "
+                "процессах служб и других пользователей.",
+                "Without administrator rights, these are not compared: files and the registry against the disk, "
+                "scheduled tasks, hooks in processes of services and other users."),
+    "boot": ("Без прав администратора проверяются только тип прошивки, Secure Boot и разметка дисков по данным Windows: "
+             "MBR, GPT, VBR, раздел EFI и записи загрузки UEFI не читаются.",
+             "Without administrator rights, only the firmware type, Secure Boot and disk layout reported by Windows "
+             "are checked: MBR, GPT, VBR, the EFI partition and UEFI boot entries are not read."),
+    "network": ("Без прав администратора не читается кэш DNS: домены, к которым обращался компьютер, не сверяются с "
+                "блок-листами (адреса соединений сверяются).",
+                "Without administrator rights, the DNS cache is not read: domains this computer contacted are not "
+                "checked against blocklists (connection addresses are checked)."),
+})
 
 
 @dataclass
@@ -57,36 +70,54 @@ def prepare(data: Path, db: Database) -> tuple[YaraEngine, list[str], bool]:
     warnings = []
     admin = is_admin()
     if not admin:
-        warnings.append("Запуск без прав администратора: системные папки, чужие профили, занятые файлы, "
-                        "кусты реестра других пользователей и задания BITS будут в «не удалось проверить».")
+        warnings.append(tr("Запуск без прав администратора: системные папки, чужие профили, занятые файлы, "
+                           "кусты реестра других пользователей и задания BITS будут в «не удалось проверить».",
+                           "Running without administrator rights: system folders, other users' profiles, files in "
+                           "use, other users' registry hives and BITS jobs will be under \"could not be scanned\"."))
     elif not enable_privilege("SeBackupPrivilege"):
-        warnings.append("Не удалось включить SeBackupPrivilege: папки с запрещающими правами не будут прочитаны.")
+        warnings.append(tr("Не удалось включить SeBackupPrivilege: папки с запрещающими правами не будут прочитаны.",
+                           "Could not enable SeBackupPrivilege: folders with deny permissions will not be read."))
     if not db.get_meta("mb_full_at"):
-        warnings.append("База хешей MalwareBazaar не загружена — обновите базы (в окне: «Обновить базы», "
-                        "в консоли: avscan update)")
+        warnings.append(tr("База хешей MalwareBazaar не загружена — обновите базы (в окне: «Обновить базы», "
+                           "в консоли: avscan update)",
+                           "MalwareBazaar hash database is not loaded: update databases (in the window: \"Update "
+                           "databases\", in the console: avscan update)"))
     if not db.driver_count():
-        warnings.append("Список уязвимых и вредоносных драйверов LOLDrivers не загружен — обновите базы (avscan update)")
+        warnings.append(tr("Список уязвимых и вредоносных драйверов LOLDrivers не загружен — обновите базы "
+                           "(avscan update)",
+                           "LOLDrivers list of vulnerable and malicious drivers is not loaded: update databases "
+                           "(avscan update)"))
     if not db.net_count():
-        warnings.append("Сетевые блок-листы (ThreatFox, Spamhaus DROP) не загружены — обновите базы (avscan update)")
+        warnings.append(tr("Сетевые блок-листы (ThreatFox, Spamhaus DROP) не загружены — обновите базы (avscan update)",
+                           "Network blocklists (ThreatFox, Spamhaus DROP) are not loaded: update databases "
+                           "(avscan update)"))
     if not any(f.startswith("yara-forge") for f in engine.files):
-        warnings.append("Правила YARA Forge не загружены — обновите базы (avscan update)")
+        warnings.append(tr("Правила YARA Forge не загружены — обновите базы (avscan update)",
+                           "YARA Forge rules are not loaded: update databases (avscan update)"))
     for ns, err in engine.broken:
-        warnings.append(f"Файл правил {ns} пропущен из-за ошибки: {err}")
+        warnings.append(tr(f"Файл правил {ns} пропущен из-за ошибки: {err}",
+                           f"Rules file {ns} skipped due to an error: {err}"))
     return engine, warnings, admin
 
 
 def db_info(db: Database, engine: YaraEngine | None) -> dict:
-    """Состав и даты обновления баз; без engine — без версии правил YARA."""
-    rules = {"Версия правил YARA": engine.version, "Файлы правил": ", ".join(engine.files) or "нет"} if engine else {}
-    return {"Хешей в базе": db.hash_count(), "Сертификатов в блок-листе": db.cert_count(),
-            "Хешей драйверов LOLDrivers": db.driver_count(), "Записей в сетевых блок-листах": db.net_count(),
+    """Состав и даты обновления баз; без engine — без версии правил YARA. Дата, которой нет, — tr("никогда", "never")
+    (окно сравнивает с этим значением)."""
+    never = tr("никогда", "never")
+    rules = {tr("Версия правил YARA", "YARA rules version"): engine.version,
+             tr("Файлы правил", "Rules files"): ", ".join(engine.files) or tr("нет", "none")} if engine else {}
+    return {tr("Хешей в базе", "Hashes in database"): db.hash_count(),
+            tr("Сертификатов в блок-листе", "Certificates in blocklist"): db.cert_count(),
+            tr("Хешей драйверов LOLDrivers", "LOLDrivers driver hashes"): db.driver_count(),
+            tr("Записей в сетевых блок-листах", "Network blocklist entries"): db.net_count(),
             **rules,
-            "Обновление MalwareBazaar (полное)": db.get_meta("mb_full_at", "никогда"),
-            "Обновление MalwareBazaar (свежее)": db.get_meta("mb_recent_at", "никогда"),
-            "Обновление YARA Forge": db.get_meta("yara_at", "никогда"),
-            "Обновление LOLDrivers": db.get_meta("loldrivers_at", "никогда"),
-            "Обновление ThreatFox": db.get_meta("threatfox_at", "никогда"),
-            "Обновление Spamhaus DROP": db.get_meta("drop_at", "никогда")}
+            tr("Обновление MalwareBazaar (полное)", "MalwareBazaar update (full)"): db.get_meta("mb_full_at", never),
+            tr("Обновление MalwareBazaar (свежее)", "MalwareBazaar update (recent)"): db.get_meta("mb_recent_at",
+                                                                                                 never),
+            tr("Обновление YARA Forge", "YARA Forge update"): db.get_meta("yara_at", never),
+            tr("Обновление LOLDrivers", "LOLDrivers update"): db.get_meta("loldrivers_at", never),
+            tr("Обновление ThreatFox", "ThreatFox update"): db.get_meta("threatfox_at", never),
+            tr("Обновление Spamhaus DROP", "Spamhaus DROP update"): db.get_meta("drop_at", never)}
 
 
 def merge(result: ScanResult, extra: ScanResult) -> None:
@@ -115,7 +146,7 @@ def run(kind: str, data: Path, settings: config.Settings, db: Database, opts: Op
     quick = kind == "quick"
     max_mb = opts.max_size_mb or (min(QUICK_MAX_MB, settings.max_file_size_mb) if quick else settings.max_file_size_mb)
     common = {"max_size": max_mb * 2**20, "workers": workers, "use_cache": opts.use_cache}
-    access = "администратор" if admin else "обычный пользователь"
+    access = tr("администратор", "administrator") if admin else tr("обычный пользователь", "standard user")
     snapshots = raw = locked = None
     stopping = False
 
@@ -128,15 +159,21 @@ def run(kind: str, data: Path, settings: config.Settings, db: Database, opts: Op
             progress(shown_progress(stats, settings), current)
 
     steps = {
-        "autoruns": ("Проверка автозапуска…", lambda: persistence.scan(db, engine, **common, locked=locked)),
-        "memory": ("Проверка процессов и памяти…", lambda: processes.scan(db, engine, **common, deep=opts.deep,
-                                                                          pids=opts.pids)),
-        "drivers": ("Проверка драйверов ядра…", lambda: drivers.scan(db, engine, **common)),
-        "boot": ("Проверка загрузочных областей (MBR, GPT, VBR, раздел EFI, записи загрузки UEFI)…",
+        "autoruns": (tr("Проверка автозапуска…", "Scanning autorun…"),
+                     lambda: persistence.scan(db, engine, **common, locked=locked)),
+        "memory": (tr("Проверка процессов и памяти…", "Scanning processes and memory…"),
+                   lambda: processes.scan(db, engine, **common, deep=opts.deep, pids=opts.pids)),
+        "drivers": (tr("Проверка драйверов ядра…", "Scanning kernel drivers…"),
+                    lambda: drivers.scan(db, engine, **common)),
+        "boot": (tr("Проверка загрузочных областей (MBR, GPT, VBR, раздел EFI, записи загрузки UEFI)…",
+                    "Scanning boot areas (MBR, GPT, VBR, EFI partition, UEFI boot entries)…"),
                  lambda: boot.scan(db, engine, max_size=common["max_size"], use_cache=opts.use_cache)),
-        "network": ("Проверка сети: соединения, открытые порты, hosts, DNS, прокси…",
+        "network": (tr("Проверка сети: соединения, открытые порты, hosts, DNS, прокси…",
+                       "Scanning the network: connections, open ports, hosts, DNS, proxy…"),
                     lambda: network.scan(db, engine, **common)),
-        "rootkit": ("Поиск скрытого (cross-view: процессы, перехваты, службы, задачи, файлы, реестр)…",
+        "rootkit": (tr("Поиск скрытого (cross-view: процессы, перехваты, службы, задачи, файлы, реестр)…",
+                       "Searching for hidden objects (cross-view: processes, hooks, services, tasks, files, "
+                       "registry)…"),
                     lambda: crossview.scan(db, engine, **common)),
     }
     try:
@@ -150,8 +187,11 @@ def run(kind: str, data: Path, settings: config.Settings, db: Database, opts: Op
                 snapshots = None if opts.no_vss else vss.Snapshots()
                 raw = rawdisk.RawReader()
                 locked = files.LockedReader(snapshots, raw)
-            access = ("администратор, SeBackupPrivilege" if admin else "обычный пользователь") + \
-                     ("; занятые файлы — " + ("MFT" if opts.no_vss else "теневая копия, при отказе MFT") if locked else "")
+            access = (tr("администратор, SeBackupPrivilege", "administrator, SeBackupPrivilege") if admin
+                      else tr("обычный пользователь", "standard user")) + \
+                     (tr("; занятые файлы — ", "; files in use: ") +
+                      ("MFT" if opts.no_vss else tr("теневая копия, при отказе MFT", "shadow copy, MFT if it fails"))
+                      if locked else "")
             log.info("Скан %s: %d целей, потоков %d, кэш %s, доступ: %s", kind, len(targets), workers, opts.use_cache,
                      access)
             stage(KINDS[kind] + "…")
@@ -168,16 +208,17 @@ def run(kind: str, data: Path, settings: config.Settings, db: Database, opts: Op
             stage(steps[kind][0])
             result = steps[kind][1]()
             if kind == "memory" and admin:
-                access = "администратор, SeDebugPrivilege"
+                access = tr("администратор, SeDebugPrivilege", "administrator, SeDebugPrivilege")
     finally:
         if snapshots:
             snapshots.close()
         if raw:
             raw.close()
     for e in snapshots.errors if snapshots else []:
-        warnings.append(f"Теневая копия не создана ({e}) — занятые файлы прочитаны напрямую через MFT.")
+        warnings.append(tr(f"Теневая копия не создана ({e}) — занятые файлы прочитаны напрямую через MFT.",
+                           f"Shadow copy not created ({e}): files in use were read directly via MFT."))
         warn(warnings[-1])
-    result.info = {"Доступ": access, **db_info(db, engine), **result.info, "warnings": warnings}
+    result.info = {tr("Доступ", "Access"): access, **db_info(db, engine), **result.info, "warnings": warnings}
     return hide_weak(result, settings)
 
 
@@ -192,9 +233,11 @@ def offline_label(root: str) -> str:
     from . import offline
     try:
         info = offline.describe(offline.OfflineRegistry(os.path.join(root, "Windows")))
-        return f"{root}  {info['Система']}, компьютер {info['Имя компьютера']}"
+        system, pc = info[tr("Система", "System")], info[tr("Имя компьютера", "Computer name")]  # offline.describe
+        return tr(f"{root}  {system}, компьютер {pc}", f"{root}  {system}, computer {pc}")
     except (OSError, ValueError) as e:
-        return f"{root}  реестр не прочитан: {getattr(e, 'strerror', None) or e}"
+        err = getattr(e, "strerror", None) or e
+        return tr(f"{root}  реестр не прочитан: {err}", f"{root}  registry not read: {err}")
 
 
 def run_offline(root: str, data: Path, settings: config.Settings, db: Database, *, quick: bool = False,
@@ -207,9 +250,12 @@ def run_offline(root: str, data: Path, settings: config.Settings, db: Database, 
     engine, warnings, admin = prepare(data, db)
     for w in warnings:
         warn(w)
-    warnings.append("Офлайн-проверка: процессы, память, перехваты функций и сетевые соединения не проверяются — "
-                    "система не запущена. Кэш проверенных файлов не используется: его могли заполнить, пока в "
-                    "системе работал руткит.")
+    warnings.append(tr("Офлайн-проверка: процессы, память, перехваты функций и сетевые соединения не проверяются — "
+                       "система не запущена. Кэш проверенных файлов не используется: его могли заполнить, пока в "
+                       "системе работал руткит.",
+                       "Offline scan: processes, memory, function hooks and network connections are not scanned "
+                       "because the system is not running. The cache of scanned files is not used: it could have "
+                       "been filled while a rootkit was running in the system."))
     max_size = (max_size_mb or settings.max_file_size_mb) * 2**20
     workers = workers or settings.worker_count()
     stopping = False
@@ -223,20 +269,24 @@ def run_offline(root: str, data: Path, settings: config.Settings, db: Database, 
             progress(shown_progress(stats, settings), current)
 
     with offline.open_target(root, workers) as t:
-        stage(f"Цель: {t.root} — {t.info['Система']}, компьютер {t.info['Имя компьютера']}")
+        system, pc = t.info[tr("Система", "System")], t.info[tr("Имя компьютера", "Computer name")]
+        stage(tr(f"Цель: {t.root} — {system}, компьютер {pc}", f"Target: {t.root} — {system}, computer {pc}"))
         targets = files.quick_targets() if quick else [files.Target(t.root)]
         result = files.scan(targets, db=db, yara_engine=engine, profile="offline", quick_filter=quick,
                             max_size=max_size, workers=workers, use_cache=False, exclude=[str(data)], progress=tick)
-        steps = [("Автозапуск целевой системы (реестр из файлов кустов, задачи, WMI)…",
+        steps = [(tr("Автозапуск целевой системы (реестр из файлов кустов, задачи, WMI)…",
+                     "Target system autorun (registry from hive files, tasks, WMI)…"),
                   lambda: persistence.scan(db, engine, max_size=max_size, workers=workers, use_cache=False,
                                            reg=t.reg, cls=offline.OfflineCollector)),
-                 ("Драйверы целевой системы…", lambda: offline.drivers_scan(db, engine, t.reg, max_size=max_size,
-                                                                            workers=workers)),
-                 ("Сетевые настройки целевой системы (hosts, DNS, прокси, NRPT)…",
+                 (tr("Драйверы целевой системы…", "Target system drivers…"),
+                  lambda: offline.drivers_scan(db, engine, t.reg, max_size=max_size, workers=workers)),
+                 (tr("Сетевые настройки целевой системы (hosts, DNS, прокси, NRPT)…",
+                     "Target system network settings (hosts, DNS, proxy, NRPT)…"),
                   lambda: network.scan(db, engine, max_size=max_size, workers=workers, use_cache=False, reg=t.reg,
                                        live=False))]
         if offline.is_winpe():      # загружены с флешки: диски компьютера — это диски проверяемой системы
-            steps.append(("Загрузочные области…", lambda: boot.scan(db, engine, max_size=max_size, use_cache=False)))
+            steps.append((tr("Загрузочные области…", "Boot areas…"),
+                          lambda: boot.scan(db, engine, max_size=max_size, use_cache=False)))
         for text, fn in steps:
             if result.interrupted or cancelled():
                 result.interrupted = True
@@ -245,13 +295,16 @@ def run_offline(root: str, data: Path, settings: config.Settings, db: Database, 
             merge(result, fn())
         result.skipped += t.skipped + t.reg.problems
         info = t.info
-    result.info = {"Доступ": "администратор" if admin else "обычный пользователь",
-                   "Загрузка": "WinPE (флешка)" if offline.is_winpe() else "работающая Windows, целевой диск подключён",
+    result.info = {tr("Доступ", "Access"): tr("администратор", "administrator") if admin
+                   else tr("обычный пользователь", "standard user"),
+                   tr("Загрузка", "Boot"): tr("WinPE (флешка)", "WinPE (USB drive)") if offline.is_winpe()
+                   else tr("работающая Windows, целевой диск подключён", "running Windows, target disk attached"),
                    **info, **db_info(db, engine), **result.info, "warnings": warnings}
     return hide_weak(result, settings)
 
 
-WEAK_VERDICTS = {SEVERITY_RU[Severity.INFO], SEVERITY_RU[Severity.LOW]}
+# Вердикт слабого признака в инвентаре — на любом из языков: перечни строят модули проверки (SEVERITY_NAME[sev])
+WEAK_VERDICTS = {t for sev in (Severity.INFO, Severity.LOW) for t in SEVERITY_NAME.pairs()[sev]}
 
 
 def shown_progress(stats: Counter, settings: config.Settings) -> Counter:
@@ -307,55 +360,81 @@ def update(db: Database, data: Path, settings: config.Settings, only: str | None
 
     def hashes() -> str:
         r = updater.update_hashes(db, key, data, force_full=full)
-        return (f"MalwareBazaar {r['file']}: записей {r['records']}, новых хешей {r['added']}, всего {r['total']}\n"
-                f"Блок-лист сертификатов abuse.ch: {updater.update_certs(db, key, data)} отпечатков")
+        certs = updater.update_certs(db, key, data)
+        return tr(f"MalwareBazaar {r['file']}: записей {r['records']}, новых хешей {r['added']}, всего {r['total']}\n"
+                  f"Блок-лист сертификатов abuse.ch: {certs} отпечатков",
+                  f"MalwareBazaar {r['file']}: records {r['records']}, new hashes {r['added']}, total {r['total']}\n"
+                  f"abuse.ch certificate blocklist: {certs} thumbprints")
+
+    def loldrivers() -> str:
+        n = updater.update_loldrivers(db, data)
+        return tr(f"LOLDrivers: {n} хешей уязвимых и вредоносных драйверов",
+                  f"LOLDrivers: {n} hashes of vulnerable and malicious drivers")
 
     step("yara", yara)
     step("hashes", hashes)
-    step("network", lambda: "Сетевые блок-листы: " + "; ".join(
+    step("network", lambda: tr("Сетевые блок-листы: ", "Network blocklists: ") + "; ".join(
         f"{k} — {v}" for k, v in updater.update_network(db, key, data).items()))
-    step("loldrivers", lambda: f"LOLDrivers: {updater.update_loldrivers(db, data)} хешей уязвимых и вредоносных "
-                               f"драйверов")
+    step("loldrivers", loldrivers)
     return ok
 
 
 def headline(result: ScanResult) -> str:
     s = result.stats
     dur = (result.finished - result.started).total_seconds() if result.finished else 0
-    files_part = (f": файлов {s.get('files', 0)}, проверено {s.get('scanned', 0)}, из кэша {s.get('cached', 0)}"
+    n, scanned, cached = s.get("files", 0), s.get("scanned", 0), s.get("cached", 0)
+    files_part = (tr(f": файлов {n}, проверено {scanned}, из кэша {cached}",
+                     f": {n} {'file' if n == 1 else 'files'}, {scanned} scanned, {cached} from cache")
                   if "files" in s else "")
-    return (f"Готово за {dur:.0f} с{files_part}, не удалось проверить {len(result.skipped)}"
-            + (" — ПРЕРВАНО" if result.interrupted else ""))
+    return (tr(f"Готово за {dur:.0f} с{files_part}, не удалось проверить {len(result.skipped)}",
+               f"Done in {dur:.0f} s{files_part}, could not be scanned: {len(result.skipped)}")
+            + (tr(" — ПРЕРВАНО", " — INTERRUPTED") if result.interrupted else ""))
 
 
 def summaries(result: ScanResult) -> list[str]:
     """Сводка по каждому модулю, который был в проверке."""
     inv, s, out = result.inventory, result.stats, []
     if "autoruns" in inv:
-        out.append(f"Автозапуск: записей {len(inv['autoruns'])} (не Microsoft: {sum(1 for i in inv['autoruns'] if not i['ms'])}), "
-                   f"файлов проверено {s.get('autoruns_files', 0)}")
+        a, other, n = len(inv["autoruns"]), sum(1 for i in inv["autoruns"] if not i["ms"]), s.get("autoruns_files", 0)
+        out.append(tr(f"Автозапуск: записей {a} (не Microsoft: {other}), файлов проверено {n}",
+                      f"Autorun: {a} {'entry' if a == 1 else 'entries'} (non-Microsoft: {other}), files scanned: {n}"))
     if "processes" in inv:
         p = inv["processes"]
-        out.append(f"Процессы: {len(p)} (не Microsoft: {sum(1 for i in p if not i['ms'])}), память прочитана у "
-                   f"{s.get('processes_memory', 0)}, модулей {s.get('modules', 0)} (файлов проверено "
-                   f"{s.get('modules_files', 0)}), памяти через YARA {s.get('memory_bytes', 0) // 2**20} МБ")
+        other, mem, mods = sum(1 for i in p if not i["ms"]), s.get("processes_memory", 0), s.get("modules", 0)
+        mod_files, mb = s.get("modules_files", 0), s.get("memory_bytes", 0) // 2**20
+        out.append(tr(f"Процессы: {len(p)} (не Microsoft: {other}), память прочитана у {mem}, модулей {mods} "
+                      f"(файлов проверено {mod_files}), памяти через YARA {mb} МБ",
+                      f"Processes: {len(p)} (non-Microsoft: {other}), memory read: {mem}, modules: {mods} "
+                      f"(files scanned: {mod_files}), memory scanned by YARA: {mb} MB"))
     if "drivers" in inv:
         d = inv["drivers"]
-        which = "зарегистрировано" if result.profile == "offline" else "загружено"
-        out.append(f"Драйверы: {which} {len(d)} (не Microsoft: {sum(1 for i in d if not i['ms'])}), из списка "
-                   f"LOLDrivers: {s.get('drivers_lol', 0)}")
+        which = (tr("зарегистрировано", "registered") if result.profile == "offline"
+                 else tr("загружено", "loaded"))
+        other, lol = sum(1 for i in d if not i["ms"]), s.get("drivers_lol", 0)
+        out.append(tr(f"Драйверы: {which} {len(d)} (не Microsoft: {other}), из списка LOLDrivers: {lol}",
+                      f"Drivers: {which} {len(d)} (non-Microsoft: {other}), on the LOLDrivers list: {lol}"))
     if "boot" in inv:
-        out.append(f"Загрузка: прошивка {result.info.get('Тип прошивки', '?')}, Secure Boot "
-                   f"{result.info.get('Secure Boot', '?')}, областей проверено {s.get('boot_areas', 0)}, файлов в "
-                   f"разделе EFI {s.get('esp_files', 0)}")
+        fw = result.info.get(tr("Тип прошивки", "Firmware type"), "?")      # ключ из boot.scan
+        sb, areas, esp = result.info.get("Secure Boot", "?"), s.get("boot_areas", 0), s.get("esp_files", 0)
+        out.append(tr(f"Загрузка: прошивка {fw}, Secure Boot {sb}, областей проверено {areas}, файлов в "
+                      f"разделе EFI {esp}",
+                      f"Boot: firmware {fw}, Secure Boot {sb}, areas scanned: {areas}, files in the EFI partition: "
+                      f"{esp}"))
     if "net_conns" in inv:                    # только живая система: офлайн соединений нет
         listed = sum(1 for c in inv.get("net_conns", []) if c["listed"])
-        out.append(f"Сеть: соединений и портов {s.get('net_conns', 0)} (с адресами из блок-листов {listed}), открытых "
-                   f"в сеть портов {s.get('net_listen', 0)}, имён в кэше DNS {s.get('dns_names', 0)}, записей в "
-                   f"блок-листах {s.get('net_ioc', 0)}")
+        conns, listen, dns, ioc = (s.get("net_conns", 0), s.get("net_listen", 0), s.get("dns_names", 0),
+                                   s.get("net_ioc", 0))
+        out.append(tr(f"Сеть: соединений и портов {conns} (с адресами из блок-листов {listed}), открытых "
+                      f"в сеть портов {listen}, имён в кэше DNS {dns}, записей в блок-листах {ioc}",
+                      f"Network: connections and ports: {conns} (with blocklisted addresses: {listed}), ports open "
+                      f"to the network: {listen}, names in the DNS cache: {dns}, blocklist entries: {ioc}"))
     if "crossview" in inv:
         rows = inv["crossview"]
-        failed = [r["check"] for r in rows if r["status"].startswith(("не проверено", "ошибка"))]
-        out.append(f"Cross-view: сравнений {len(rows) - len(failed)}, скрытых объектов {sum(r['hidden'] for r in rows)}"
-                   + (f"; не выполнено: {', '.join(failed)}" if failed else ""))
+        # Невыполненное сравнение («не проверено: …», «ошибка: …») — строка без счёта объектов («—»): так не зависит
+        # от языка, на котором crossview написал состояние
+        failed = [r["check"] for r in rows if r["count"] == "—"]
+        done, hidden = len(rows) - len(failed), sum(r["hidden"] for r in rows)
+        out.append(tr(f"Cross-view: сравнений {done}, скрытых объектов {hidden}",
+                      f"Cross-view: comparisons: {done}, hidden objects: {hidden}")
+                   + (tr(f"; не выполнено: {', '.join(failed)}", f"; not done: {', '.join(failed)}") if failed else ""))
     return out

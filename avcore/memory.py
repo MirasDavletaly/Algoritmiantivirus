@@ -12,6 +12,8 @@ from ctypes import wintypes
 from dataclasses import dataclass
 from functools import lru_cache
 
+from .i18n import Texts, tr
+
 kernel32 = ctypes.WinDLL("kernel32", use_last_error=True)
 ntdll = ctypes.WinDLL("ntdll")
 psapi = ctypes.WinDLL("psapi", use_last_error=True)
@@ -26,7 +28,8 @@ PAGE_NOACCESS, PAGE_GUARD = 0x01, 0x100
 PROTECT = {0x01: "NA", 0x02: "R", 0x04: "RW", 0x08: "WC", 0x10: "X", 0x20: "RX", 0x40: "RWX", 0x80: "WCX"}
 EXECUTABLE = frozenset({0x10, 0x20, 0x40, 0x80})
 WRITABLE = frozenset({0x04, 0x08, 0x40, 0x80})
-MEM_TYPE = {MEM_IMAGE: "образ файла", MEM_MAPPED: "отображённая", MEM_PRIVATE: "приватная"}
+MEM_TYPE = Texts({MEM_IMAGE: ("образ файла", "file image"), MEM_MAPPED: ("отображённая", "mapped"),
+                  MEM_PRIVATE: ("приватная", "private")})
 ProcessBasicInformation, ProcessWow64Information, ProcessCommandLineInformation = 0, 26, 60
 ProcessProtectionInformation = 61
 ThreadQuerySetWin32StartAddress = 9
@@ -95,7 +98,8 @@ class Region:
         return not (self.protect & PAGE_GUARD or self.protect & 0xFF == PAGE_NOACCESS)
 
     def describe(self) -> str:
-        size = f"{self.size // 1024} КБ" if self.size < 2**20 else f"{self.size / 2**20:.1f} МБ"
+        size = (tr(f"{self.size // 1024} КБ", f"{self.size // 1024} KB") if self.size < 2**20
+                else tr(f"{self.size / 2**20:.1f} МБ", f"{self.size / 2**20:.1f} MB"))
         return f"0x{self.base:x}, {size}, {PROTECT.get(self.protect & 0xFF, hex(self.protect))}, " \
                f"{MEM_TYPE.get(self.type, hex(self.type))}"
 
@@ -239,7 +243,7 @@ class Process:
             t = [ctypes.c_ulonglong() for _ in range(4)]
             if kernel32.GetProcessTimes(self.h, *map(ctypes.byref, t)) and t[0].value != created:
                 self.close()
-                raise ctypes.WinError(87, "PID занят другим процессом")
+                raise ctypes.WinError(87, tr("PID занят другим процессом", "the PID belongs to another process"))
 
     def close(self) -> None:
         if self.h:

@@ -11,6 +11,7 @@ from dissect.ntfs import NTFS
 from dissect.util.stream import AlignedStream
 
 from . import winapi
+from .i18n import tr
 
 
 class RawError(OSError):
@@ -64,9 +65,9 @@ class RawReader:
                 stream = VolumeStream(guid.rstrip("\\"))
                 fs = (NTFS(stream), stream)
             except OSError as e:
-                fs = f"том не открыт: {e.strerror or e}"
+                fs = tr(f"том не открыт: {e.strerror or e}", f"volume could not be opened: {e.strerror or e}")
             except Exception as e:   # не NTFS (FAT32, ReFS) или повреждённая ФС
-                fs = f"том не прочитан как NTFS: {e}"
+                fs = tr(f"том не прочитан как NTFS: {e}", f"volume could not be read as NTFS: {e}")
             self._vols[guid] = fs
         if isinstance(fs, str):
             raise RawError(fs)
@@ -77,7 +78,7 @@ class RawReader:
         try:
             root = winapi.volume_root(path)
         except OSError as e:
-            raise RawError(f"не удалось определить том: {e}") from None
+            raise RawError(tr(f"не удалось определить том: {e}", f"could not determine the volume: {e}")) from None
         rel, stream = winapi.split_stream(path[len(root):])
         with self._lock:
             fs = self._volume(root)
@@ -85,14 +86,17 @@ class RawReader:
                 rec = fs.mft.get(rel)
                 size = rec.size(stream)
                 if size > limit:
-                    raise RawError(f"размер {size // 2**20} МБ больше лимита {limit // 2**20} МБ")
+                    raise RawError(tr(f"размер {size // 2**20} МБ больше лимита {limit // 2**20} МБ",
+                                      f"size {size // 2**20} MB is over the {limit // 2**20} MB limit"))
                 return rec.open(stream).read()
             except RawError:
                 raise
             except (FileNotFoundError, NotADirectoryError):
-                raise RawError(f"в MFT нет записи «{rel}{':' + stream if stream else ''}»") from None
+                name = rel + (":" + stream if stream else "")
+                raise RawError(tr(f"в MFT нет записи «{name}»", f'no MFT record "{name}"')) from None
             except Exception as e:
-                raise RawError(f"ошибка разбора MFT: {type(e).__name__}: {e}") from None
+                raise RawError(tr(f"ошибка разбора MFT: {type(e).__name__}: {e}",
+                                  f"MFT parsing error: {type(e).__name__}: {e}")) from None
 
     def listdir(self, path: str) -> dict[str, tuple[int, int]]:
         """{имя: (номер записи MFT, номер последовательности)} по индексу папки $I30 (без коротких имён 8.3).
@@ -100,7 +104,7 @@ class RawReader:
         try:
             root = winapi.volume_root(path)
         except OSError as e:
-            raise RawError(f"не удалось определить том: {e}") from None
+            raise RawError(tr(f"не удалось определить том: {e}", f"could not determine the volume: {e}")) from None
         with self._lock:
             fs = self._volume(root)
             try:
@@ -108,9 +112,10 @@ class RawReader:
                         for name, e in fs.mft.get(path[len(root):]).listdir(ignore_dos=True).items()
                         for ref in [e.header.FileReference]}
             except (FileNotFoundError, NotADirectoryError):
-                raise RawError(f"в MFT нет папки «{path}»") from None
+                raise RawError(tr(f"в MFT нет папки «{path}»", f'no folder "{path}" in the MFT')) from None
             except Exception as e:
-                raise RawError(f"ошибка разбора MFT: {type(e).__name__}: {e}") from None
+                raise RawError(tr(f"ошибка разбора MFT: {type(e).__name__}: {e}",
+                                  f"MFT parsing error: {type(e).__name__}: {e}")) from None
 
     def alive(self, path: str, ref: tuple[int, int]) -> bool:
         """Запись MFT из listdir занята тем же файлом: индекс папки на диске обновляется с задержкой,

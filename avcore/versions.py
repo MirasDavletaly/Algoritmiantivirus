@@ -10,6 +10,8 @@ import shutil
 import subprocess
 from pathlib import Path, PurePosixPath
 
+from .i18n import tr
+
 KEEP_FILES = ("abusech.key",)       # не входит в выпуски (репозиторий публичный): копируется из текущей версии
 _VERSION = re.compile(r"\d{1,6}(\.\d{1,6}){1,3}")
 _DEVICES = {"con", "prn", "aux", "nul", *(f"com{i}" for i in range(10)), *(f"lpt{i}" for i in range(10))}
@@ -19,7 +21,7 @@ _BAD_CHARS = re.compile(r'[<>:"|?*\\\x00-\x1f]')
 def parse(v: str) -> tuple[int, int, int, int]:
     """'0.2' → (0, 2, 0, 0): сравнимо, '0.2' == '0.2.0'."""
     if not isinstance(v, str) or not _VERSION.fullmatch(v):
-        raise ValueError(f"неверная версия: {v!r}")
+        raise ValueError(tr(f"неверная версия: {v!r}", f"invalid version: {v!r}"))
     t = tuple(map(int, v.split(".")))
     return t + (0,) * (4 - len(t))
 
@@ -31,9 +33,9 @@ def safe_rel(rel: str) -> PurePosixPath:
     for part in parts:
         if (not part or part in (".", "..") or _BAD_CHARS.search(part) or part[-1] in ". "
                 or part.split(".")[0].lower() in _DEVICES):
-            raise ValueError(f"недопустимый путь в выпуске: {rel!r}")
+            raise ValueError(tr(f"недопустимый путь в выпуске: {rel!r}", f"path not allowed in a release: {rel!r}"))
     if rel.lower() in KEEP_FILES:
-        raise ValueError(f"{rel} не может входить в выпуск")
+        raise ValueError(tr(f"{rel} не может входить в выпуск", f"{rel} cannot be part of a release"))
     return PurePosixPath(rel)
 
 
@@ -67,7 +69,8 @@ def link(root: Path, vdir: Path) -> None:
     """Сделать vdir текущей версией. Между двумя переименованиями app нет — repair() это чинит при следующем запуске."""
     app, new, old = root / "app", root / "app.new", root / "app.old"
     if os.path.lexists(app) and not os.path.isjunction(app):
-        raise OSError(f"{app} — обычная папка, а не ссылка на версию: переключать нечего")
+        raise OSError(tr(f"{app} — обычная папка, а не ссылка на версию: переключать нечего",
+                         f"{app} is a regular folder, not a link to a version: nothing to switch"))
     for j in (new, old):
         if os.path.isjunction(j):
             os.rmdir(j)                         # rmdir на junction удаляет ссылку, папка версии остаётся
@@ -97,7 +100,7 @@ def stage(root: Path, version: str, files: dict, have: dict[str, Path], download
     final, tmp = vers / version, vers / f".staging-{version}"
     cur = current(root)
     if cur and os.path.normcase(str(cur)) == os.path.normcase(str(final)):
-        raise ValueError(f"версия {version} — текущая")
+        raise ValueError(tr(f"версия {version} — текущая", f"version {version} is the current one"))
     for d in (final, tmp):                      # остатки прерванной попытки: эта версия ещё не была текущей
         if d.exists():
             shutil.rmtree(d)
@@ -107,7 +110,8 @@ def stage(root: Path, version: str, files: dict, have: dict[str, Path], download
             dst.parent.mkdir(parents=True, exist_ok=True)
             shutil.copyfile(have.get(m["sha256"]) or downloads / m["sha256"], dst)
             if dst.stat().st_size != m["size"] or sha256_file(dst) != m["sha256"]:
-                raise ValueError(f"{rel}: после записи не совпал SHA-256 — файл повреждён или подменён")
+                raise ValueError(tr(f"{rel}: после записи не совпал SHA-256 — файл повреждён или подменён",
+                                    f"{rel}: SHA-256 does not match after writing — the file is damaged or tampered with"))
         for name in KEEP_FILES:
             if keep_from and (keep_from / name).is_file():
                 shutil.copyfile(keep_from / name, tmp / name)

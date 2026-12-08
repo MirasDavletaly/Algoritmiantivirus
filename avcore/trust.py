@@ -12,6 +12,7 @@ import threading
 import uuid
 from ctypes import wintypes
 
+from .i18n import tr
 from .winapi import open_shared
 
 wintrust = ctypes.WinDLL("wintrust", use_last_error=True)
@@ -276,7 +277,7 @@ def authentihash(path: str) -> bytes:
     и LOLDrivers узнают файл, даже если его переподписали другим сертификатом. Бросает OSError."""
     admin = _cat_admin("SHA256")
     if admin is None:
-        raise OSError("контекст каталогов SHA-256 недоступен")
+        raise OSError(tr("контекст каталогов SHA-256 недоступен", "SHA-256 catalog context is unavailable"))
     with open_shared(path) as f:
         size = wintypes.DWORD(64)
         digest = (ctypes.c_ubyte * 64)()
@@ -317,6 +318,6 @@ def signature_text(t: dict | None) -> str:
     if not t:
         return ""
     if t["status"] == "valid":
-        return (t.get("signer") or "?") + (" (каталог)" if t.get("catalog") else "")
-    return {"unsigned": "нет подписи", "unchecked": "не проверена (MFT)", "unsupported": "—"}.get(
-        t["status"], "недействительна: " + t["status"])
+        return (t.get("signer") or "?") + (tr(" (каталог)", " (catalog)") if t.get("catalog") else "")
+    return {"unsigned": tr("нет подписи", "unsigned"), "unchecked": tr("не проверена (MFT)", "not checked (MFT)"),
+            "unsupported": "—"}.get(t["status"], tr("недействительна: ", "invalid: ") + t["status"])

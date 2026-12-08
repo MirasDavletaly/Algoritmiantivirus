@@ -8,17 +8,23 @@ import logging
 import re
 import threading
 
+from .i18n import Texts, tr
 from .winapi import volume_guid, volume_root
 
 log = logging.getLogger(__name__)
 
 GUID_RE = re.compile(r"\{[0-9A-Fa-f]{8}-[0-9A-Fa-f]{4}-[0-9A-Fa-f]{4}-[0-9A-Fa-f]{4}-[0-9A-Fa-f]{12}\}")
-CREATE_ERRORS = {
-    1: "отказано в доступе (нужны права администратора)", 2: "неверный аргумент", 3: "том не найден",
-    4: "том не поддерживает теневые копии", 5: "контекст не поддерживается", 6: "недостаточно места",
-    7: "том используется", 8: "достигнут лимит теневых копий", 9: "уже идёт другая операция VSS",
-    10: "поставщик VSS отказал", 11: "поставщик VSS не зарегистрирован", 12: "сбой поставщика VSS",
-}
+CREATE_ERRORS = Texts({
+    1: ("отказано в доступе (нужны права администратора)", "access denied (administrator rights needed)"),
+    2: ("неверный аргумент", "invalid argument"), 3: ("том не найден", "volume not found"),
+    4: ("том не поддерживает теневые копии", "the volume does not support shadow copies"),
+    5: ("контекст не поддерживается", "context not supported"), 6: ("недостаточно места", "not enough space"),
+    7: ("том используется", "volume in use"), 8: ("достигнут лимит теневых копий", "shadow copy limit reached"),
+    9: ("уже идёт другая операция VSS", "another VSS operation is already running"),
+    10: ("поставщик VSS отказал", "the VSS provider refused"),
+    11: ("поставщик VSS не зарегистрирован", "the VSS provider is not registered"),
+    12: ("сбой поставщика VSS", "VSS provider failure"),
+})
 
 
 class VssError(Exception):
@@ -54,20 +60,24 @@ def create(volume: str) -> tuple[str, str]:
         out = cls.ExecMethod_("Create", params)
         rc = out.Properties_.Item("ReturnValue").Value
         if rc and not _provider_installed():
-            raise VssError("служба swprv («Программный поставщик теневого копирования») удалена из системы — "
-                           "теневые копии и точки восстановления на этом компьютере не работают")
+            raise VssError(tr("служба swprv («Программный поставщик теневого копирования») удалена из системы — "
+                              "теневые копии и точки восстановления на этом компьютере не работают",
+                              'the swprv service ("Microsoft Software Shadow Copy Provider") has been removed from '
+                              "the system, so shadow copies and restore points do not work on this computer"))
         if rc:
-            raise VssError(f"теневая копия не создана: {CREATE_ERRORS.get(rc, f'код {rc}')}")
+            why = CREATE_ERRORS.get(rc) or tr(f"код {rc}", f"code {rc}")
+            raise VssError(tr(f"теневая копия не создана: {why}", f"shadow copy not created: {why}"))
         sid = out.Properties_.Item("ShadowID").Value
         if not GUID_RE.fullmatch(sid or ""):
-            raise VssError(f"WMI вернул некорректный ID теневой копии: {sid!r}")
+            raise VssError(tr(f"WMI вернул некорректный ID теневой копии: {sid!r}",
+                              f"WMI returned an invalid shadow copy ID: {sid!r}"))
         return sid, wmi.Get(f"Win32_ShadowCopy.ID='{sid}'").DeviceObject
     except ImportError:
-        raise VssError("нет pywin32 (pip install pywin32)") from None
+        raise VssError(tr("нет pywin32 (pip install pywin32)", "pywin32 is missing (pip install pywin32)")) from None
     except VssError:
         raise
     except Exception as e:   # pywintypes.com_error: служба VSS отключена, нет WMI (WinPE) и т.п.
-        raise VssError(f"ошибка WMI/VSS: {e}") from None
+        raise VssError(tr(f"ошибка WMI/VSS: {e}", f"WMI/VSS error: {e}")) from None
 
 
 def delete(sid: str) -> None:
@@ -92,7 +102,7 @@ class Snapshots:
             root = volume_root(path)
             guid = volume_guid(root)
         except OSError as e:
-            raise VssError(f"не удалось определить том: {e}") from None
+            raise VssError(tr(f"не удалось определить том: {e}", f"could not determine the volume: {e}")) from None
         with self._lock:
             snap = self._vols.get(guid)
             if snap is None:
@@ -104,7 +114,7 @@ class Snapshots:
                 except VssError as e:
                     snap = str(e)
                     shown = root[4:] if root.startswith('\\\\?\\') else root
-                    self.errors.append(f"том {shown}: {snap}")
+                    self.errors.append(tr(f"том {shown}: {snap}", f"volume {shown}: {snap}"))
                     log.info("Теневая копия тома %s недоступна: %s", shown, snap)
                 self._vols[guid] = snap
         if isinstance(snap, str):

@@ -39,6 +39,7 @@ import win32file
 
 from . import cmdline, config, etw, files, jobs, memory, persistence, processes, quarantine
 from .db import Database
+from .i18n import Texts, tr
 from .models import Finding, Severity
 from .winapi import (DELETE, FILE_ADD_FILE, FILE_CREATE, FILE_FLAG_BACKUP_SEMANTICS, FILE_NON_DIRECTORY_FILE, FILE_OPEN,
                      FILE_WRITE_ATTRIBUTES, GENERIC_READ, GENERIC_WRITE, delete_by_handle, is_admin, open_at, open_handle,
@@ -74,7 +75,7 @@ REG_FILTER = 0x1 | 0x4                       # REG_NOTIFY_CHANGE_NAME | REG_NOTI
 
 DECOY_NAME = "!avdecoy-do-not-touch.docx"     # «!» — в начале списка файлов папки, шифровальщик дойдёт до неё первой
 DECOY_DATA = b"PK\x03\x04\x14\x00\x00\x00\x08\x00" + (
-    "Файл-приманка антивируса. Не изменяйте его: если его зашифруют, монитор поймёт, что работает шифровальщик.\n"
+    "Файл-приманка антивируса. Не изменяйте его: если его зашифруют, монитор поймёт, что работает шифровальщик.\n"  # i18n: keep — содержимое на диске, по нему узнаётся приманка
     .encode("utf-8")) * 30
 
 NEVER_SUSPEND = processes.CRITICAL | processes.PSEUDO | frozenset({
@@ -134,7 +135,7 @@ class Alert:
     notify: bool = True          # всплывающее уведомление (иначе — только в списке событий)
     id: int = 0
     at: str = ""
-    state: str = "новое"
+    state: str = "новое"         # i18n: keep — состояние в базе (данные); подпись — STATE_NAME
     created: float = 0.0         # время запуска процесса pid: PID могут выдать другому процессу, его не трогаем
 
     @classmethod
@@ -145,7 +146,12 @@ class Alert:
                    d.get("created", 0.0))
 
 
-ACTED = {"kill": "процесс завершён", "resume": "возобновлён — это вы", "suspend": "приостановлен вами"}
+ACTED = {"kill": "процесс завершён", "resume": "возобновлён — это вы", "suspend": "приостановлен вами"}  # i18n: keep — в базе
+# Состояния события в базе — всегда по-русски (данные в базах пользователей, их сверяют окно и тесты) → подпись
+STATE_NAME = Texts({ru: (ru, en) for ru, en in (
+    ("новое", "new"), ("просмотрено", "reviewed"), ("обезврежено", "neutralized"), ("разрешён", "allowed"),
+    ("процесс завершён", "process ended"), ("возобновлён — это вы", "resumed — it was you"),
+    ("приостановлен вами", "suspended by you"))})
 
 
 def created(pid: int) -> float:
@@ -159,7 +165,7 @@ def act(db: Database, a: Alert, action: str) -> str:
     """Решение пользователя по процессу события: kill | resume | suspend → что сделано. Процесса уже нет или PID
     теперь у другого процесса → ProcessLookupError; нет прав → PermissionError."""
     if not a.pid or not a.created:
-        raise ProcessLookupError(f"процесса PID {a.pid} из этого события уже нет")
+        raise ProcessLookupError(_gone(a.pid))
     try:
         if action == "kill":
             kill(a.pid, a.created)
@@ -171,10 +177,15 @@ def act(db: Database, a: Alert, action: str) -> str:
         else:
             raise ValueError(action)
     except PermissionError:
-        raise PermissionError(5, "нет прав — процесс запущен от администратора или системы") from None
+        raise PermissionError(5, tr("нет прав — процесс запущен от администратора или системы",
+                                    "access denied — the process runs as administrator or system")) from None
     a.state = ACTED[action]
     db.ev_update(a.id, a.state)
-    return f"PID {a.pid}: {a.state}"
+    return f"PID {a.pid}: {STATE_NAME[a.state]}"
+
+
+def _gone(pid: int) -> str:
+    return tr(f"процесса PID {pid} из этого события уже нет", f"the process PID {pid} from this event no longer exists")
 
 
 def finding_dict(f: Finding) -> dict:
@@ -214,17 +225,24 @@ def looks_encrypted(path: str, old_path: str = "", data: bytes | None = None) ->
     if ext in MAGIC:
         if data.startswith(MAGIC[ext]):
             return None
-        return f"{name}: содержимое не похоже на {ext} (нет заголовка этого формата), энтропия {h:.2f} бит/байт", 1.0
+        return tr(f"{name}: содержимое не похоже на {ext} (нет заголовка этого формата), энтропия {h:.2f} бит/байт",
+                  f"{name}: the content does not look like {ext} (no header of this format), entropy {h:.2f} bits/byte"), 1.0
     if ext in FTYP:
-        return None if data[4:8] == b"ftyp" else (f"{name}: содержимое не похоже на {ext}, энтропия {h:.2f}", 1.0)
+        return None if data[4:8] == b"ftyp" else (tr(f"{name}: содержимое не похоже на {ext}, энтропия {h:.2f}",
+                                                     f"{name}: the content does not look like {ext}, entropy {h:.2f}"), 1.0)
     if old_ext in KNOWN and ext != old_ext:
-        return (f"{os.path.basename(old_path)} переименован в {name}, а содержимое — случайные данные (энтропия "
-                f"{h:.2f}) — так шифровальщики помечают зашифрованные файлы", 1.0)
+        old = os.path.basename(old_path)
+        return tr(f"{old} переименован в {name}, а содержимое — случайные данные (энтропия "
+                  f"{h:.2f}) — так шифровальщики помечают зашифрованные файлы",
+                  f"{old} was renamed to {name}, and the content is random data (entropy "
+                  f"{h:.2f}) — this is how ransomware marks encrypted files"), 1.0
     if ext in TEXT:
-        return f"{name}: текстовый файл, а содержимое — случайные данные (энтропия {h:.2f})", 1.0
+        return tr(f"{name}: текстовый файл, а содержимое — случайные данные (энтропия {h:.2f})",
+                  f"{name}: a text file, but the content is random data (entropy {h:.2f})"), 1.0
     if ext in RANDOM_OK:
         return None
-    return f"{name}: новый файл с неизвестным расширением «{ext or 'без расширения'}» и случайным содержимым", WEAK_WEIGHT
+    return tr(f"{name}: новый файл с неизвестным расширением «{ext or 'без расширения'}» и случайным содержимым",
+              f"{name}: a new file with an unknown extension \"{ext or 'no extension'}\" and random content"), WEAK_WEIGHT
 
 
 # ---------- процессы. Действие — через дескриптор, открытый ДО сверки времени запуска: пока он открыт, PID не
@@ -235,11 +253,11 @@ def _with_process(pid: int, access: int, started: float | None, fn) -> None:
     if not h:
         err = ctypes.get_last_error()
         if err == 87:                                    # ERROR_INVALID_PARAMETER — такого PID нет
-            raise ProcessLookupError(f"процесса PID {pid} из этого события уже нет")
+            raise ProcessLookupError(_gone(pid))
         raise ctypes.WinError(err)
     try:
         if started is not None and created(pid) != started:
-            raise ProcessLookupError(f"процесса PID {pid} из этого события уже нет")
+            raise ProcessLookupError(_gone(pid))
         fn(h)
     finally:
         kernel32.CloseHandle(h)
@@ -349,7 +367,8 @@ def plant_decoys(roots: list[str]) -> set[str]:
             d = _open_dir(root)
             try:
                 if not user_could(d, FILE_ADD_FILE):
-                    raise PermissionError(5, "пользователь без прав администратора сам не может создавать в ней файлы")
+                    raise PermissionError(5, tr("пользователь без прав администратора сам не может создавать в ней файлы",
+                                                "a user without administrator rights cannot create files in it"))
                 try:
                     h = open_at(d, DECOY_NAME, GENERIC_WRITE | FILE_WRITE_ATTRIBUTES, FILE_CREATE, FILE_NON_DIRECTORY_FILE)
                 except FileExistsError:
@@ -448,7 +467,7 @@ class Monitor:
             self.decoys = plant_decoys(self.docs)
         self._stop_handle = win32event.CreateEvent(None, True, False, None)
         for root in self.docs + self.drops + ([tasks_dir] if self.admin else []):
-            self._thread(f"папка {root}", self._watch, root)
+            self._thread(tr(f"папка {root}", f"folder {root}"), self._watch, root)
         if self.admin:
             try:
                 self.etw = etw.Session(SESSION, {
@@ -458,22 +477,29 @@ class Monitor:
                 self.etw.start()
             except OSError as e:
                 self.etw = None
-                self.problems.append(f"события ETW недоступны ({e.strerror or e}) — процессы опрашиваются раз в "
-                                     f"секунду, виновник шифрования — по счётчикам записи")
+                why = e.strerror or e
+                self.problems.append(tr(f"события ETW недоступны ({why}) — процессы опрашиваются раз в "
+                                        f"секунду, виновник шифрования — по счётчикам записи",
+                                        f"ETW events are not available ({why}) — processes are polled once a "
+                                        f"second, the encryption culprit is found by write counters"))
         if not self.etw:
-            self._thread("опрос процессов", self._poll_processes)
-        self._thread("анализ файлов", self._analyze)
-        self._thread("проверка файлов", self._scan_worker)
-        self._thread("проверка процессов", self._proc_worker)
-        self._thread("автозапуск", self._autoruns)
-        self.mode = ("полный: администратор, события ETW" if self.etw else
-                     "ограниченный: без прав администратора" if not self.admin else
-                     "администратор, без событий ETW")
+            self._thread(tr("опрос процессов", "process polling"), self._poll_processes)
+        self._thread(tr("анализ файлов", "file analysis"), self._analyze)
+        self._thread(tr("проверка файлов", "file scan"), self._scan_worker)
+        self._thread(tr("проверка процессов", "process scan"), self._proc_worker)
+        self._thread(tr("автозапуск", "autorun"), self._autoruns)
+        self.mode = (tr("полный: администратор, события ETW", "full: administrator, ETW events") if self.etw else
+                     tr("ограниченный: без прав администратора", "limited: no administrator rights") if not self.admin
+                     else tr("администратор, без событий ETW", "administrator, no ETW events"))
         self._heartbeat()
-        self._emit(Alert("status", Severity.INFO, f"Монитор запущен ({self.mode})", "",
-                         [f"Папки документов: {', '.join(self.docs) or 'нет'}",
-                          f"Папки новых файлов: {', '.join(self.drops) or 'нет'}",
-                          f"Приманок: {len(self.decoys)}", *self.problems, *warnings], notify=False))
+        none = tr("нет", "none")
+        self._emit(Alert("status", Severity.INFO, tr(f"Монитор запущен ({self.mode})", f"Monitor started ({self.mode})"),
+                         "", [tr(f"Папки документов: {', '.join(self.docs) or none}",
+                                 f"Document folders: {', '.join(self.docs) or none}"),
+                              tr(f"Папки новых файлов: {', '.join(self.drops) or none}",
+                                 f"New-file folders: {', '.join(self.drops) or none}"),
+                              tr(f"Приманок: {len(self.decoys)}", f"Decoys: {len(self.decoys)}"),
+                              *self.problems, *warnings], notify=False))
         return self.mode
 
     def stop(self) -> None:
@@ -485,7 +511,7 @@ class Monitor:
         for t in self.threads:
             t.join(5)
         self.db.set_meta("monitor", "")
-        self._emit(Alert("status", Severity.INFO, "Монитор остановлен", notify=False))
+        self._emit(Alert("status", Severity.INFO, tr("Монитор остановлен", "Monitor stopped"), notify=False))
 
     def _thread(self, name: str, fn, *args) -> None:
         def run():
@@ -493,7 +519,8 @@ class Monitor:
                 fn(*args)
             except Exception:
                 log.exception("Поток монитора «%s» остановлен ошибкой", name)
-                self.problems.append(f"поток «{name}» остановлен ошибкой (см. журнал)")
+                self.problems.append(tr(f"поток «{name}» остановлен ошибкой (см. журнал)",
+                                        f"thread \"{name}\" stopped with an error (see the log)"))
             finally:
                 self.db.close()                 # соединение этого потока
         t = threading.Thread(target=run, name=f"monitor: {name}", daemon=True)
@@ -522,12 +549,18 @@ class Monitor:
     def _heartbeat(self) -> None:
         if self.etw and not self.etw.alive() and not self.stop_event.is_set():
             self.etw = None
-            self.problems.append("приём событий ETW остановлен (сессию остановили) — процессы опрашиваются раз в секунду")
-            self.mode = "администратор, без событий ETW"
-            self._thread("опрос процессов", self._poll_processes)
-            self._emit(Alert("status", Severity.MEDIUM, "Монитор: приём событий ETW остановлен", "",
-                             ["Сессию трассировки остановил администратор или Windows. Монитор продолжает работать: "
-                              "процессы опрашиваются раз в секунду, виновник шифрования — по счётчикам записи."]))
+            self.problems.append(tr("приём событий ETW остановлен (сессию остановили) — процессы опрашиваются раз в секунду",
+                                    "receiving ETW events stopped (the session was stopped) — processes are polled once "
+                                    "a second"))
+            self.mode = tr("администратор, без событий ETW", "administrator, no ETW events")
+            self._thread(tr("опрос процессов", "process polling"), self._poll_processes)
+            self._emit(Alert("status", Severity.MEDIUM, tr("Монитор: приём событий ETW остановлен",
+                                                           "Monitor: receiving ETW events stopped"), "",
+                             [tr("Сессию трассировки остановил администратор или Windows. Монитор продолжает работать: "
+                                 "процессы опрашиваются раз в секунду, виновник шифрования — по счётчикам записи.",
+                                 "The trace session was stopped by an administrator or Windows. The monitor keeps "
+                                 "working: processes are polled once a second, the encryption culprit is found by write "
+                                 "counters.")]))
         self.db.set_meta("monitor", json.dumps({
             "pid": os.getpid(), "at": datetime.now().isoformat(timespec="seconds"), "mode": self.mode,
             "etw": bool(self.etw), "lost": self.etw.lost() if self.etw else 0, "dropped": self.stats["dropped"],
@@ -541,7 +574,8 @@ class Monitor:
                                      win32con.FILE_SHARE_DELETE, None, win32con.OPEN_EXISTING,
                                      win32con.FILE_FLAG_BACKUP_SEMANTICS | win32con.FILE_FLAG_OVERLAPPED, None)
         except pywintypes.error as e:
-            self.problems.append(f"папка {root} не отслеживается: {e.strerror}")
+            self.problems.append(tr(f"папка {root} не отслеживается: {e.strerror}",
+                                    f"folder {root} is not watched: {e.strerror}"))
             return
         ov = pywintypes.OVERLAPPED()
         ov.hEvent = win32event.CreateEvent(None, True, False, None)
@@ -569,7 +603,8 @@ class Monitor:
                         self.stats["dropped"] += 1
         except pywintypes.error as e:
             if not self.stop_event.is_set():
-                self.problems.append(f"слежение за {root} прервано: {e.strerror}")
+                self.problems.append(tr(f"слежение за {root} прервано: {e.strerror}",
+                                        f"watching {root} was interrupted: {e.strerror}"))
         finally:
             h.Close()
 
@@ -663,9 +698,11 @@ class Monitor:
                 self.decoys = set()             # выключены в окне — оно их и убрало
                 return
             if action == RENAMED_NEW:
-                self._hit(path, f"файл-приманка {DECOY_NAME} переименован в {os.path.basename(path)}", DECOY_WEIGHT, t)
+                new = os.path.basename(path)
+                self._hit(path, tr(f"файл-приманка {DECOY_NAME} переименован в {new}",
+                                   f"decoy file {DECOY_NAME} was renamed to {new}"), DECOY_WEIGHT, t)
             elif action == REMOVED:
-                self._hit(path, f"файл-приманка {DECOY_NAME} удалён", 2.0, t)
+                self._hit(path, tr(f"файл-приманка {DECOY_NAME} удалён", f"decoy file {DECOY_NAME} was deleted"), 2.0, t)
             elif action == MODIFIED:
                 pending_content[path] = (t + CONTENT_QUIET, "")
             return
@@ -689,7 +726,8 @@ class Monitor:
             except OSError:
                 return
             if data != DECOY_DATA:
-                self._hit(path, f"файл-приманка {DECOY_NAME} переписан — его содержимое изменено", DECOY_WEIGHT, now)
+                self._hit(path, tr(f"файл-приманка {DECOY_NAME} переписан — его содержимое изменено",
+                                   f"decoy file {DECOY_NAME} was overwritten — its content changed"), DECOY_WEIGHT, now)
             return
         r = looks_encrypted(path, old)
         if not r:
@@ -697,7 +735,9 @@ class Monitor:
         reason, weight = r
         folder = os.path.dirname(os.path.normcase(path))
         if weight < 1 and any(t >= now - RANSOM_WINDOW and d == folder for t, d in self.deletions):
-            weight, reason = 1.0, reason + "; рядом только что удалён документ (зашифрованная копия вместо оригинала)"
+            weight, reason = 1.0, reason + tr("; рядом только что удалён документ (зашифрованная копия вместо оригинала)",
+                                              "; a document next to it was just deleted (an encrypted copy in place of "
+                                              "the original)")
         self._hit(path, reason, weight, now)
 
     def _hit(self, path: str, reason: str, weight: float, now: float) -> None:
@@ -722,9 +762,12 @@ class Monitor:
         if ops:
             pid, n = ops.most_common(1)[0]
             if n >= 3:
-                return pid, (f"Виновник — по событиям ETW: этот процесс переименовал, удалил или создал {n} файлов в "
-                             f"папках документов за время атаки"), True
-        hint = "" if self.admin else "; точно виновника показывают события ETW — запустите монитор от администратора"
+                return pid, tr(f"Виновник — по событиям ETW: этот процесс переименовал, удалил или создал {n} файлов в "
+                               f"папках документов за время атаки",
+                               f"Culprit found by ETW events: this process renamed, deleted or created {n} files in "
+                               f"document folders during the attack"), True
+        hint = "" if self.admin else tr("; точно виновника показывают события ETW — запустите монитор от администратора",
+                                        "; ETW events show the culprit exactly — run the monitor as administrator")
         cur, now = memory.write_counters(), time.monotonic()
         older = [ts for ts in self.samples if ts[0] <= since - SAMPLE_EVERY]
         t0, base = older[-1] if older else (self.samples[0] if self.samples else (now, {}))
@@ -736,8 +779,10 @@ class Monitor:
             except OSError:
                 pass
         if size < COUNTER_MIN:
-            return None, (f"Процесс не определён: испорчено мало данных ({size // 1024} КБ) — по счётчикам записи "
-                          f"виновника не отличить от других программ" + hint), False
+            return None, tr(f"Процесс не определён: испорчено мало данных ({size // 1024} КБ) — по счётчикам записи "
+                            f"виновника не отличить от других программ",
+                            f"Process not identified: too little data was damaged ({size // 1024} KB) — write counters "
+                            f"cannot tell the culprit from other programs") + hint, False
         lo, hi = size * 0.9, size * 4 + 4 * 2**20
         cands = [(b, o, pid) for pid, (o, b) in ((pid, (o - base.get(pid, (0, 0))[0], b - base.get(pid, (0, 0))[1]))
                                                   for pid, (o, b) in cur.items() if pid not in (0, 4, me))
@@ -745,41 +790,59 @@ class Monitor:
         fit = [c for c in cands if c[0] <= hi]
         if len(fit) == 1:
             b, o, pid = fit[0]
-            how = (f"Виновник — по счётчикам записи: процесс записал {b / 2**20:.1f} МБ ({o} операций записи) за время "
-                   f"атаки; испорченные файлы весят {size / 2**20:.1f} МБ, и из всех процессов только он записал от "
-                   f"{lo / 2**20:.1f} до {hi / 2**20:.1f} МБ")
+            how = tr(f"Виновник — по счётчикам записи: процесс записал {b / 2**20:.1f} МБ ({o} операций записи) за время "
+                     f"атаки; испорченные файлы весят {size / 2**20:.1f} МБ, и из всех процессов только он записал от "
+                     f"{lo / 2**20:.1f} до {hi / 2**20:.1f} МБ",
+                     f"Culprit found by write counters: the process wrote {b / 2**20:.1f} MB ({o} write operations) "
+                     f"during the attack; the damaged files take {size / 2**20:.1f} MB, and of all processes only it "
+                     f"wrote from {lo / 2**20:.1f} to {hi / 2**20:.1f} MB")
             exe = proc_info(pid)[1]
             if exe and (self._look(exe)[1] or {}).get("ms"):
-                return pid, how + ("; но файл подписан Microsoft, а счётчики не показывают, какие файлы он писал, — "
-                                   "без вашего решения не приостановлен" + hint), False
+                return pid, how + tr("; но файл подписан Microsoft, а счётчики не показывают, какие файлы он писал, — "
+                                     "без вашего решения не приостановлен",
+                                     "; but the file is signed by Microsoft, and the counters do not show which files "
+                                     "it wrote — not suspended without your decision") + hint, False
             if prior:
                 tp, ps = prior[-1]
                 rate_before = (base.get(pid, (0, 0))[1] - ps.get(pid, (0, 0))[1]) / max(t0 - tp, 1.0)
                 if rate_before * 4 > b / max(now - t0, 1.0):
-                    return pid, how + (f"; но он и до атаки писал на диск почти так же ({rate_before / 1024:.0f} КБ/с) "
-                                       f"— без вашего решения не приостановлен" + hint), False
+                    return pid, how + tr(f"; но он и до атаки писал на диск почти так же ({rate_before / 1024:.0f} КБ/с) "
+                                         f"— без вашего решения не приостановлен",
+                                         f"; but it was writing to disk almost as much before the attack "
+                                         f"({rate_before / 1024:.0f} KB/s) — not suspended without your decision") + hint, \
+                        False
             return pid, how + hint, True
         if not cands:
-            return None, ("Процесс не определён: ни один процесс не записал столько данных (запись через отображение "
-                          "файла в память счётчики не видят)" + hint), False
+            return None, tr("Процесс не определён: ни один процесс не записал столько данных (запись через отображение "
+                            "файла в память счётчики не видят)",
+                            "Process not identified: no process wrote that much data (the counters do not see writes "
+                            "through a file mapped into memory)") + hint, False
         near = sorted(cands, key=lambda c: abs(math.log(c[0] / max(size, 1))))[:3]
-        names = ", ".join(f"{proc_info(p)[0]} (PID {p}, {b / 2**20:.1f} МБ)" for b, _, p in near)
-        return None, (f"Процесс не определён однозначно: испорчено {size / 2**20:.1f} МБ, а много записывали {names} — "
-                      f"никто не приостановлен" + hint), False
+        names = ", ".join(f"{proc_info(p)[0]} (PID {p}, {b / 2**20:.1f} {tr('МБ', 'MB')})" for b, _, p in near)
+        return None, tr(f"Процесс не определён однозначно: испорчено {size / 2**20:.1f} МБ, а много записывали {names} — "
+                        f"никто не приостановлен",
+                        f"Process not clearly identified: {size / 2**20:.1f} MB damaged, and several processes wrote a "
+                        f"lot: {names} — none was suspended") + hint, False
 
     def try_suspend(self, pid: int, name: str) -> tuple[bool, str]:
         if pid == os.getpid() or name.lower() in NEVER_SUSPEND:
-            return False, (f"Процесс {name} (PID {pid}) — часть Windows: не приостановлен, чтобы не нарушить работу "
-                           "системы. Если это не вы — перезагрузите компьютер и запустите офлайн-проверку.")
+            return False, tr(f"Процесс {name} (PID {pid}) — часть Windows: не приостановлен, чтобы не нарушить работу "
+                             "системы. Если это не вы — перезагрузите компьютер и запустите офлайн-проверку.",
+                             f"Process {name} (PID {pid}) is part of Windows: not suspended so as not to disrupt the "
+                             "system. If this was not you, restart the computer and run an offline scan.")
         if _trusted(self.db, pid):
-            return False, f"Процесс {name} (PID {pid}) вы уже возобновили («это я») — не приостановлен."
+            return False, tr(f"Процесс {name} (PID {pid}) вы уже возобновили («это я») — не приостановлен.",
+                             f"You already resumed process {name} (PID {pid}) (\"it was me\") — not suspended.")
         try:
             suspend(pid)
         except OSError as e:
-            return False, f"Процесс {name} (PID {pid}) приостановить не удалось: {e}"
+            return False, tr(f"Процесс {name} (PID {pid}) приостановить не удалось: {e}",
+                             f"Process {name} (PID {pid}) could not be suspended: {e}")
         self.suspended.add(pid)
-        return True, (f"Процесс {name} (PID {pid}) приостановлен — он ничего не делает, но не завершён. Решите: "
-                      f"завершить (и поместить файл в карантин) или возобновить, если это вы.")
+        return True, tr(f"Процесс {name} (PID {pid}) приостановлен — он ничего не делает, но не завершён. Решите: "
+                        f"завершить (и поместить файл в карантин) или возобновить, если это вы.",
+                        f"Process {name} (PID {pid}) is suspended — it does nothing, but it is not ended. Decide: "
+                        f"end it (and quarantine the file) or resume it if it was you.")
 
     def _incident(self, now: float) -> None:
         hits = sorted(self.hits.values())
@@ -788,17 +851,20 @@ class Monitor:
         pid, how, auto = self.culprit([h[1] for h in hits], hits[0][0])
         name, exe = proc_info(pid) if pid else ("", "")
         suspended, note = self.try_suspend(pid, name) if pid and auto else (False, "")
-        reasons = [f"За {max(1.0, hits[-1][0] - hits[0][0]):.0f} с {len(hits)} файлов в папках документов изменены "
-                   f"так, как это делают шифровальщики:"] + [h[2] for h in hits[:12]]
-        reasons += [f"… и ещё {len(hits) - 12}"] if len(hits) > 12 else []
-        reasons += [how] + ([f"Файл процесса: {exe}"] if exe else []) + ([note] if note else [])
-        finding = {"module": "realtime", "title": f"Шифровальщик (поведение): {name}", "path": exe,
-                   "severity": "HIGH", "confidence": 80, "reasons": reasons, "evidence": {"pid": pid},
+        secs = max(1.0, hits[-1][0] - hits[0][0])
+        reasons = [tr(f"За {secs:.0f} с {len(hits)} файлов в папках документов изменены "
+                      f"так, как это делают шифровальщики:",
+                      f"In {secs:.0f} s, {len(hits)} files in document folders were changed "
+                      f"the way ransomware does it:")] + [h[2] for h in hits[:12]]
+        reasons += [tr(f"… и ещё {len(hits) - 12}", f"… and {len(hits) - 12} more")] if len(hits) > 12 else []
+        reasons += [how] + ([tr(f"Файл процесса: {exe}", f"Process file: {exe}")] if exe else []) + ([note] if note else [])
+        finding = {"module": "realtime", "title": tr(f"Шифровальщик (поведение): {name}", f"Ransomware (behavior): {name}"),
+                   "path": exe, "severity": "HIGH", "confidence": 80, "reasons": reasons, "evidence": {"pid": pid},
                    "action": "quarantine"} if exe else None
         actions = ((["kill"] if pid else []) + (["resume"] if suspended else ["suspend"] if pid and not auto else [])
                    + (["quarantine"] if exe else []))
-        self._emit(Alert("ransomware", Severity.HIGH, "Похоже на шифровальщик" + (f": {name} (PID {pid})" if pid else ""),
-                         exe or hits[0][1], reasons, pid or 0, actions, finding))
+        self._emit(Alert("ransomware", Severity.HIGH, tr("Похоже на шифровальщик", "Looks like ransomware")
+                         + (f": {name} (PID {pid})" if pid else ""), exe or hits[0][1], reasons, pid or 0, actions, finding))
 
     def _scan_worker(self) -> None:
         while not self.stop_event.is_set():
@@ -818,8 +884,9 @@ class Monitor:
             for o in outs:
                 f = o.finding
                 if f:
-                    self._emit(Alert("file", f.severity, f"Угроза в новом файле: {os.path.basename(f.path)}", f.path,
-                                     f.reasons, 0, ["quarantine", "allow"], finding_dict(f),
+                    base = os.path.basename(f.path)
+                    self._emit(Alert("file", f.severity, tr(f"Угроза в новом файле: {base}", f"Threat in a new file: {base}"),
+                                     f.path, f.reasons, 0, ["quarantine", "allow"], finding_dict(f),
                                      notify=f.severity >= Severity.MEDIUM))
 
     # --- процессы
@@ -871,7 +938,8 @@ class Monitor:
             ok, note = self.try_suspend(pid, name)
             reasons.append(note)
             actions += ["resume"] if ok else []
-        a = Alert("process", finding.severity, f"Запущен подозрительный процесс: {name} (PID {pid})", finding.path,
+        a = Alert("process", finding.severity, tr(f"Запущен подозрительный процесс: {name} (PID {pid})",
+                                                  f"Suspicious process started: {name} (PID {pid})"), finding.path,
                   reasons, pid, actions, finding_dict(finding))
         self._emit(a)
         return a
@@ -920,20 +988,25 @@ class Monitor:
             f = found.get((e.category, e.location, e.name))
             ev = {"category": e.category, "location": e.location, "name": e.name, "command": e.command}
             plan = quarantine.entry_plan(ev)
+            sig = row['signature'] or tr("нет", "none")
             reasons = list(f.reasons) if f else [
-                f"Где: {e.location}" + (f" (пользователь {e.user})" if e.user else ""), f"Что запускается: {e.command}",
-                f"Подпись файла: {row['signature'] or 'нет'}"]
+                tr(f"Где: {e.location}", f"Where: {e.location}") + (
+                    tr(f" (пользователь {e.user})", f" (user {e.user})") if e.user else ""),
+                tr(f"Что запускается: {e.command}", f"What runs: {e.command}"),
+                tr(f"Подпись файла: {sig}", f"File signature: {sig}")]
             if not isinstance(plan, tuple):
-                reasons.append(f"Отключить автоматически нельзя: {plan}")
+                reasons.append(tr(f"Отключить автоматически нельзя: {plan}", f"Cannot be disabled automatically: {plan}"))
+            shown = e.name or tr("(по умолчанию)", "(default)")
+            cat = persistence.CATEGORY_NAME.get(e.category, e.category)
             finding = finding_dict(f) if f else {
-                "module": "autoruns", "title": f"Автозапуск — {e.category}: {e.name or '(по умолчанию)'}",
+                "module": "autoruns", "title": tr(f"Автозапуск — {e.category}: {shown}", f"Autorun — {cat}: {shown}"),
                 "path": e.target or e.location, "severity": "INFO", "confidence": 0, "reasons": reasons,
                 "evidence": ev, "action": "review"}
             actions = (["disable"] if isinstance(plan, tuple) else []) + \
                       (["quarantine"] if f and f.action == "quarantine" else [])
             a = Alert("autorun", f.severity if f else Severity.INFO,
-                      f"Новая запись автозапуска: {e.category} — {e.name or '(по умолчанию)'}", e.target or e.location,
-                      reasons, 0, actions, finding, notify=bool(f) or not row["ms"])
+                      tr(f"Новая запись автозапуска: {e.category} — {shown}", f"New autorun entry: {cat} — {shown}"),
+                      e.target or e.location, reasons, 0, actions, finding, notify=bool(f) or not row["ms"])
             if self._emit(a):
                 out.append(a)
         return out
@@ -968,7 +1041,7 @@ def _scode(e: pywintypes.com_error) -> int:
 def _com_error(e: pywintypes.com_error) -> OSError:
     code = _scode(e)
     if code == -2147024891:                                    # E_ACCESSDENIED
-        return PermissionError(5, "нужны права администратора")
+        return PermissionError(5, tr("нужны права администратора", "administrator rights are required"))
     return OSError(e.excepinfo[2] if e.excepinfo and e.excepinfo[2] else
                    f"{win32api.FormatMessage(code & 0xFFFFFFFF).strip()} (0x{code & 0xFFFFFFFF:08X})")
 
@@ -993,12 +1066,15 @@ def install_autostart(exe: str, args: list[str]) -> None:
     if getattr(sys, "frozen", False):
         from . import install                       # не на уровне модуля: install сам импортирует realtime
         if not install.is_installed(Path(exe).parent):
-            raise PermissionError("монитор с наивысшими правами запускается только из установленной программы — "
-                                  "сначала установите её (avscan install)")
+            raise PermissionError(tr("монитор с наивысшими правами запускается только из установленной программы — "
+                                     "сначала установите её (avscan install)",
+                                     "the monitor with the highest rights runs only from the installed program — "
+                                     "install it first (avscan install)"))
     svc = _scheduler()
     user = win32api.GetUserNameEx(win32con.NameSamCompatible)
     td = svc.NewTask(0)
-    td.RegistrationInfo.Description = "Монитор антивируса в реальном времени (значок в трее)"
+    td.RegistrationInfo.Description = tr("Монитор антивируса в реальном времени (значок в трее)",
+                                         "Antivirus real-time monitor (icon in the tray)")
     td.Principal.UserId, td.Principal.LogonType, td.Principal.RunLevel = user, 3, 1   # интерактивный вход, наивысшие
     s = td.Settings
     s.DisallowStartIfOnBatteries = s.StopIfGoingOnBatteries = False

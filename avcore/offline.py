@@ -20,6 +20,7 @@ import xml.etree.ElementTree as ET
 from datetime import datetime
 
 from . import cmdline, crossview, drivers, files, hive, persistence, trust
+from .i18n import tr
 from .models import ScanResult, Skipped
 from .registry import PROFILE_LIST, USER_SID, LiveRegistry
 
@@ -73,7 +74,8 @@ class OfflineRegistry:
         except (OSError, hive.HiveError, ValueError) as e:
             if required:
                 raise
-            self.problems.append(Skipped(path, f"куст реестра не прочитан: {getattr(e, 'strerror', None) or e}"))
+            why = getattr(e, 'strerror', None) or e
+            self.problems.append(Skipped(path, tr(f"куст реестра не прочитан: {why}", f"registry hive not read: {why}")))
             return None
         self.applied += applied
         return h
@@ -100,7 +102,7 @@ class OfflineRegistry:
         try:
             got = fn(h, sub)
         except (hive.HiveError, ValueError, IndexError) as e:     # повреждённые ячейки куста
-            self.problems.append(Skipped(path, f"раздел куста повреждён: {e}"))
+            self.problems.append(Skipped(path, tr(f"раздел куста повреждён: {e}", f"hive key is damaged: {e}")))
             return default
         return default if got is None else got
 
@@ -173,8 +175,10 @@ def describe(reg: OfflineRegistry) -> dict[str, str]:
     if build.isdigit() and int(build) >= 22000:      # Windows 11 по-прежнему пишет в ProductName «Windows 10»
         product = product.replace("Windows 10", "Windows 11")
     name = reg.value(r"HKLM\SYSTEM\CurrentControlSet\Control\ComputerName\ComputerName", "ComputerName")
-    return {"Система": f"{product} {nt.get('DisplayVersion') or ''} (сборка {build}.{nt.get('UBR', '')})".replace("  ", " "),
-            "Имя компьютера": str(name or "?")}
+    ver, ubr = nt.get('DisplayVersion') or '', nt.get('UBR', '')
+    return {tr("Система", "System"): tr(f"{product} {ver} (сборка {build}.{ubr})",
+                                        f"{product} {ver} (build {build}.{ubr})").replace("  ", " "),
+            tr("Имя компьютера", "Computer name"): str(name or "?")}
 
 
 def is_winpe() -> bool:
@@ -195,9 +199,11 @@ def find_targets() -> tuple[list[str], list[Skipped]]:
             os.listdir(root)
         except OSError as e:
             code = (getattr(e, "winerror", 0) or 0) & 0xFFFFFFFF
-            problems.append(Skipped(root, "диск зашифрован BitLocker и заблокирован — разблокируйте: manage-bde -unlock "
-                                          f"{root[:2]} -RecoveryPassword <ключ восстановления>" if code == FVE_E_LOCKED_VOLUME
-                                    else f"диск не читается: {e.strerror or e}"))
+            problems.append(Skipped(root, tr("диск зашифрован BitLocker и заблокирован — разблокируйте: manage-bde -unlock "
+                                             f"{root[:2]} -RecoveryPassword <ключ восстановления>",
+                                             "the drive is encrypted with BitLocker and locked — unlock it: manage-bde -unlock "
+                                             f"{root[:2]} -RecoveryPassword <recovery key>") if code == FVE_E_LOCKED_VOLUME
+                                    else tr(f"диск не читается: {e.strerror or e}", f"the drive cannot be read: {e.strerror or e}")))
             continue
         windir = os.path.join(root, "Windows")
         if os.path.normcase(windir) != running_windir() and \
@@ -219,8 +225,10 @@ def open_target(root: str, workers: int = 8):
     root = os.path.abspath(root + "\\" if re.fullmatch(r"[a-zA-Z]:", root) else root).rstrip("\\") + "\\"   # «E:» → «E:\»
     windir = os.path.join(root, "Windows")
     if os.path.normcase(windir) == running_windir():
-        raise ValueError(f"{root} — диск работающей Windows: её проверяют обычные quick/full, офлайн-режим — для "
-                         "системы, которая не запущена")
+        raise ValueError(tr(f"{root} — диск работающей Windows: её проверяют обычные quick/full, офлайн-режим — для "
+                            "системы, которая не запущена",
+                            f"{root} is the drive of the running Windows: scan it with the usual quick/full scan; "
+                            "offline mode is for a system that is not running"))
     reg = OfflineRegistry(windir)
     drive, env = environment(reg)
     skipped = []
@@ -230,13 +238,21 @@ def open_target(root: str, workers: int = 8):
             trust.CATALOGS = trust.load_catalogs(os.path.join(cmdline.WINDIR, CATROOT), workers)
         except OSError as e:
             trust.CATALOGS = {}
-            skipped.append(Skipped(os.path.join(cmdline.WINDIR, CATROOT), "каталоги подписей целевой системы не "
-                                   f"прочитаны ({e.strerror or e}): файлы Windows, подписанные каталогами, будут «без подписи»"))
-        info = {"Офлайн-цель": root, **describe(reg),
-                "Пути": f"диск {drive} проверяемой системы = {root} на этом компьютере",
-                "Каталогов подписей цели (файлов в них)": str(len(trust.CATALOGS))}
+            why = e.strerror or e
+            skipped.append(Skipped(os.path.join(cmdline.WINDIR, CATROOT), tr(
+                f"каталоги подписей целевой системы не прочитаны ({why}): файлы Windows, подписанные каталогами, будут "
+                "«без подписи»",
+                f"signature catalogs of the target system not read ({why}): Windows files signed by catalogs will show "
+                "as \"unsigned\"")))
+        info = {tr("Офлайн-цель", "Offline target"): root, **describe(reg),
+                tr("Пути", "Paths"): tr(f"диск {drive} проверяемой системы = {root} на этом компьютере",
+                                        f"drive {drive} of the scanned system = {root} on this computer"),
+                tr("Каталогов подписей цели (файлов в них)", "Target signature catalogs (files in them)"):
+                    str(len(trust.CATALOGS))}
         if reg.applied:
-            info["Журналы реестра"] = f"применено записей .LOG1/.LOG2: {reg.applied} (система выключена не начисто)"
+            info[tr("Журналы реестра", "Registry logs")] = tr(
+                f"применено записей .LOG1/.LOG2: {reg.applied} (система выключена не начисто)",
+                f".LOG1/.LOG2 records applied: {reg.applied} (the system was not shut down cleanly)")
         yield Target(root, reg, info, skipped)
     finally:
         cmdline.use_live()
@@ -262,15 +278,18 @@ class OfflineCollector(persistence.Collector):
                     xml = raw.decode("utf-16") if raw[:2] in (b"\xff\xfe", b"\xfe\xff") else raw.decode("utf-8-sig")
                     self.entries += persistence.task_entries(rel, xml, None, self.clsid_server)
                 except (OSError, UnicodeDecodeError, ET.ParseError) as e:
-                    self.skipped.append(Skipped(files.to_display(path), f"задача не прочитана: {e}"))
+                    self.skipped.append(Skipped(files.to_display(path), tr(f"задача не прочитана: {e}",
+                                                                           f"task not read: {e}")))
         # задачи, которые есть только в реестре планировщика (файл удалён) или без дескриптора (Tarrask)
         tree = crossview.tree_tasks(self.reg)
         for path, signs in crossview.compare_tasks(tree, {p.lower() for p in tree}, [],
                                                    lambda p: p.lower() in seen).items():
             self.entries.append(persistence.Entry(
                 persistence.CAT_TASK, crossview.TREE + path, path.rsplit("\\", 1)[-1],
-                rf"действие записано в реестре: TaskCache\Tasks\{tree[path][1]}", forced=signs,
-                note="действие задачи из реестра не разбирается — посмотрите его в разделе Tasks"))
+                tr(rf"действие записано в реестре: TaskCache\Tasks\{tree[path][1]}",
+                   rf"action stored in the registry: TaskCache\Tasks\{tree[path][1]}"), forced=signs,
+                note=tr("действие задачи из реестра не разбирается — посмотрите его в разделе Tasks",
+                        "the task action from the registry is not parsed — look at it in the Tasks key")))
 
     def wmi(self):
         """WMI-подписки на события"""
@@ -310,15 +329,18 @@ class OfflineCollector(persistence.Collector):
                             key = f'{cls}.Name="{props.get("Name")}"'.lower()
                             self.entries.append(persistence.wmi_entry(rf"root\{ns_name}", cls, props, bound.get(key)))
         except OSError as e:
-            self.skipped.append(Skipped(repo, f"репозиторий WMI не прочитан: {files.skip_reason(e)}"))
+            why = files.skip_reason(e)
+            self.skipped.append(Skipped(repo, tr(f"репозиторий WMI не прочитан: {why}", f"WMI repository not read: {why}")))
         except Exception as e:            # формат репозитория — сторонний разбор, ошибка не должна ронять сбор
             log.exception("Офлайн WMI")
-            self.skipped.append(Skipped(repo, f"репозиторий WMI не прочитан: {type(e).__name__}: {e}"))
+            why = f"{type(e).__name__}: {e}"
+            self.skipped.append(Skipped(repo, tr(f"репозиторий WMI не прочитан: {why}", f"WMI repository not read: {why}")))
 
     def bits(self):
         """Задания BITS"""
-        self.skipped.append(Skipped("Задания BITS", "офлайн не проверяются: база заданий (qmgr.db, формат ESE) "
-                                                    "не разбирается"))
+        self.skipped.append(Skipped(tr("Задания BITS", "BITS jobs"), tr(
+            "офлайн не проверяются: база заданий (qmgr.db, формат ESE) не разбирается",
+            "not checked offline: the job database (qmgr.db, ESE format) is not parsed")))
 
 
 def drivers_scan(db, yara_engine, reg: OfflineRegistry, *, max_size: int, workers: int) -> ScanResult:
@@ -333,8 +355,9 @@ def drivers_scan(db, yara_engine, reg: OfflineRegistry, *, max_size: int, worker
     db.cache_put_many(cache)
     blocklist = reg.value(drivers.CI_CONFIG, "VulnerableDriverBlocklistEnable")
     result.findings += drivers.ci_findings(None, blocklist)
-    result.info = {"Список блокировки уязвимых драйверов Microsoft":
-                   {0: "выключен", 1: "включён"}.get(blocklist, "по умолчанию (в Windows 11 включён)")}
+    result.info = {tr("Список блокировки уязвимых драйверов Microsoft", "Microsoft vulnerable driver blocklist"):
+                   {0: tr("выключен", "off"), 1: tr("включён", "on")}.get(
+                       blocklist, tr("по умолчанию (в Windows 11 включён)", "default (on in Windows 11)"))}
     result.inventory["drivers"] = inventory
     result.finished = datetime.now()
     result.stats = {"drivers": len(inventory), "drivers_lol": sum(1 for i in inventory if i["lol"]),

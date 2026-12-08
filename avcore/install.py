@@ -18,9 +18,10 @@ import psutil
 
 from . import __version__, config, realtime, versions
 from .db import Database
+from .i18n import tr
 from .winapi import REPLACE_MASK, is_admin, path_only_admins_write, system_dir, system_exe
 
-APP = "Антивирус"
+APP_NAMES = ("Antivirus", "Антивирус")     # i18n: keep — имена ярлыка на всех языках: удаление ищет любой
 EXES = ("avgui.exe", "avscan.exe")
 UNINSTALL_KEY = r"SOFTWARE\Microsoft\Windows\CurrentVersion\Uninstall\Antivirus"
 SYSTEM, ADMINS, USERS = "*S-1-5-18", "*S-1-5-32-544", "*S-1-5-32-545"
@@ -30,8 +31,20 @@ def default_target() -> Path:
     return Path(os.environ.get("ProgramW6432") or os.environ.get("ProgramFiles") or r"C:\Program Files") / "Antivirus"
 
 
+def app_name() -> str:
+    """Имя программы для ярлыка и «Приложений» — на языке установки."""
+    return tr("Антивирус", "Antivirus")
+
+
 def shortcut_path() -> Path:
-    return Path(os.environ.get("ProgramData", r"C:\ProgramData")) / r"Microsoft\Windows\Start Menu\Programs" / f"{APP}.lnk"
+    folder = Path(os.environ.get("ProgramData", r"C:\ProgramData")) / r"Microsoft\Windows\Start Menu\Programs"
+    return folder / f"{app_name()}.lnk"
+
+
+def shortcut_paths() -> list[Path]:
+    """Ярлык на языке установки и его имена на других языках (остались от установки на другом языке)."""
+    cur = shortcut_path()
+    return [cur] + [cur.with_name(f"{n}.lnk") for n in APP_NAMES if f"{n}.lnk" != cur.name]
 
 
 def registered_target() -> Path | None:
@@ -64,8 +77,10 @@ def program_dir(target: Path) -> Path:
 def built_dir() -> Path:
     """Папка собранной программы, из которой запущен avscan.exe."""
     if not getattr(sys, "frozen", False):
-        raise RuntimeError("устанавливается собранная программа: соберите её (packaging\\build.ps1) и запустите "
-                           "avscan.exe install из папки сборки")
+        raise RuntimeError(tr("устанавливается собранная программа: соберите её (packaging\\build.ps1) и запустите "
+                              "avscan.exe install из папки сборки",
+                              "only the built program can be installed: build it (packaging\\build.ps1) and run "
+                              "avscan.exe install from the build folder"))
     return Path(sys.executable).parent
 
 
@@ -136,18 +151,23 @@ def secure_dir(folder: Path, users_read: bool, readable: tuple[str, ...] = ()) -
     import win32security as ws
     folder = Path(os.path.abspath(folder))
     if len(folder.parts) < 3:
-        raise RuntimeError(f"права папки {folder} не меняются: она слишком близко к корню диска")
+        raise RuntimeError(tr(f"права папки {folder} не меняются: она слишком близко к корню диска",
+                              f"the permissions of {folder} are not changed: it is too close to the drive root"))
     for parent in list(folder.parents)[:-1]:            # без корня диска
         if not parent.is_dir() or not path_only_admins_write(str(parent), REPLACE_MASK):
-            raise RuntimeError(f"{parent}: " + ("такой папки нет" if not parent.is_dir() else
-                               "удалить или переименовать вложенное в ней могут не только администраторы")
-                               + f" — для {folder.name} нужна папка, которую меняют только администраторы "
-                                 f"(например, Program Files)")
+            raise RuntimeError(f"{parent}: " + (tr("такой папки нет", "no such folder") if not parent.is_dir() else
+                               tr("удалить или переименовать вложенное в ней могут не только администраторы",
+                                  "not only administrators can delete or rename items in it"))
+                               + tr(f" — для {folder.name} нужна папка, которую меняют только администраторы "
+                                    f"(например, Program Files)",
+                                    f" — {folder.name} needs a folder that only administrators can change "
+                                    f"(for example, Program Files)"))
     out = []
     if os.path.lexists(folder):
         link = bool(os.lstat(folder).st_file_attributes & 0x400) or not folder.is_dir()   # ссылка или не папка
         if not link and not _ours(folder):
-            raise RuntimeError(f"права папки {folder} не меняются: это не папка программы или её данных")
+            raise RuntimeError(tr(f"права папки {folder} не меняются: это не папка программы или её данных",
+                                  f"the permissions of {folder} are not changed: it is not the program or data folder"))
         if not link and path_only_admins_write(str(folder)):
             lock(folder, users_read, readable)
             return out
@@ -155,16 +175,21 @@ def secure_dir(folder: Path, users_read: bool, readable: tuple[str, ...] = ()) -
         try:
             os.rename(folder, aside)
         except OSError as e:
-            raise RuntimeError(f"в {folder} могли писать не только администраторы, а переименовать её не вышло "
-                               f"({e.strerror or e}) — удалите её и повторите") from None
-        out.append(f"В {folder} могли писать не только администраторы — её содержимому нельзя доверять: она "
-                   f"переименована в {aside.name}, создана новая")
+            raise RuntimeError(tr(f"в {folder} могли писать не только администраторы, а переименовать её не вышло "
+                                  f"({e.strerror or e}) — удалите её и повторите",
+                                  f"not only administrators could write to {folder}, and it could not be renamed "
+                                  f"({e.strerror or e}) — delete it and try again")) from None
+        out.append(tr(f"В {folder} могли писать не только администраторы — её содержимому нельзя доверять: она "
+                      f"переименована в {aside.name}, создана новая",
+                      f"Not only administrators could write to {folder}, so its contents cannot be trusted: it was "
+                      f"renamed to {aside.name} and a new one was created"))
     sa = ws.SECURITY_ATTRIBUTES()
     sa.SECURITY_DESCRIPTOR = _descriptor(users_read)
     try:
         win32file.CreateDirectory(str(folder), sa)      # есть уже (подложили между шагами) — ошибка, а не чужая папка
     except pywintypes.error as e:
-        raise RuntimeError(f"папка {folder} не создана: {e.strerror}") from None
+        raise RuntimeError(tr(f"папка {folder} не создана: {e.strerror}",
+                              f"folder {folder} was not created: {e.strerror}")) from None
     _readable(folder, readable)
     return out
 
@@ -181,17 +206,20 @@ def running_from(folder: Path) -> list[psutil.Process]:
 
 def _shortcut(target: Path) -> None:
     import win32com.client
+    for old in shortcut_paths()[1:]:
+        old.unlink(missing_ok=True)
     lnk = win32com.client.Dispatch("WScript.Shell").CreateShortcut(str(shortcut_path()))
     app = program_dir(target)
     lnk.TargetPath, lnk.WorkingDirectory = str(app / "avgui.exe"), str(app)
-    lnk.Description = "Антивирус: проверки, находки, карантин, монитор"
+    lnk.Description = tr("Антивирус: проверки, находки, карантин, монитор",
+                         "Antivirus: scans, findings, quarantine, monitor")
     lnk.Save()
 
 
 def _register(target: Path) -> None:
     app = program_dir(target)
     with winreg.CreateKeyEx(winreg.HKEY_LOCAL_MACHINE, UNINSTALL_KEY, 0, winreg.KEY_SET_VALUE | winreg.KEY_WOW64_64KEY) as k:
-        for name, value in {"DisplayName": APP, "DisplayVersion": __version__, "Publisher": APP,
+        for name, value in {"DisplayName": app_name(), "DisplayVersion": __version__, "Publisher": app_name(),
                             "InstallLocation": str(target), "DisplayIcon": str(app / "avgui.exe"),
                             # окно само запросит права (UAC), спросит подтверждение и покажет итог
                             "UninstallString": f'"{app / "avgui.exe"}" --uninstall'}.items():
@@ -219,7 +247,9 @@ def _layout(source: Path, target: Path) -> list[str]:
                 shutil.rmtree(p)
             elif os.path.lexists(p):
                 p.unlink()
-        out.append(f"Прежняя установка в {target} переведена на схему «версии рядом» (обновление из программы)")
+        out.append(tr(f"Прежняя установка в {target} переведена на схему «версии рядом» (обновление из программы)",
+                      f"The previous installation in {target} was moved to the side-by-side versions layout "
+                      f"(program updates)"))
     prev = versions.current(target)
     vdir = target / "versions" / __version__
     if vdir.exists():
@@ -227,49 +257,70 @@ def _layout(source: Path, target: Path) -> list[str]:
     shutil.copytree(source, vdir)
     versions.link(target, vdir)
     versions.cleanup(target, {vdir.name} | ({prev.name} if prev else set()))
-    out.append(f"Программа скопирована в {vdir}, запускается через {target / 'app'}")
+    out.append(tr(f"Программа скопирована в {vdir}, запускается через {target / 'app'}",
+                  f"The program was copied to {vdir} and starts through {target / 'app'}"))
     return out
 
 
 def install(source: Path | None = None, target: Path | None = None, data: Path | None = None, *,
-            autostart: bool = True, shortcut: bool = True, register: bool = True) -> list[str]:
-    """→ строки о сделанном. Без прав администратора — PermissionError; ошибки — OSError/RuntimeError."""
+            autostart: bool = True, shortcut: bool = True, register: bool = True, language: str = "") -> list[str]:
+    """→ строки о сделанном. language — язык программы из установщика (en | ru): сохраняется в настройках.
+    Без прав администратора — PermissionError; ошибки — OSError/RuntimeError."""
     if not is_admin():
-        raise PermissionError("установка — только от имени администратора")
+        raise PermissionError(tr("установка — только от имени администратора", "install only as administrator"))
     source, target = source or built_dir(), target or default_target()
     data = data or config.data_path()             # не data_dir(): та создаёт папку без нужных прав
     missing = [e for e in EXES if not (source / e).is_file()]
     if missing:
-        raise FileNotFoundError(f"в {source} нет {', '.join(missing)} — это не папка собранной программы")
+        raise FileNotFoundError(tr(f"в {source} нет {', '.join(missing)} — это не папка собранной программы",
+                                   f"{source} has no {', '.join(missing)} — it is not a built program folder"))
     out = []
     in_place = os.path.normcase(str(source.resolve())) == os.path.normcase(str(target.resolve()))
     if in_place and not path_only_admins_write(str(target)):
-        raise RuntimeError(f"установка на месте — только в папку, которую меняют лишь администраторы; {target} не "
-                           f"такая — укажите другую папку (--target)")
+        raise RuntimeError(tr(f"установка на месте — только в папку, которую меняют лишь администраторы; {target} не "
+                              f"такая — укажите другую папку (--target)",
+                              f"installing in place needs a folder that only administrators can change; {target} is "
+                              f"not one — choose another folder (--target)"))
     if not in_place:
         if busy := running_from(target):
-            raise RuntimeError(f"программа из {target} сейчас работает ({', '.join(sorted({p.name() for p in busy}))}) "
-                               f"— закройте её (монитор: значок в трее → «Выход») и повторите")
+            names = ', '.join(sorted({p.name() for p in busy}))
+            raise RuntimeError(tr(f"программа из {target} сейчас работает ({names}) "
+                                  f"— закройте её (монитор: значок в трее → «Выход») и повторите",
+                                  f"the program from {target} is running now ({names}) "
+                                  f"— close it (monitor: tray icon → \"Exit\") and try again"))
         out += secure_dir(target, users_read=True)             # до копирования: в чужую папку не копируем
         out += _layout(source, target)
     else:
         lock(target)
     out += secure_dir(data, users_read=False, readable=("reports",))
-    out.append(f"Права: {target} — запись только администраторам и SYSTEM, пользователям — чтение и запуск; {data} "
-               f"(база, карантин и его ключ, настройки, журналы) — только администраторам и SYSTEM, пользователи "
-               f"читают лишь отчёты (reports)")
+    if language:                # после secure_dir: недоверенная папка данных уже отодвинута, настройки — в новой
+        try:
+            settings = config.load_settings(data)
+        except (ValueError, TypeError, AttributeError):     # сломанный settings.json программа всё равно не прочла бы
+            settings = config.Settings()
+        settings.language = language
+        config.save_settings(data, settings)
+    out.append(tr(f"Права: {target} — запись только администраторам и SYSTEM, пользователям — чтение и запуск; {data} "
+                  f"(база, карантин и его ключ, настройки, журналы) — только администраторам и SYSTEM, пользователи "
+                  f"читают лишь отчёты (reports)",
+                  f"Permissions: {target} — only administrators and SYSTEM can write, users can read and run; {data} "
+                  f"(database, quarantine and its key, settings, logs) — administrators and SYSTEM only, users "
+                  f"can read only the reports (reports)"))
     if shortcut:
         _shortcut(target)
-        out.append(f"Ярлык в меню «Пуск»: {shortcut_path()}")
+        out.append(tr(f"Ярлык в меню «Пуск»: {shortcut_path()}", f"\"Start\" menu shortcut: {shortcut_path()}"))
     if register:
         _register(target)
-        out.append("Запись в «Приложения и возможности» — удаление оттуда или avscan uninstall от администратора")
+        out.append(tr("Запись в «Приложения и возможности» — удаление оттуда или avscan uninstall от администратора",
+                      "Entry in \"Apps & features\" — uninstall from there or with avscan uninstall as administrator"))
     app = program_dir(target)
     if register and app != target:              # задача от SYSTEM — только для зарегистрированной установки
         from . import progupdate
         progupdate.install_task(str(app / "avscan.exe"), data)
-        out.append(f"Обновления программы: задача «{progupdate.TASK_NAME}» (SYSTEM) раз в день; режим — в "
-                   f"«Настройках» окна (по умолчанию — спрашивать перед установкой)")
+        out.append(tr(f"Обновления программы: задача «{progupdate.TASK_NAME}» (SYSTEM) раз в день; режим — в "
+                      f"«Настройках» окна (по умолчанию — спрашивать перед установкой)",
+                      f"Program updates: task \"{progupdate.TASK_NAME}\" (SYSTEM) once a day; the mode is in the "
+                      f"window's \"Settings\" (by default it asks before installing)"))
     if autostart:
         realtime.install_autostart(str(app / "avgui.exe"), ["--tray", "--data-dir", str(data)])
         db = Database(data / "av.db")
@@ -279,9 +330,12 @@ def install(source: Path | None = None, target: Path | None = None, data: Path |
             db.close()
         if not running:
             realtime.run_autostart()
-        out.append(f"Монитор запускается при входе в Windows с наивысшими правами (задача «{realtime.TASK_NAME}»)"
-                   + ("; уже работает монитор PID " + str(running["pid"]) + " — новый запустится при следующем входе"
-                      if running else "; запущен сейчас — значок в трее"))
+        task = realtime.TASK_NAME
+        out.append(tr(f"Монитор запускается при входе в Windows с наивысшими правами (задача «{task}»)",
+                      f"The monitor starts at Windows sign-in with highest privileges (task \"{task}\")")
+                   + (tr(f"; уже работает монитор PID {running['pid']} — новый запустится при следующем входе",
+                         f"; a monitor is already running, PID {running['pid']} — the new one starts at the next sign-in")
+                      if running else tr("; запущен сейчас — значок в трее", "; started now — icon in the tray")))
     return out
 
 
@@ -289,30 +343,34 @@ def uninstall(target: Path | None = None, data: Path | None = None) -> list[str]
     """Убрать задачу, ярлык, запись «Приложения», остановить монитор из папки программы, удалить её.
     Папка данных (база, отчёты, карантин) остаётся."""
     if not is_admin():
-        raise PermissionError("удаление — только от имени администратора")
+        raise PermissionError(tr("удаление — только от имени администратора", "uninstall only as administrator"))
     target = target or installed_target()
     data = data or config.data_dir()
     from . import progupdate
-    out = ["Задача автозапуска монитора удалена" if realtime.remove_autostart() else "Задачи автозапуска не было"]
+    out = [tr("Задача автозапуска монитора удалена", "Monitor autorun task removed") if realtime.remove_autostart()
+           else tr("Задачи автозапуска не было", "There was no autorun task")]
     if progupdate.remove_task():
-        out.append(f"Задача обновлений «{progupdate.TASK_NAME}» удалена")
-    if shortcut_path().exists():
-        shortcut_path().unlink()
-        out.append("Ярлык из меню «Пуск» удалён")
+        out.append(tr(f"Задача обновлений «{progupdate.TASK_NAME}» удалена",
+                      f"Update task \"{progupdate.TASK_NAME}\" removed"))
+    if lnks := [p for p in shortcut_paths() if p.exists()]:
+        for p in lnks:
+            p.unlink()
+        out.append(tr("Ярлык из меню «Пуск» удалён", "\"Start\" menu shortcut removed"))
     try:
         winreg.DeleteKeyEx(winreg.HKEY_LOCAL_MACHINE, UNINSTALL_KEY, winreg.KEY_WOW64_64KEY)
-        out.append("Запись в «Приложения и возможности» удалена")
+        out.append(tr("Запись в «Приложения и возможности» удалена", "\"Apps & features\" entry removed"))
     except FileNotFoundError:
         pass
     for p in running_from(target):
         try:
             p.kill()
-            out.append(f"Остановлен {p.name()} (PID {p.pid})")
+            out.append(tr(f"Остановлен {p.name()} (PID {p.pid})", f"Stopped {p.name()} (PID {p.pid})"))
         except psutil.Error:
             pass
     try:        # завершённый монитор не убрал свои скрытые приманки из папок документов (нетронутые — удаляются)
         if n := realtime.remove_decoys(realtime.watch_roots(config.load_settings(data))[0]):
-            out.append(f"Файлы-приманки монитора убраны из папок документов: {n}")
+            out.append(tr(f"Файлы-приманки монитора убраны из папок документов: {n}",
+                          f"Monitor decoy files removed from document folders: {n}"))
     except (OSError, ValueError):
         pass
     if os.path.normcase(sys.executable).startswith(os.path.normcase(str(target)) + "\\"):
@@ -324,12 +382,15 @@ def uninstall(target: Path | None = None, data: Path | None = None) -> list[str]
                           f"Wait-Process -Id {os.getpid()} -Timeout 3600 -ErrorAction SilentlyContinue; "
                           f"& '{cmd}' /d /c rmdir /s /q '{quoted}'"],
                          creationflags=subprocess.CREATE_NO_WINDOW | subprocess.DETACHED_PROCESS)
-        out.append(f"Папка {target} удалится, когда закроется это окно")
+        out.append(tr(f"Папка {target} удалится, когда закроется это окно",
+                      f"Folder {target} will be deleted when this window closes"))
     elif (program_dir(target) / "avscan.exe").is_file():    # только папка программы, не что-то по ошибочному пути
         if os.path.isjunction(target / "app"):
             os.rmdir(target / "app")                        # ссылку — до rmtree: удаляется она, а не версия дважды
         shutil.rmtree(target)
-        out.append(f"Папка {target} удалена")
-    out.append(f"Данные, отчёты и карантин остались в {data} — удалите папку вручную, если они не нужны "
-               f"(сначала верните нужное из карантина)")
+        out.append(tr(f"Папка {target} удалена", f"Folder {target} deleted"))
+    out.append(tr(f"Данные, отчёты и карантин остались в {data} — удалите папку вручную, если они не нужны "
+                  f"(сначала верните нужное из карантина)",
+                  f"Data, reports and quarantine remain in {data} — delete the folder yourself if you don't need "
+                  f"them (first restore what you need from quarantine)"))
     return out

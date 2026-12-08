@@ -8,6 +8,8 @@
 """
 import struct
 
+from .i18n import tr
+
 BASE = 4096          # базовый блок; смещения ячеек отсчитываются от его конца
 M32 = 0xFFFFFFFF
 REG_SZ, REG_EXPAND_SZ, REG_DWORD, REG_DWORD_BE, REG_MULTI_SZ, REG_QWORD = 1, 2, 4, 5, 7, 11
@@ -47,7 +49,7 @@ def replay(primary: bytes, logs: list[bytes]) -> tuple[bytes, int]:
     записи применяются подряд с этого номера (из обоих журналов), каждая сверяется по двум хешам Marvin32.
     Старые и недописанные записи пропускаются — по номеру и хешу."""
     if primary[:4] != b"regf" or len(primary) < BASE:
-        raise HiveError("нет сигнатуры regf")
+        raise HiveError(tr("нет сигнатуры regf", "no regf signature"))
     seq = struct.unpack_from("<I", primary, 8)[0]
     entries = {}
     for log in logs:
@@ -71,7 +73,8 @@ def replay(primary: bytes, logs: list[bytes]) -> tuple[bytes, int]:
         pos = off + 40 + 8 * count
         for page, length in zip(refs[::2], refs[1::2]):
             if pos + length > off + size or BASE + page + length > len(hive):
-                raise HiveError(f"запись журнала {seq} ссылается за пределы куста")
+                raise HiveError(tr(f"запись журнала {seq} ссылается за пределы куста",
+                                   f"log record {seq} points outside the hive"))
             hive[BASE + page:BASE + page + length] = log[pos:pos + length]
             pos += length
         seq, applied = seq + 1, applied + 1
@@ -83,7 +86,8 @@ class Hive:
 
     def __init__(self, data: bytes):
         if data[:4] != b"regf" or len(data) < BASE + 8:
-            raise HiveError("это не файл куста реестра (нет сигнатуры regf)")
+            raise HiveError(tr("это не файл куста реестра (нет сигнатуры regf)",
+                               "not a registry hive file (no regf signature)"))
         self.data = data
         self.root = struct.unpack_from("<I", data, 0x24)[0]
         self._kids: dict[int, dict[str, tuple[str, int]]] = {}    # кэш подразделов: в Classes\CLSID их десятки тысяч
@@ -92,12 +96,13 @@ class Hive:
         try:
             return struct.unpack_from(fmt, self.data, pos)
         except struct.error as e:                    # счётчик или размер в ячейке больше самого куста
-            raise HiveError(f"повреждённая ячейка: {e}") from None
+            raise HiveError(tr(f"повреждённая ячейка: {e}", f"damaged cell: {e}")) from None
 
     def _cell(self, off: int, sig: bytes = b"") -> int:
         pos = BASE + off + 4
         if off == M32 or pos + 4 > len(self.data) or (sig and self.data[pos:pos + 2] != sig):
-            raise HiveError(f"повреждённая ссылка 0x{off:x} (ожидалось {sig.decode() or 'ячейка'})")
+            raise HiveError(tr(f"повреждённая ссылка 0x{off:x} (ожидалось {sig.decode() or 'ячейка'})",
+                               f"damaged reference 0x{off:x} (expected {sig.decode() or 'cell'})"))
         return pos
 
     def _name(self, pos: int, length: int, ascii_: bool) -> str:
@@ -113,7 +118,7 @@ class Hive:
             return list(self._u(f"<{n}I", pos + 4))
         if sig == b"ri" and not nested:              # ri ссылается только на lf/lh/li — иначе петля
             return [x for sub in self._u(f"<{n}I", pos + 4) for x in self._list(sub, True)]
-        raise HiveError(f"неизвестный список подразделов {sig!r}")
+        raise HiveError(tr(f"неизвестный список подразделов {sig!r}", f"unknown subkey list {sig!r}"))
 
     def _children(self, nk: int) -> dict[str, tuple[str, int]]:
         """{имя в нижнем регистре: (имя, смещение nk)} подразделов (хранимых в файле, без временных volatile)."""
