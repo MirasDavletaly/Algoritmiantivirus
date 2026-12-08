@@ -62,3 +62,33 @@ def test_bases_role_in_snapshot(tmp_path):
     other = CryptoSigner.generate_ed25519()
     release.add_delegation(repo, other.public_key, targets)           # смена ключа баз: прежнего больше нет
     assert set(repo.latest("targets").signed.delegations.keys) == {other.public_key.keyid}
+
+
+RULE = 'rule av_stage16_{0} {{ strings: $a = "AVSTAGE16{0}" condition: $a }}\n'
+
+
+def zipped(name: str, text: str) -> bytes:
+    buf = io.BytesIO()
+    with zipfile.ZipFile(buf, "w", zipfile.ZIP_DEFLATED) as zf:
+        zf.writestr(name, text)
+    return buf.getvalue()
+
+
+# ---------- задача 2: правила YARA из архива
+
+def test_yara_rules_from_zip(tmp_path):
+    rules, good = tmp_path / "rules", tmp_path / "good.zip"
+    good.write_bytes(zipped("packages/core/yara-rules-core.yar", RULE.format("core")))
+    dest = updater.install_yara(rules, "core", updater.yara_rules(good))
+    assert dest == rules / "yara-forge-core.yar" and b"AVSTAGE16core" in dest.read_bytes()
+    (rules / "yara-forge-full.yar").write_text("old", encoding="ascii")        # другой пакет — убирается
+    updater.install_yara(rules, "core", updater.yara_rules(good))
+    assert sorted(p.name for p in rules.iterdir()) == ["yara-forge-core.yar"]
+    bad = tmp_path / "bad.zip"
+    bad.write_bytes(zipped("packages/core/yara-rules-core.yar", "rule broken {"))
+    with pytest.raises(UpdateError, match="не компилируются"):
+        updater.yara_rules(bad)
+    page = tmp_path / "page.zip"
+    page.write_bytes(b"<html>503</html>")
+    with pytest.raises(UpdateError, match="не zip"):
+        updater.yara_rules(page)

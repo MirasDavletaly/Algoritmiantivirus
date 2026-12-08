@@ -270,34 +270,50 @@ def update_loldrivers(db: Database, work_dir: Path) -> int:
     return db.replace_drivers(rows)
 
 
+def yara_rules(zip_path: Path) -> bytes:
+    """Файл правил из архива YARA Forge — только если компилируется: рабочие правила не подменяются сломанными."""
+    try:
+        zf = zipfile.ZipFile(zip_path)
+    except zipfile.BadZipFile:                     # страница ошибки или обрыв вместо архива
+        raise UpdateError(tr(f"{zip_path.name}: не zip-архив YARA Forge",
+                             f"{zip_path.name}: not a YARA Forge zip archive")) from None
+    with zf:
+        member = next((n for n in zf.namelist() if n.lower().endswith(".yar")), None)
+        if member is None:
+            raise UpdateError(tr("в архиве YARA Forge нет .yar", "no .yar file in the YARA Forge archive"))
+        if zf.getinfo(member).file_size > MAX_IN_MEMORY:
+            raise UpdateError(tr(f"{member} в архиве YARA Forge больше {MAX_IN_MEMORY >> 20} МБ — не читается",
+                                 f"{member} in the YARA Forge archive is larger than {MAX_IN_MEMORY >> 20} MB "
+                                 f"— not read"))
+        data = zf.read(member)
+    try:
+        yara.compile(source=data.decode("utf-8", "replace"), includes=False)
+    except yara.Error as e:
+        raise UpdateError(tr(f"правила YARA Forge не компилируются: {e}", f"YARA Forge rules do not compile: {e}")) from None
+    return data
+
+
+def install_yara(rules_dir: Path, package: str, data: bytes) -> Path:
+    """Правила пакета — в rules_dir атомарной заменой; один пакет за раз, иначе правила дублируются."""
+    rules_dir.mkdir(parents=True, exist_ok=True)
+    dest = rules_dir / f"yara-forge-{package}.yar"
+    tmp_dest = dest.with_suffix(".tmp")
+    tmp_dest.write_bytes(data)
+    os.replace(tmp_dest, dest)
+    for old in rules_dir.glob("yara-forge-*.yar"):
+        if old != dest:
+            old.unlink()
+    return dest
+
+
 def update_yara(rules_dir: Path, package: str) -> Path:
     if package not in YARA_PACKAGES:
         raise UpdateError(tr(f"неизвестный пакет YARA Forge: {package} (есть {', '.join(YARA_PACKAGES)})",
                              f"unknown YARA Forge package: {package} (available: {', '.join(YARA_PACKAGES)})"))
     rules_dir.mkdir(parents=True, exist_ok=True)
     with tempfile.TemporaryDirectory(dir=rules_dir.parent) as tmp:
-        z = download(YARA_FORGE.format(pkg=package), Path(tmp) / "yara-forge.zip", "YARA Forge")
-        with zipfile.ZipFile(z) as zf:
-            member = next((n for n in zf.namelist() if n.lower().endswith(".yar")), None)
-            if member is None:
-                raise UpdateError(tr("в архиве YARA Forge нет .yar", "no .yar file in the YARA Forge archive"))
-            if zf.getinfo(member).file_size > MAX_IN_MEMORY:
-                raise UpdateError(tr(f"{member} в архиве YARA Forge больше {MAX_IN_MEMORY >> 20} МБ — не читается",
-                                     f"{member} in the YARA Forge archive is larger than {MAX_IN_MEMORY >> 20} MB "
-                                     f"— not read"))
-            data = zf.read(member)
-    try:   # не подменяем рабочие правила сломанными
-        yara.compile(source=data.decode("utf-8", "replace"), includes=False)
-    except yara.Error as e:
-        raise UpdateError(tr(f"правила YARA Forge не компилируются: {e}", f"YARA Forge rules do not compile: {e}")) from None
-    dest = rules_dir / f"yara-forge-{package}.yar"
-    tmp_dest = dest.with_suffix(".tmp")
-    tmp_dest.write_bytes(data)
-    os.replace(tmp_dest, dest)
-    for old in rules_dir.glob("yara-forge-*.yar"):   # один пакет за раз, иначе правила дублируются
-        if old != dest:
-            old.unlink()
-    return dest
+        data = yara_rules(download(YARA_FORGE.format(pkg=package), Path(tmp) / "yara-forge.zip", "YARA Forge"))
+    return install_yara(rules_dir, package, data)
 
 
 # --- сетевые блок-листы (этап 10)
