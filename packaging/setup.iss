@@ -19,6 +19,11 @@
 #if VER < EncodeVer(6,5,2)
   #error Нужен Inno Setup 6.5.2 или новее: картинки мастера — PNG
 #endif
+; подпись кода (build.ps1 передаёт /DSignCert, /DSignScript и /Sbyparam=$p): Inno подписывает установщик и свои
+; временные копии; команда идёт через CreateProcess, не cmd.exe, — поэтому полный путь к powershell.exe
+#ifdef SignCert
+  #define PowerShell GetEnv("SystemRoot") + "\System32\WindowsPowerShell\v1.0\powershell.exe"
+#endif
 ; только для проверки без прав администратора: avscan install откажет, и видно, как setup.exe показывает ошибку
 #ifndef Privileges
   #define Privileges "admin"
@@ -52,6 +57,9 @@ UsePreviousLanguage=no
 ; журнал в %TEMP% («Setup Log ГГГГ-ММ-ДД #NNN.txt»): время и вывод каждой попытки avscan install (RunInstall) —
 ; без него после «Повтор» не восстановить, что было при первой попытке
 SetupLogging=yes
+#ifdef SignCert
+SignTool=byparam $q{#PowerShell}$q -NoProfile -NonInteractive -ExecutionPolicy Bypass -File $q{#SignScript}$q -Thumbprint {#SignCert} -Path $f
+#endif
 
 [Languages]
 Name: "en"; MessagesFile: "compiler:Default.isl"

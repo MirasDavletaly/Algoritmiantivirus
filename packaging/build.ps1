@@ -13,6 +13,9 @@
   Стандартный ключ abuse.ch (если пользователь не задал свой) берётся из <Out>\abusech.key и кладётся рядом с .exe.
   В репозитории его нет: он попал бы в историю git и в OneDrive. Нет файла — программа без стандартного ключа.
   Канал баз настроен (этап 16, release.ps1 bases-init) — ключ в сборку не кладётся: базы собирает GitHub Actions.
+  Подпись кода: если задан отпечаток сертификата (-SignCert или одна строка в
+  %USERPROFILE%\AntivirusKeys\codesign-thumbprint.txt), avgui.exe и avscan.exe подписываются до проверки сборки и до
+  хэшей выпуска, установщик — самим Inno Setup (packaging\sign.ps1). Без отпечатка — сборка без подписи.
 
 .EXAMPLE
   .\packaging\build.ps1
@@ -21,8 +24,12 @@
 param(
     [string]$Python = "$env:USERPROFILE\.venvs\antivirus\Scripts\python.exe",
     [string]$Out = "$env:USERPROFILE\AntivirusBuild",
-    [string]$Iscc = ""          # компилятор Inno Setup; по умолчанию — из записи установленного Inno Setup 6
+    [string]$Iscc = "",         # компилятор Inno Setup; по умолчанию — из записи установленного Inno Setup 6
+    [string]$SignCert = ""      # отпечаток сертификата подписи кода (см. .DESCRIPTION)
 )
+$thumbFile = Join-Path $env:USERPROFILE "AntivirusKeys\codesign-thumbprint.txt"
+if (-not $SignCert -and (Test-Path $thumbFile)) { $SignCert = (Get-Content $thumbFile -TotalCount 1).Trim() }
+$sign = Join-Path $PSScriptRoot "sign.ps1"
 # Без $ErrorActionPreference = "Stop": PowerShell 5.1 тогда считает ошибкой любую строку программы в stderr
 # (PyInstaller пишет туда журнал). Успех внешних программ проверяется по коду выхода.
 if (-not (Test-Path $Python)) { throw "Нет Python $Python — создайте окружение (README, «Установка») или укажите -Python" }
@@ -54,6 +61,14 @@ $channel = (Test-Path $mirrors) -and ((Get-Content $mirrors -Raw) -match '"bases
 if ($channel) { Write-Host "Канал баз настроен — abusech.key в сборку не кладётся" }
 elseif (Test-Path $key) { Copy-Item $key (Join-Path $app "abusech.key") -Force -ErrorAction Stop }
 else { Write-Host "Нет $key — программа собирается без стандартного ключа abuse.ch" }
+# подпись — до проверки ниже (подписанный exe должен запускаться) и до хэшей выпуска (release.py считает их после)
+if ($SignCert) {
+    foreach ($exe in "avgui.exe", "avscan.exe") {
+        & $sign -Thumbprint $SignCert -Path (Join-Path $app $exe)
+        if (-not $?) { throw "Не подписан $exe" }
+    }
+    Write-Host "avgui.exe и avscan.exe подписаны (сертификат $SignCert)"
+} else { Write-Host "Без подписи кода: нет отпечатка сертификата (-SignCert или $thumbFile)" }
 # Проверка сборки: avscan.exe запускается, видит встроенные правила и базу (отдельная папка данных — не трогать
 # настоящую %ProgramData%\Antivirus)
 $smoke = Join-Path $work "smoke-data"
@@ -76,7 +91,9 @@ $setup = Join-Path $Out (($name -replace ' ', '-') + "-Setup.exe")
 if ($Iscc) {
     Write-Host "Собираю установщик (Inno Setup, 1–2 минуты)…"
     $version = [regex]::Match($init, '__version__ = "([^"]+)"').Groups[1].Value
-    & $Iscc /Q "/O$Out" "/DDist=$app" "/DAppName=$name" "/DAppVersion=$version" "/DIcon=$icon" `
+    # подпись установщика — директивой SignTool (setup.iss): Inno подписывает и свои временные копии Setup
+    $signArgs = if ($SignCert) { "/DSignCert=$SignCert", "/DSignScript=$sign", '/Sbyparam=$p' } else { @() }
+    & $Iscc /Q "/O$Out" "/DDist=$app" "/DAppName=$name" "/DAppVersion=$version" "/DIcon=$icon" @signArgs `
         (Join-Path $PSScriptRoot "setup.iss")
     if ($LASTEXITCODE) { throw "Установщик не собран (ISCC, код $LASTEXITCODE)" }
 }
