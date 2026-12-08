@@ -495,3 +495,31 @@ def test_monitor_reloads_rules(tmp_path):
         assert m._check_rules() is None                         # второй раз — уже подхвачено
     finally:
         db.close()
+
+
+# ---------- задача 7: окно
+
+def test_window_shows_channel_state(tmp_path, monkeypatch):
+    from PySide6.QtWidgets import QApplication
+    import gui
+    QApplication.instance() or QApplication([])
+    monkeypatch.setattr(gui.bases, "configured", lambda: True)
+    data = tmp_path / "data"
+    data.mkdir()
+    w = gui.MainWindow(data)
+    try:
+        ov, now = w.overview, datetime.now(timezone.utc)
+        ov.refresh()
+        assert ov.bases_banner.isHidden()
+        w.db.set_meta("bases_built", (now - timedelta(days=4)).isoformat())
+        ov.refresh()
+        assert not ov.bases_banner.isHidden() and "4 дн" in ov.bases_text.text()
+        w.db.set_meta("bases_built", now.isoformat())
+        w.db.set_meta("bases_error", "подпись bases.json не прошла проверку")
+        ov.refresh()
+        assert "подпись bases.json" in ov.bases_text.text()
+        w.db.set_meta("bases_error", "")
+        ov.refresh()
+        assert ov.bases_banner.isHidden() and "Собраны" in ov.bases_sum.text()
+    finally:
+        w.close()

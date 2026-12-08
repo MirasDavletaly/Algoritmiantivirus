@@ -34,7 +34,7 @@ from PySide6.QtWidgets import (QAbstractItemView, QApplication, QButtonGroup, QC
 
 import design
 from avcore import __version__, config, files, jobs, progupdate, quarantine, realtime, report, restorepoint
-from avcore import updater, updclient
+from avcore import bases, updater, updclient
 from avcore.db import Database
 from avcore import i18n
 from avcore.i18n import LANGS, Texts, tr
@@ -475,6 +475,8 @@ class Overview(QWidget):
                                   'report under "could not be scanned".'))
         self.upd_banner, self.upd_text = self.notice("info", button(tr("Подробнее и установка", "Details and install"),
                                                                     win.show_updates, kind="link"))
+        self.bases_banner, self.bases_text = self.notice("warn", button(tr("Обновить базы", "Update databases"),
+                                                                        win.settings_page.update, kind="link"))
 
         self.hero = QFrame()
         self.hero.setObjectName("hero")
@@ -491,7 +493,7 @@ class Overview(QWidget):
         notes = QVBoxLayout()
         notes.setContentsMargins(0, 16, 0, 0)
         notes.setSpacing(8)
-        for w in (self.banner, self.upd_banner):
+        for w in (self.banner, self.upd_banner, self.bases_banner):
             notes.addLayout(row(None, w))
         hero.addLayout(notes)
         hero.addSpacing(22)
@@ -605,6 +607,10 @@ class Overview(QWidget):
         self.banner.setVisible(not self.win.admin)
         self.elevate.setVisible(not self.win.admin)
         self.refresh_update()
+        problem = bases.problem(self.win.db, self.win.settings)
+        self.bases_banner.setVisible(bool(problem))
+        if problem:
+            self.bases_text.setText(tr(f"Базы не обновлены: {problem}", f"Databases not updated: {problem}"))
         while self.bases.rowCount():
             self.bases.removeRow(0)
         info = jobs.db_info(self.win.db, None)
@@ -620,10 +626,12 @@ class Overview(QWidget):
         hashes = f"{info[tr('Хешей в базе', 'Hashes in database')]:,}".replace(",", "\u00a0")
         self.bases_sum.setObjectName("" if dates else "danger")
         styled(self.bases_sum)
-        self.bases_sum.setText(tr(f"Хешей в базе: {hashes}\nОбновлены: {max(dates):%d.%m.%Y}",
-                                  f"Hashes in database: {hashes}\nUpdated: {max(dates):%d.%m.%Y}") if dates else
-                               tr("Базы не загружены — обновите их, это несколько минут.",
-                                  "Databases are not loaded. Update them, it takes a few minutes."))
+        built = local_time(self.win.db.get_meta("bases_built")) if bases.in_use(self.win.settings) else None
+        when = (tr(f"Собраны: {built:%d.%m.%Y}", f"Built: {built:%d.%m.%Y}") if built else
+                tr(f"Обновлены: {max(dates):%d.%m.%Y}", f"Updated: {max(dates):%d.%m.%Y}") if dates else "")
+        self.bases_sum.setText(tr(f"Хешей в базе: {hashes}\n{when}", f"Hashes in database: {hashes}\n{when}") if dates
+                               else tr("Базы не загружены — обновите их, это несколько минут.",
+                                       "Databases are not loaded. Update them, it takes a few minutes."))
 
     def refresh_monitor(self) -> None:
         state, head, _ = monitor_status(self.win.db, self.win.monitor)

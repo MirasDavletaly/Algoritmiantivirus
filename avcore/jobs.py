@@ -112,6 +112,8 @@ def db_info(db: Database, engine: YaraEngine | None) -> dict:
             tr("Хешей драйверов LOLDrivers", "LOLDrivers driver hashes"): db.driver_count(),
             tr("Записей в сетевых блок-листах", "Network blocklist entries"): db.net_count(),
             **rules,
+            **({tr("Базы собраны (подписанный канал)", "Databases built (signed channel)"): db.get_meta("bases_built")}
+               if db.get_meta("bases_built") else {}),
             tr("Обновление MalwareBazaar (полное)", "MalwareBazaar update (full)"): db.get_meta("mb_full_at", never),
             tr("Обновление MalwareBazaar (свежее)", "MalwareBazaar update (recent)"): db.get_meta("mb_recent_at",
                                                                                                  never),
