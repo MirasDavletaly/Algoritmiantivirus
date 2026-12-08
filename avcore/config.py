@@ -65,9 +65,14 @@ def builtin_key() -> str:
         return ""
 
 
+def own_key(settings: Settings) -> str:
+    """Свой ключ abuse.ch пользователя (настройки или ABUSECH_AUTH_KEY) — не стандартный из сборки."""
+    return settings.abusech_key or os.environ.get("ABUSECH_AUTH_KEY", "")
+
+
 def abusech_key(settings: Settings) -> str:
     """Свой ключ из настроек или ABUSECH_AUTH_KEY, иначе стандартный."""
-    return settings.abusech_key or os.environ.get("ABUSECH_AUTH_KEY", "") or builtin_key()
+    return own_key(settings) or builtin_key()
 
 
 def save_settings(directory: Path, settings: Settings) -> None:

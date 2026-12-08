@@ -25,13 +25,28 @@ MAX_JSON = 2**20                    # указатель канала, мани�
 _SHA256 = re.compile(r"[0-9a-f]{64}")
 
 
-def mirrors() -> list[str]:
-    """Зеркала из update_mirrors.json — только https."""
+def _entries() -> list:
     try:
         raw = json.loads(MIRRORS_FILE.read_text(encoding="utf-8"))
     except (OSError, ValueError):
         return []
-    return [m.rstrip("/") for m in raw if isinstance(m, str) and m.lower().startswith("https://")]
+    return raw if isinstance(raw, list) else []
+
+
+def _https(url) -> bool:
+    return isinstance(url, str) and url.lower().startswith("https://")
+
+
+def mirrors() -> list[str]:
+    """Зеркала программы: строка или {"metadata": ..., "bases": ...} (этап 16) — только https."""
+    urls = (m.get("metadata") if isinstance(m, dict) else m for m in _entries())
+    return [u.rstrip("/") for u in urls if _https(u)]
+
+
+def bases_mirrors() -> list[tuple[str, str]]:
+    """(адрес метаданных, адрес файлов баз — выпуски GitHub) зеркал, у которых есть базы."""
+    return [(m["metadata"].rstrip("/"), m["bases"].rstrip("/")) for m in _entries()
+            if isinstance(m, dict) and _https(m.get("metadata")) and _https(m.get("bases"))]
 
 
 def configured() -> bool:

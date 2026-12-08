@@ -25,7 +25,8 @@ from tuf.api.metadata import Metadata, Targets
 
 os.environ.setdefault("QT_QPA_PLATFORM", "offscreen")      # окно — без экрана
 
-from avcore import updater                                  # noqa: E402
+from avcore import bases, config, updater, updclient        # noqa: E402
+from avcore.db import EICAR_SHA256, Database               # noqa: E402
 from avcore.updater import UpdateError                      # noqa: E402
 
 ROOT = Path(__file__).resolve().parent.parent
@@ -195,8 +196,11 @@ class Channel:
 
 
 @pytest.fixture
-def channel(tmp_path):
+def channel(tmp_path, monkeypatch):
     ch = Channel(tmp_path)
+    (tmp_path / "update_root.json").write_bytes(ch.repo.root_bytes())
+    monkeypatch.setattr(updclient, "ROOT_FILE", tmp_path / "update_root.json")
+    monkeypatch.setattr(updclient, "bases_mirrors", lambda: [(ch.meta_url, ch.files_url)])
     yield ch
     ch.server.shutdown()
     ch.server.server_close()
@@ -243,3 +247,138 @@ def test_build_refuses_bad_sources(channel):
     with pytest.raises(builder.BuildError, match="ни одной записи"):
         channel.build()
     assert channel.repo.latest("bases").signed.version == 1 and not list((channel.path / "out").iterdir())
+
+
+@pytest.fixture
+def client(tmp_path):
+    data = tmp_path / "data"
+    data.mkdir()
+    db = Database(data / "av.db")
+    yield data, db
+    db.close()
+
+
+def pull(client, package="core", only=None):
+    data, db = client
+    said = []
+    ok = bases.update(db, data, package, only, lambda text, good: said.append((text, good)))
+    return ok, said
+
+
+# ---------- задача 4: программа берёт базы из канала
+
+def test_mirror_list_formats():
+    updclient.MIRRORS_FILE.write_text(json.dumps([
+        "https://a.example/", {"metadata": "https://b.example", "bases": "https://github.com/o/r/releases/download/"},
+        {"metadata": "http://c.example", "bases": "https://d.example"}, {"metadata": "https://e.example"}, 5]),
+        encoding="utf-8")
+    assert updclient.mirrors() == ["https://a.example", "https://b.example", "https://e.example"]
+    assert updclient.bases_mirrors() == [("https://b.example", "https://github.com/o/r/releases/download")]
+
+
+def test_client_applies_then_downloads_only_changes(channel, client):
+    data, db = client
+    channel.build()
+    channel.requests.clear()
+    ok, said = pull(client)
+    assert ok and len(said) == 6 and all(good for _, good in said)
+    assert db.lookup_hash(bytes.fromhex(sha(0)), b"") == ("Fam0", "MalwareBazaar")
+    assert db.cert_count() == 4 and db.driver_count() == 3 and db.net_count() == 2
+    assert b"AVSTAGE16core" in (data / "rules" / "yara-forge-core.yar").read_bytes()
+    assert not any("yara-full" in r or "yara-extended" in r for r in channel.requests)    # только свой пакет YARA
+    built = datetime.fromisoformat(db.get_meta("bases_built"))
+    assert abs(datetime.now(timezone.utc) - built) < timedelta(minutes=5) and db.get_meta("bases_error") == ""
+
+    channel.feeds.data["recent.csv"] = mb_csv(5, 300).encode()
+    channel.build()
+    channel.requests.clear()
+    ok, said = pull(client)
+    files = [r for r in channel.requests if r.startswith("/releases/")]
+    assert ok and len(files) == 1 and files[0].endswith(".hashes-new.tsv.gz")
+    assert db.lookup_hash(bytes.fromhex(sha(300)), b"")
+    ok, said = pull(client)
+    assert ok and len(said) == 1 and "уже последние" in said[0][0]
+
+
+def test_full_copy_replaces_only_malwarebazaar(channel, client):
+    data, db = client
+    db.add_hashes([(b"\x01" * 32, "свой", "manual")])
+    channel.build()
+    pull(client)
+    channel.feeds.data["full.csv.zip"] = zipped("full.csv", mb_csv(100, 1))   # образец 0 MalwareBazaar убрал
+    channel.build(builder._now() + timedelta(days=7, hours=1))
+    ok, _ = pull(client)
+    assert ok and db.lookup_hash(bytes.fromhex(sha(0)), bytes.fromhex(md5(0))) is None
+    assert db.lookup_hash(bytes.fromhex(sha(100)), b"") and db.lookup_hash(b"\x01" * 32, b"")
+    assert db.lookup_hash(EICAR_SHA256, b"")                                   # встроенный EICAR не тронут
+
+
+def test_other_yara_package_after_switch(channel, client):
+    data, db = client
+    channel.build()
+    pull(client, "core")
+    pull(client, "full")
+    assert sorted(p.name for p in (data / "rules").glob("*.yar")) == ["yara-forge-full.yar"]
+    ok, _ = pull(client, "core")                                # обратно: core качается снова, а не «уже есть»
+    assert ok and sorted(p.name for p in (data / "rules").glob("*.yar")) == ["yara-forge-core.yar"]
+
+
+def test_tampered_file_rejected(channel, client):
+    data, db = client
+    channel.build()
+    f = next(channel.assets.glob("*.certs.tsv.gz"))
+    body = bytearray(f.read_bytes())
+    body[-1] ^= 1                                               # та же длина, другой SHA-256
+    f.write_bytes(bytes(body))
+    with pytest.raises(UpdateError, match="does not match expected hash"):
+        pull(client)
+    assert db.cert_count() == 0 and "does not match" in db.get_meta("bases_error")
+
+
+def test_foreign_and_rotated_key_rejected(channel, client):
+    data, db = client
+    old = channel.bases_key
+    channel.bases_key = CryptoSigner.generate_ed25519()         # ключ, которому targets.json не делегировал
+    channel.build()
+    before = db.hash_count()
+    with pytest.raises(UpdateError, match="signed by 0"):
+        pull(client)
+    assert db.hash_count() == before
+    release.add_delegation(channel.repo, channel.bases_key.public_key, channel.targets_key)   # смена ключа баз
+    release.sign_online(channel.repo.path, channel.online_key)
+    assert pull(client)[0]
+    channel.bases_key = old                                     # прежний ключ после смены — уже чужой
+    channel.build()
+    with pytest.raises(UpdateError, match="signed by 0"):
+        pull(client)
+
+
+def test_expired_bases_json_rejected(channel, client, monkeypatch):
+    monkeypatch.setattr(builder, "DAYS", -1)
+    channel.build()
+    with pytest.raises(UpdateError, match="xpired"):
+        pull(client)
+
+
+def test_bases_key_cannot_sign_program(channel, tmp_path):
+    """Ключ баз подписал указатель канала beta — программа его не видит: делегирование только на bases/*."""
+    md = Metadata(Targets(expires=release._expiry(7)))
+    channel.repo.add_target(md, "channels/beta.json", release._json({"version": "9.9.9"}))
+    md.sign(channel.bases_key)
+    channel.repo.write(md, "bases")
+    release.sign_online(channel.repo.path, channel.online_key)
+    with pytest.raises(UpdateError, match="ещё нет выпусков"):
+        updclient.check(tmp_path / "meta", "beta", mirror_list=[channel.meta_url])
+
+
+def test_problem_only_when_channel_used(client, monkeypatch):
+    data, db = client
+    s = config.Settings()
+    db.set_meta("bases_built", (datetime.now(timezone.utc) - timedelta(days=4)).isoformat())
+    assert bases.problem(db, s) is None                         # канал не настроен
+    monkeypatch.setattr(bases, "configured", lambda: True)
+    assert "4 дн" in bases.problem(db, s)
+    db.set_meta("bases_error", "базы не обновлены — x")
+    assert bases.problem(db, s) == "базы не обновлены — x"
+    s.abusech_key = "own"
+    assert bases.problem(db, s) is None and not bases.in_use(s)  # свой ключ — базы напрямую

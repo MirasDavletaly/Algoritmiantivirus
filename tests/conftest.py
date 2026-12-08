@@ -38,3 +38,12 @@ def no_real_user_folders(tmp_path_factory, monkeypatch):
             assert not outside, f"тест тронул бы настоящие папки пользователя: realtime.{_name}({outside})"
             return _real(roots)
         monkeypatch.setattr(realtime, name, guarded)
+
+
+@pytest.fixture(autouse=True)
+def no_real_update_channel(tmp_path, monkeypatch):
+    """Канал обновлений сборки разработчика (avcore/update_root.json и update_mirrors.json после release.ps1 init)
+    тестам не виден: иначе обновление баз в тестах пошло бы в настоящий канал вместо подставных источников."""
+    from avcore import updclient
+    monkeypatch.setattr(updclient, "ROOT_FILE", tmp_path / "no-update_root.json")
+    monkeypatch.setattr(updclient, "MIRRORS_FILE", tmp_path / "no-update_mirrors.json")

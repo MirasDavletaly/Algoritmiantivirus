@@ -503,7 +503,7 @@ def cmd_info(args, data: Path, settings: config.Settings, db: Database) -> int:
     cscb, full, recent, lol = (db.get_meta(k, never) for k in ("cscb_at", "mb_full_at", "mb_recent_at", "loldrivers_at"))
     admin = tr("да", "yes") if is_admin() else tr("нет", "no")
     yara_files = ', '.join(engine.files) or tr("нет", "none")
-    own = settings.abusech_key or os.environ.get("ABUSECH_AUTH_KEY")
+    own = config.own_key(settings)
     key = (tr("свой", "own") if own else tr("стандартный (abusech.key)", "standard (abusech.key)") if config.builtin_key()
            else tr("не задан", "not set"))
     print(tr(f"Папка данных:        {data}", f"Data folder:          {data}"))

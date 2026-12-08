@@ -163,6 +163,17 @@ class Database:
                 c.executemany(sql, chunk)
         return self.hash_count() - before
 
+    def replace_hashes(self, source: str, rows: Iterable[tuple[bytes, str, str]]) -> int:
+        """Заменить все хеши источника одной транзакцией: база не бывает пустой на время загрузки, другие источники
+        (встроенный EICAR, свои) не трогаются. → строк источника."""
+        sql = ("INSERT INTO badhash(hash, name, source) VALUES(?, ?, ?) "
+               "ON CONFLICT(hash) DO UPDATE SET name=excluded.name "
+               "WHERE badhash.name='' AND excluded.name<>''")
+        with self._conn() as c:
+            c.execute("DELETE FROM badhash WHERE source = ?", (source,))
+            c.executemany(sql, rows)
+            return c.execute("SELECT COUNT(*) FROM badhash WHERE source = ?", (source,)).fetchone()[0]
+
     def hash_count(self) -> int:
         return self._conn().execute("SELECT COUNT(*) FROM badhash").fetchone()[0]
 
