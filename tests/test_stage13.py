@@ -617,7 +617,8 @@ def test_findings_quarantine_all_dangerous(win, tmp_path):
         p = tmp_path / name
         p.write_text(json.dumps({"findings": [
             {"module": "files", "title": f"Тест {s}", "path": str(bad[s]), "severity": s, "confidence": 90,
-             "reasons": ["тест"], "evidence": {}, "action": "quarantine"} for s in sevs]}), encoding="utf-8")
+             "reasons": ["тест"], "evidence": {}, "action": "review" if s == "MEDIUM" else "quarantine"}
+            for s in sevs]}), encoding="utf-8")
         return p
 
     page = w.findings_page
@@ -628,8 +629,21 @@ def test_findings_quarantine_all_dangerous(win, tmp_path):
     assert str(bad["CRITICAL"]) in plan and str(bad["HIGH"]) in plan and str(bad["MEDIUM"]) not in plan
     wait(w)
     assert not bad["CRITICAL"].exists() and not bad["HIGH"].exists() and bad["MEDIUM"].exists()
-    page.load(report("medium.json", ["MEDIUM"]))
-    assert not page.all_button.isVisibleTo(page)
+    assert [f["severity"] for f in page.findings] == ["MEDIUM"] and not page.all_button.isVisibleTo(page)
+    marks = {f["severity"]: f.get("resolved") for f in
+             json.loads((tmp_path / "all.json").read_text(encoding="utf-8"))["findings"]}
+    assert marks == {"CRITICAL": "quarantine", "HIGH": "quarantine", "MEDIUM": None}     # в отчёте — пометка
+    assert "уже обезврежено, разрешено или удалено: 2" in page.summary.text()
+    # файл удалили не из окна — находка пропадает при открытии страницы
+    gone = tmp_path / "drop" / "gone.exe"
+    gone.write_bytes(b"MZ")
+    bad["CRITICAL"] = gone
+    page.load(report("gone.json", ["CRITICAL"]))
+    assert len(page.findings) == 1
+    gone.unlink()
+    w.go(page)
+    page.load(page.path)
+    assert not page.findings and not page.all_button.isVisibleTo(page)
 
 
 def test_logo_icons(app, tmp_path):

@@ -18,6 +18,7 @@ import json
 import logging
 import logging.handlers
 import os
+import re
 import subprocess
 import sys
 import threading
@@ -299,6 +300,36 @@ def detail_html(f: dict, tech: bool = False) -> str:
             f"<p><b>{tr('Почему это подозрительно:', 'Why this is suspicious:')}</b></p>"
             f"<ul>{''.join(f'<li>{e(r)}</li>' for r in f['reasons'])}</ul>"
             + more)
+
+
+def gone(f: dict) -> bool:
+    """Файла находки больше нет — удалён или уже в карантине. Только пути на дисках («C:\\…»; у потока ADS — его файл):
+    записи реестра, WMI и сектора диска так не проверяются."""
+    path = split_stream(f["path"])[0]
+    return bool(re.match(r"[A-Za-z]:\\", path)) and not os.path.exists(files.to_long(path))
+
+
+def open_findings(d: dict) -> list[dict]:
+    """Находки отчёта, с которыми ещё есть что делать: без обезвреженных и разрешённых из окна (пометка resolved в
+    отчёте) и без тех, чьего файла уже нет."""
+    return [f for f in d.get("findings", []) if not f.get("resolved") and not gone(f)]
+
+
+def mark_resolved(path: Path, done: list[dict], how: str) -> None:
+    """Пометить находки в отчёте (how: quarantine | allowed): «Угрозы» и число на значке меню их больше не считают,
+    HTML-отчёт остаётся как был. Отчёты меняют только администраторы: без прав пометки нет — пропадут лишь файлы,
+    которых уже нет."""
+    keys = {(f["module"], f["title"], f["path"]) for f in done}
+    try:
+        d = json.loads(path.read_text(encoding="utf-8"))
+        for f in d.get("findings", []):
+            if (f["module"], f["title"], f["path"]) in keys:
+                f["resolved"] = how
+        tmp = path.with_suffix(".tmp")
+        tmp.write_text(json.dumps(d, ensure_ascii=False, indent=1), encoding="utf-8")
+        os.replace(tmp, path)
+    except (OSError, ValueError) as e:
+        log.warning("Отчёт %s не помечен: %s", path, e)
 
 
 def dangerous(findings: list[dict]) -> list[dict]:
@@ -586,11 +617,13 @@ class Overview(QWidget):
         if last:
             try:
                 d = json.loads(last[0].read_text(encoding="utf-8"))
-                n = len(d.get("findings", []))
+                n = len(open_findings(d))           # без обезвреженных, разрешённых и уже удалённых
                 kind = profiles().get(d.get("profile"), d.get("profile"))
                 when = tr(f"Последняя проверка: {started_at(d)} · {kind}", f"Last scan: {started_at(d)} · {kind}")
                 if n:
                     state, head = "threats", tr(f"Найдено угроз: {n}", f"Threats found: {n}")
+                elif d.get("findings"):
+                    state, head = "clean", tr("Угрозы обезврежены", "Threats neutralized")
                 elif d.get("interrupted"):
                     state, head = "warn", tr("Проверка прервана", "Scan stopped")
                     when += tr(". До остановки угроз не найдено — запустите проверку снова.",
@@ -985,8 +1018,9 @@ class FindingsPage(QWidget):
             return
         self.path = Path(path)
         rank = {s.name: s for s in Severity}
-        self.findings = sorted(d.get("findings", []), key=lambda f: (-rank.get(f["severity"], 0), -f["confidence"],
-                                                                      f["path"]))
+        self.findings = sorted(open_findings(d), key=lambda f: (-rank.get(f["severity"], 0), -f["confidence"],
+                                                                 f["path"]))
+        hidden = len(d.get("findings", [])) - len(self.findings)
         fill(self.table, [[SEVERITY_NAME[rank[f["severity"]]], f"{f['confidence']}%", MODULE.get(f["module"], f["module"]),
                            f["title"], f["path"]] for f in self.findings], [f["severity"] for f in self.findings])
         n = len(dangerous(self.findings))
@@ -998,13 +1032,20 @@ class FindingsPage(QWidget):
                              + (tr(f"; предупреждений: {nw} (см. HTML-отчёт)", f"; warnings: {nw} (see the HTML report)")
                                 if warnings else "")
                              + (tr("; проверка прервана — проверено не всё", "; scan stopped, not everything was scanned")
-                                if d.get("interrupted") else ""))
+                                if d.get("interrupted") else "")
+                             + (tr(f"; уже обезврежено, разрешено или удалено: {hidden}",
+                                   f"; already neutralized, allowed or deleted: {hidden}") if hidden else ""))
         if self.findings:
             self.body.setCurrentIndex(0)
             self.table.selectRow(0)
             self.show_detail()
         else:
-            self.empty.set(*((tr("Проверка прервана", "Scan stopped"),
+            self.empty.set(*((tr("Угрозы обезврежены", "Threats neutralized"),
+                              tr(f"Находки проверки {started_at(d)} уже в карантине, разрешены или удалены.",
+                                 f"The findings of the {started_at(d)} scan are already quarantined, allowed or "
+                                 f"deleted."))
+                             if hidden else
+                             (tr("Проверка прервана", "Scan stopped"),
                               tr("До остановки угроз не найдено — запустите проверку снова.",
                                  "No threats found before it stopped. Run the scan again."))
                              if d.get("interrupted") else
@@ -1041,17 +1082,25 @@ class FindingsPage(QWidget):
                 inform(self, tr(f"Файла нет: {f['path']}", f"File not found: {f['path']}"))
 
     def allow(self) -> None:
-        self.win.allow_files(self.selected())
+        self.resolved(self.win.allow_files(self.selected()), "allowed")
 
     def cure(self) -> None:
         if not self.selected():
             inform(self, tr("Выберите находки в таблице (Ctrl или Shift — несколько).",
                             "Select findings in the table (Ctrl or Shift for several)."))
             return
-        self.win.cure(self.selected())
+        self.win.cure(self.selected(), then=self.resolved)
 
     def cure_dangerous(self) -> None:
-        self.win.cure(dangerous(self.findings))
+        self.win.cure(dangerous(self.findings), then=self.resolved)
+
+    def resolved(self, done: list[dict], how: str = "quarantine") -> None:
+        """Обезвреженные или разрешённые находки уходят из списка и из числа на значке меню."""
+        if done and self.path:
+            mark_resolved(self.path, done, how)
+        if self.path:
+            self.load(self.path)
+        self.win.overview.refresh()
 
     def set_busy(self, busy: bool) -> None:
         self.cure_button.setEnabled(not busy)
@@ -1866,6 +1915,8 @@ class MainWindow(QMainWindow):
             self.overview.refresh()
         elif page is self.quarantine_page:
             self.quarantine_page.refresh()
+        elif page is self.findings_page and page.path:
+            page.load(page.path)                # файлы, которые удалили или убрали в карантин не из окна, — пропадают
 
     def make_tray(self) -> None:
         self.tray = QSystemTrayIcon(self)
@@ -1953,20 +2004,20 @@ class MainWindow(QMainWindow):
             self.go(self.findings_page)
 
     # --- лечение (страницы «Угрозы» и «Защита», окно решения из трея)
-    def allow_files(self, sel: list[dict]) -> bool:
-        """Добавить файлы находок в разрешённые → добавлен ли хоть один."""
+    def allow_files(self, sel: list[dict]) -> list[dict]:
+        """Добавить файлы находок в разрешённые → находки, чьи файлы добавлены."""
         sel = [f for f in sel if os.path.isabs(f["path"]) and os.path.isfile(files.to_long(f["path"]))]
         if not sel:
             inform(self, tr("Выберите находку с файлом, который есть на диске.",
                             "Select a finding whose file exists on disk."))
-            return False
+            return []
         if not confirm(self, tr("Добавить в разрешённые (ложное срабатывание)?", "Add to allowed (false positive)?")
                        + "\n\n" + listing([f["path"] for f in sel]) + "\n\n"
                        + tr("Разрешение — по SHA-256 содержимого: если файл изменится, он будет проверен заново.",
                             "Allowing works by the SHA-256 of the content: if the file changes, it will be scanned "
                             "again.")):
-            return False
-        out = []
+            return []
+        out, done = [], []
         for f in sel:
             try:
                 sha256, md5 = files.hash_file(f["path"])
@@ -1981,12 +2032,13 @@ class MainWindow(QMainWindow):
                 continue
             self.db.allow_add(sha256, os.path.basename(f["path"]))
             out.append(f"✔ {f['path']}")
+            done.append(f)
         self.settings_page.refresh_allowed()
         inform(self, "\n".join(out))
-        return any(line.startswith("✔") for line in out)
+        return done
 
     def cure(self, sel: list[dict], then=None) -> None:
-        """Обезвредить находки: план, подтверждение, точка восстановления, карантин. then(сделано ли хоть что-то)."""
+        """Обезвредить находки: план, подтверждение, точка восстановления, карантин. then(обезвреженные находки)."""
         todo, manual = quarantine.cure_plan(sel)
         manual_lines = [f"• {f['title']} — {why}" for f, why in manual]
         if not todo:
@@ -2027,7 +2079,7 @@ class MainWindow(QMainWindow):
             finally:
                 QApplication.setOverrideCursor(Qt.CursorShape.WaitCursor)
 
-        out = []
+        out, done = [], []
         QApplication.setOverrideCursor(Qt.CursorShape.WaitCursor)
         # ponytail: карантин идёт в основном потоке — окно ждёт шифрования файла (секунды для файлов в сотни МБ);
         # в поток — если появятся гигабайтные файлы (вопрос «завершить процесс?» тогда через сигнал)
@@ -2038,6 +2090,7 @@ class MainWindow(QMainWindow):
                     r = (self.quarantine.add_entry(f["evidence"], f["path"], reason, kill) if how == "entry"
                          else self.quarantine.add_file(f["path"], reason, kill))
                     out.append(f"✔ №{r.id}: {f['path']} — {r.message}")
+                    done.append(f)
                 except quarantine.QuarantineError as e:
                     out.append(f"✘ {f['path']} — {e}")
         finally:
@@ -2045,7 +2098,7 @@ class MainWindow(QMainWindow):
         self.quarantine_page.refresh()
         inform(self, (tr("Точка восстановления: ", "Restore point: ") + msg + "\n\n" if ok else "") + listing(out))
         if then:
-            then(any(line.startswith("✔") for line in out))
+            then(done)
 
     # --- монитор в реальном времени
     def start_monitor(self) -> None:

@@ -146,8 +146,10 @@ def test_report_actions_allow_and_manual(win, tmp_path):
     fp.allow()
     assert "✔ " + str(good) in win.said[-1] and "известным ВПО" in win.said[-1]
     assert [n for _, n, _ in win.db.allow_list()] == ["tool.exe"]
+    # из списка ушёл только разрешённый файл; известное ВПО и процесс — остались
+    assert [f["path"] for f in fp.findings] == [str(bad), "PID 4"]
     fp.table.clearSelection()
-    fp.table.selectRow(2)
+    fp.table.selectRow(1)
     fp.cure()
     assert "Автоматически здесь делать нечего" in win.said[-1] and win.task is None
 
@@ -240,6 +242,7 @@ def test_overview_threats_layout(win, tmp_path):
     assert "Несколько минут" in ov.cta_text.text()
     report = win.data / "reports" / "scan-test.json"
     report.parent.mkdir(exist_ok=True)
+    (tmp_path / "x.exe").write_bytes(b"MZ")        # находка с удалённым файлом не считается
     report.write_text(json.dumps({"started": "2026-12-08T10:00:00", "profile": "quick", "findings": [
         {"severity": "HIGH", "confidence": 90, "module": "files", "title": "t", "path": str(tmp_path / "x.exe"),
          "action": "quarantine", "reasons": ["r"], "evidence": {}}]}), encoding="utf-8")
