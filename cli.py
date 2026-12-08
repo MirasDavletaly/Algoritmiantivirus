@@ -403,6 +403,44 @@ def cmd_driver(args, data: Path, settings: config.Settings, db: Database) -> int
     return 0
 
 
+def cmd_update_program(args, data: Path, settings: config.Settings, db: Database) -> int:
+    from avcore import progupdate
+    if getattr(sys, "frozen", False):
+        # задача запускает appvscan.exe; после переключения app ленивые импорты этого процесса брали бы файлы новой
+        # версии — работаем из настоящей папки текущей версии
+        real = os.path.realpath(sys.executable)
+        if os.path.normcase(real) != os.path.normcase(sys.executable):
+            import subprocess
+            return subprocess.run([real, *sys.argv[1:]]).returncode
+    action = args.action or progupdate.take_request(data) or "auto"
+    try:
+        st = progupdate.run(data, settings, action)
+    except updater.UpdateError as e:
+        print(e, file=sys.stderr)
+        return 2
+    if st.get("result"):
+        print(st["result"])
+    if st.get("error"):
+        print(f"Ошибка: {st['error']}", file=sys.stderr)
+        return 2
+    return 0
+
+
+def cmd_selftest(args, data: Path, settings: config.Settings, db: Database) -> int:
+    """Новая версия перед переключением: загружаются все модули (и окно с Qt), база, правила."""
+    import pkgutil
+    import importlib
+    import avcore
+    import gui  # noqa: F401 — PySide6, design и всё, что импортирует окно
+    for m in pkgutil.iter_modules(avcore.__path__, "avcore."):
+        importlib.import_module(m.name)
+    db.hash_count()
+    engine = YaraEngine([config.BUNDLED_RULES, data / "rules"], data / "rules.compiled")
+    print(f"Антивирус {avcore.__version__}: самопроверка пройдена (YARA {engine.version}, "
+          f"правил: {len(engine.files)})")
+    return 0
+
+
 def cmd_info(args, data: Path, settings: config.Settings, db: Database) -> int:
     engine = YaraEngine([config.BUNDLED_RULES, data / "rules"], data / "rules.compiled")
     print(f"Папка данных:        {data}")
@@ -516,6 +554,11 @@ def main(argv: list[str] | None = None) -> int:
     d.add_argument("action", choices=("load", "unload", "status"))
     d.add_argument("path", nargs="?", help="load: путь к avkm.sys (driver\build.ps1)")
     sub.add_parser("info", help="состояние баз и настроек")
+    pu = sub.add_parser("update-program", help="обновить программу (подписанные выпуски); так её запускает задача "
+                                               "«Antivirus Update» от SYSTEM")
+    pu.add_argument("--action", choices=("auto", "check", "install"),
+                    help="auto — по режиму из настроек (по умолчанию); check — только проверить; install — установить")
+    sub.add_parser("selftest", help="самопроверка программы (её запускает обновление перед переключением версии)")
     args = ap.parse_args(argv)
     if args.cmd == "driver" and args.action == "load" and not args.path:
         ap.error("driver load: укажите путь к avkm.sys")
@@ -531,7 +574,8 @@ def main(argv: list[str] | None = None) -> int:
     settings = config.load_settings(data)
     db = Database(data / "av.db")
     handler = {**dict.fromkeys(jobs.KINDS, cmd_job), "offline": cmd_offline, "update": cmd_update, "allow": cmd_allow, "quarantine": cmd_quarantine, "monitor": cmd_monitor, "install": cmd_install, "uninstall": cmd_install,
-               "driver": cmd_driver, "info": cmd_info}[args.cmd]
+               "driver": cmd_driver, "info": cmd_info, "update-program": cmd_update_program,
+               "selftest": cmd_selftest}[args.cmd]
     try:
         return handler(args, data, settings, db)
     except Exception:

@@ -379,3 +379,23 @@ def test_request_file(tmp_path):
     assert progupdate.take_request(tmp_path) == "install" and progupdate.take_request(tmp_path) is None
     progupdate.request(tmp_path, "rm -rf")
     assert progupdate.take_request(tmp_path) is None
+
+
+# ---------- задача 4: консоль
+
+def test_cli_selftest(tmp_path, capsys):
+    import cli
+    assert cli.main(["--data-dir", str(tmp_path), "selftest"]) == 0
+    assert "самопроверка пройдена" in capsys.readouterr().out
+
+
+def test_cli_update_program_check(site, installed, capsys):
+    import cli
+    _, data, _ = installed
+    site.publish("1.1.0")
+    data.mkdir()
+    assert cli.main(["--data-dir", str(data), "update-program", "--action", "check"]) == 0
+    assert "Доступна версия 1.1.0" in capsys.readouterr().out
+    progupdate.request(data, "install")         # окно попросило установить, а программа не установлена
+    assert cli.main(["--data-dir", str(data), "update-program"]) == 2
+    assert "установленной программе" in capsys.readouterr().err
