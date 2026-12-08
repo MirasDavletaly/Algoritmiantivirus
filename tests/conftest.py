@@ -1,4 +1,6 @@
 """Общее для всех тестов."""
+import os
+
 import pytest
 
 from avcore import config
@@ -10,3 +12,19 @@ def no_real_abusech_key(tmp_path, monkeypatch):
     ходили бы в abuse.ch с его ключом и суточным лимитом, а подставные загрузки получали бы запросы, которых не ждут."""
     monkeypatch.setattr(config, "builtin_key_file", lambda: tmp_path / "no-abusech.key")
     monkeypatch.delenv("ABUSECH_AUTH_KEY", raising=False)
+
+
+@pytest.fixture(autouse=True)
+def no_real_user_folders(tmp_path_factory, monkeypatch):
+    """Приманки — только во временных папках тестов. Настоящие «Документы», Рабочий стол и другие папки пользователя
+    тесты не трогают: там приманки работающего монитора, и их удаление он считает атакой шифровальщика (так и было —
+    тест настроек выключал приманки, окно убирало настоящие, монитор показывал тревогу). Путь вне временной папки —
+    ошибка теста, а не тихое удаление."""
+    from avcore import realtime
+    base = os.path.normcase(os.path.abspath(str(tmp_path_factory.getbasetemp()))) + os.sep
+    for name in ("plant_decoys", "remove_decoys"):
+        def guarded(roots, _real=getattr(realtime, name), _name=name):
+            outside = [r for r in roots if not os.path.normcase(os.path.abspath(r)).startswith(base)]
+            assert not outside, f"тест тронул бы настоящие папки пользователя: realtime.{_name}({outside})"
+            return _real(roots)
+        monkeypatch.setattr(realtime, name, guarded)

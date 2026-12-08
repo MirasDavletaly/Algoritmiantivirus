@@ -528,7 +528,13 @@ def test_tray_icons_and_status(win):
     assert "Работает в ограниченном режиме" in w.overview.monitor.text()
 
 
-def test_settings_monitor_folders(win, tmp_path):
+def test_settings_monitor_folders(win, tmp_path, monkeypatch):
+    """Выключение приманок в настройках убирает их — здесь из временной папки: настоящие «Документы» и другие папки
+    пользователя тесты не трогают (там приманки его монитора)."""
+    docs = user_folder(tmp_path) / "docs"
+    docs.mkdir()
+    monkeypatch.setattr(realtime, "watch_roots", lambda s: ([str(docs)], []))
+    realtime.plant_decoys([str(docs)])
     w = win()
     sp = w.settings_page
     sp.folders.addItem(str(tmp_path))
@@ -536,6 +542,7 @@ def test_settings_monitor_folders(win, tmp_path):
     sp.save()
     s = config.load_settings(w.data)
     assert s.monitor_folders == [str(tmp_path)] and s.monitor_decoys is False
+    assert not (docs / realtime.DECOY_NAME).exists()
 
 
 def test_gui_offline_scan(win, target):  # noqa: F811
