@@ -6,10 +6,10 @@ import os
 from collections import Counter
 from collections.abc import Callable
 from dataclasses import dataclass, field
-from datetime import datetime, timezone
+from datetime import datetime, timedelta, timezone
 from pathlib import Path
 
-from . import boot, config, crossview, drivers, files, network, persistence, processes, rawdisk, updater, vss
+from . import bases, boot, config, crossview, drivers, files, network, persistence, processes, rawdisk, updater, vss
 from .db import Database
 from .i18n import Texts, tr
 from .models import SEVERITY_NAME, ScanResult, Severity
@@ -17,6 +17,7 @@ from .signatures import YaraEngine
 from .winapi import enable_privilege, is_admin
 
 log = logging.getLogger(__name__)
+AUTO_EVERY = timedelta(hours=3, minutes=30)  # задача — каждые 4 часа, с запасом на опоздание
 QUICK_MAX_MB = 32     # быстрая проверка не читает большие установщики/архивы — они в «не удалось проверить»
 
 KINDS = Texts({
@@ -337,9 +338,16 @@ def hide_weak(result: ScanResult, settings: config.Settings) -> ScanResult:
 
 
 def update(db: Database, data: Path, settings: config.Settings, only: str | None = None, full: bool = False,
-           say: Callable[[str, bool], None] = lambda text, ok: None) -> bool:
-    """Обновить базы (only — один источник: hashes, yara, loldrivers, network). say(строка, успех) — о каждом
-    источнике. → все ли обновились."""
+           say: Callable[[str, bool], None] = lambda text, ok: None, direct: bool = False) -> bool:
+    """Обновить базы (only — один источник: hashes, yara, loldrivers, network). Из подписанного канала (этап 16),
+    если он используется (bases.in_use) и не direct; иначе напрямую из источников. say(строка, успех) — о каждом
+    источнике или файле. → все ли обновились."""
+    if not direct and bases.in_use(settings):
+        try:
+            return bases.update(db, data, settings.yara_package, only, say)
+        except updater.UpdateError as e:
+            say(tr(f"Канал баз: {e}", f"Databases channel: {e}"), False)
+            return False
     key = config.abusech_key(settings)
     ok = True
 
@@ -376,6 +384,28 @@ def update(db: Database, data: Path, settings: config.Settings, only: str | None
     step("network", lambda: tr("Сетевые блок-листы: ", "Network blocklists: ") + "; ".join(
         f"{k} — {v}" for k, v in updater.update_network(db, key, data).items()))
     step("loldrivers", loldrivers)
+    return ok
+
+
+def auto_update(db: Database, data: Path, settings: config.Settings) -> bool | None:
+    """Базы по расписанию — задача «Antivirus Update» (каждые 4 часа): только из канала (напрямую из каждой
+    установки — нет: общий ключ и лимиты источников), не чаще AUTO_EVERY. → None — не время или канала нет."""
+    if not bases.in_use(settings):
+        return None
+    now = datetime.now(timezone.utc)
+    last = db.get_meta("bases_auto_at")
+    if last and now - datetime.fromisoformat(last) < AUTO_EVERY:
+        return None
+
+    def note(text: str, good: bool) -> None:
+        if good:
+            log.info("Базы: %s", text)
+        else:
+            log.warning("Базы: %s", text)
+
+    ok = update(db, data, settings, say=note)
+    if ok:
+        db.set_meta("bases_auto_at", now.isoformat(timespec="seconds"))
     return ok
 
 

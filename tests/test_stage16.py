@@ -382,3 +382,95 @@ def test_problem_only_when_channel_used(client, monkeypatch):
     assert bases.problem(db, s) == "базы не обновлены — x"
     s.abusech_key = "own"
     assert bases.problem(db, s) is None and not bases.in_use(s)  # свой ключ — базы напрямую
+
+
+# ---------- задача 5: выбор источника и расписание
+
+def test_update_chooses_channel_or_direct(tmp_path, monkeypatch):
+    from avcore import jobs
+    calls = []
+    monkeypatch.setattr(jobs.bases, "update", lambda db, data, pkg, only, say: calls.append(("channel", pkg, only)) or True)
+    monkeypatch.setattr(jobs.updater, "update_yara", lambda rules, pkg: calls.append(("direct", pkg)) or rules / "x.yar")
+    monkeypatch.setattr(jobs.bases, "configured", lambda: True)
+    db = Database(tmp_path / "av.db")
+    try:
+        s = config.Settings(yara_package="full")
+        assert jobs.update(db, tmp_path, s, only="yara") and calls[-1] == ("channel", "full", "yara")
+        assert jobs.update(db, tmp_path, s, only="yara", direct=True) and calls[-1] == ("direct", "full")
+        s.abusech_key = "own"                                   # свой ключ — напрямую
+        assert jobs.update(db, tmp_path, s, only="yara") and calls[-1] == ("direct", "full")
+        s.abusech_key = ""
+        monkeypatch.setattr(jobs.bases, "update", lambda *a: (_ for _ in ()).throw(UpdateError("подпись не та")))
+        said = []
+        assert not jobs.update(db, tmp_path, s, say=lambda text, ok: said.append((text, ok)))
+        assert said == [("Канал баз: подпись не та", False)]
+    finally:
+        db.close()
+
+
+def test_auto_update_only_channel_and_not_too_often(tmp_path, monkeypatch):
+    from avcore import jobs
+    calls = []
+    monkeypatch.setattr(jobs, "update", lambda db, data, settings, **kw: calls.append(1) or True)
+    db, s = Database(tmp_path / "av.db"), config.Settings()
+    try:
+        assert jobs.auto_update(db, tmp_path, s) is None and not calls          # канала нет
+        monkeypatch.setattr(jobs.bases, "configured", lambda: True)
+        assert jobs.auto_update(db, tmp_path, s) is True and len(calls) == 1
+        assert jobs.auto_update(db, tmp_path, s) is None and len(calls) == 1    # 3,5 часа ещё не прошли
+        db.set_meta("bases_auto_at", (datetime.now(timezone.utc) - timedelta(hours=4)).isoformat())
+        assert jobs.auto_update(db, tmp_path, s) and len(calls) == 2
+    finally:
+        db.close()
+
+
+def test_cli_direct_and_task_order(tmp_path, monkeypatch):
+    import cli
+    from avcore import progupdate
+    got, order = [], []
+    monkeypatch.setattr(cli.jobs, "update", lambda db, data, settings, only, full, say, direct=False:
+                        got.append((only, direct)) or True)
+    assert cli.main(["--data-dir", str(tmp_path / "d"), "update", "--direct", "--only", "yara"]) == 0
+    assert got == [("yara", True)]
+    monkeypatch.setattr(cli.jobs, "auto_update", lambda db, data, settings: order.append("bases"))
+    monkeypatch.setattr(progupdate, "run", lambda data, settings, action: order.append(action) or {"result": "ok"})
+    assert cli.main(["--data-dir", str(tmp_path / "d"), "update-program"]) == 0 and order == ["bases", "auto"]
+    order.clear()
+    assert cli.main(["--data-dir", str(tmp_path / "d"), "update-program", "--action", "check"]) == 0
+    assert order == ["check"]                                   # кнопка окна — без баз
+
+
+def test_program_checked_once_a_day_by_task(tmp_path, monkeypatch):
+    from avcore import __version__, progupdate
+    checks = []
+    rel = updclient.Release(__version__, "", "", None, {}, "https://x")
+    monkeypatch.setattr(progupdate.updclient, "check", lambda meta, channel: checks.append(channel) or rel)
+    data, s = tmp_path / "data", config.Settings()
+    for action in ("auto", "auto", "check"):
+        assert progupdate.run(data, s, action, tmp_path)["error"] is None
+    assert len(checks) == 2                                     # второй запуск задачи — рано; кнопка окна — всегда
+    st = progupdate.load_state(data)
+    st["checked"] = (datetime.now() - timedelta(hours=21)).isoformat(timespec="seconds")
+    progupdate.save_state(data, st)
+    progupdate.run(data, s, "auto", tmp_path)
+    assert len(checks) == 3
+
+
+def test_update_does_not_carry_abusech_key_with_channel(tmp_path, monkeypatch):
+    from avcore import progupdate
+    got = []
+
+    def stage(root, version, files, have, dl, keep_from):
+        got.append(keep_from)
+        raise ValueError("стоп")
+
+    monkeypatch.setattr(progupdate.versions, "stage", stage)
+    monkeypatch.setattr(progupdate.updclient, "download_blobs", lambda mirror, need, dest: 0)
+    rel = updclient.Release("9.0.0", "", "", None, {}, "https://x")
+    cur = tmp_path / "versions" / "1.0.0"
+    cur.mkdir(parents=True)
+    for on in (False, True):
+        monkeypatch.setattr(progupdate.bases, "configured", lambda on=on: on)
+        with pytest.raises(ValueError):
+            progupdate._install(tmp_path / "data", rel, tmp_path, cur, "1.0.0", {})
+    assert got == [cur, None]

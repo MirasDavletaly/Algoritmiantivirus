@@ -157,7 +157,7 @@ def cmd_update(args, data: Path, settings: config.Settings, db: Database) -> int
         settings.yara_package = args.yara_package
         config.save_settings(data, settings)
     ok = jobs.update(db, data, settings, args.only, args.full,
-                     say=lambda text, good: print(text, file=sys.stdout if good else sys.stderr))
+                     say=lambda text, good: print(text, file=sys.stdout if good else sys.stderr), direct=args.direct)
     return 0 if ok else 2
 
 
@@ -463,6 +463,8 @@ def cmd_update_program(args, data: Path, settings: config.Settings, db: Database
             import subprocess
             return subprocess.run([real, *sys.argv[1:]]).returncode
     action = args.action or progupdate.take_request(data) or "auto"
+    if action == "auto":
+        jobs.auto_update(db, data, settings)        # базы — каждый запуск задачи (4 часа); программа — раз в сутки
     try:
         st = progupdate.run(data, settings, action)
     except updater.UpdateError as e:
@@ -617,6 +619,8 @@ def main(argv: list[str] | None = None) -> int:
                                                           "force a download of the full MalwareBazaar dump"))
     u.add_argument("--yara-package", choices=updater.YARA_PACKAGES, help=tr("пакет YARA Forge", "YARA Forge package"))
     u.add_argument("--only", choices=("hashes", "yara", "loldrivers", "network"))
+    u.add_argument("--direct", action="store_true", help=tr("напрямую из источников, мимо подписанного канала",
+                                                            "straight from the sources, bypassing the signed channel"))
     a = sub.add_parser("allow", help=tr("разрешённые файлы (ложные срабатывания)", "allowed files (false positives)"))
     a.add_argument("action", choices=("add", "remove", "list"))
     a.add_argument("target", nargs="?", help=tr("путь к файлу или SHA-256", "file path or SHA-256"))

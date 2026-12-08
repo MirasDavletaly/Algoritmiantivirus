@@ -1,7 +1,8 @@
 """Обновление программы из окна: проверка (TUF), загрузка изменённых файлов, сборка версии рядом с текущей,
 самопроверка, переключение app, проверка монитора и откат.
 
-Устанавливает задача «Antivirus Update» от SYSTEM (avscan update-program): раз в день и по кнопке окна (окно пишет
+Устанавливает задача «Antivirus Update» от SYSTEM (avscan update-program): каждые 4 часа (базы, jobs.auto_update;
+программа — раз в сутки) и по кнопке окна (окно пишет
 updates\\request и запускает задачу). Проверку без установки окно делает само. Состояние — <данные>\\updates\\state.json,
 журнал — logs\\update.log."""
 import json
@@ -11,19 +12,20 @@ import subprocess
 import sys
 import time
 from contextlib import contextmanager
-from datetime import datetime
+from datetime import datetime, timedelta
 from pathlib import Path
 
 import msvcrt
 import psutil
 import pywintypes
 
-from . import __version__, install, realtime, updclient, versions
+from . import __version__, bases, install, realtime, updclient, versions
 from .db import Database
 from .i18n import tr
 from .updater import UpdateError
 
 TASK_NAME = "Antivirus Update"
+CHECK_EVERY = timedelta(hours=20)   # задача — каждые 4 часа (базы), программа — раз в сутки
 HEALTH_TIMEOUT = 60                 # с: новый монитор должен отметиться «жив»
 
 
@@ -205,7 +207,8 @@ def _install(data: Path, rel: updclient.Release, root: Path, cur_dir: Path | Non
     dl = _dir(data) / "download"
     got = updclient.download_blobs(rel.mirror, need, dl)
     _log(data, f"{rel.version}: файлов {len(rel.files)}, новых {len(need)}, скачано {got // 1024} КБ")  # i18n: keep — журнал
-    vdir = versions.stage(root, rel.version, rel.files, have, dl, cur_dir)
+    keep = None if bases.configured() else cur_dir   # канал баз: ключ abuse.ch программе не нужен — не переносится
+    vdir = versions.stage(root, rel.version, rel.files, have, dl, keep)
     ok, out = versions.selftest(vdir, data)
     if not ok:
         shutil.rmtree(vdir, ignore_errors=True)
@@ -242,8 +245,12 @@ def _install(data: Path, rel: updclient.Release, root: Path, cur_dir: Path | Non
 
 
 def _run(data: Path, settings, action: str, root: Path | None, st: dict) -> None:
-    if action == "auto" and settings.update_mode == "manual":
-        return
+    if action == "auto":
+        if settings.update_mode == "manual":
+            return
+        pending = settings.update_mode == "auto" and st.get("available")   # отложенная установка — каждый запуск
+        if not pending and st.get("checked") and datetime.now() - datetime.fromisoformat(st["checked"]) < CHECK_EVERY:
+            return
     root = root or install_root()
     cur_dir = None
     if root:
@@ -302,23 +309,26 @@ def _task():
 
 
 def install_task(exe: str, data: Path) -> None:
-    """Раз в день (в случайное время 12–16 ч, пропущенный запуск — при первой возможности) и по кнопке окна.
+    """Каждые 4 часа (базы; программа — раз в сутки, CHECK_EVERY), пропущенный запуск — при первой возможности,
+    и по кнопке окна.
     Только из установленной программы: задача от SYSTEM из папки, куда пишет пользователь, — повышение прав."""
     if getattr(sys, "frozen", False) and not install.is_installed(Path(exe).parent):
         raise PermissionError(tr("задача обновлений создаётся только для установленной программы",
                                  "the update task is created only for an installed program"))
     svc = realtime._scheduler()
     td = svc.NewTask(0)
-    td.RegistrationInfo.Description = tr("Проверка и установка обновлений антивируса (режим — в его настройках)",
-                                         "Checks for and installs antivirus updates (the mode is in its settings)")
+    td.RegistrationInfo.Description = tr("Обновление баз угроз (каждые 4 часа) и программы (раз в сутки, режим — в её "
+                                         "настройках)", "Updates threat databases (every 4 hours) and the program "
+                                         "(once a day, the mode is in its settings)")
     td.Principal.UserId, td.Principal.LogonType, td.Principal.RunLevel = "SYSTEM", 5, 1      # служебная учётная
     s = td.Settings
     s.DisallowStartIfOnBatteries = s.StopIfGoingOnBatteries = False
     s.StartWhenAvailable = True
     s.ExecutionTimeLimit, s.MultipleInstances = "PT2H", 2
     trigger = td.Triggers.Create(2)                                                       # ежедневно
-    trigger.StartBoundary = datetime.now().strftime("%Y-%m-%dT12:00:00")
-    trigger.DaysInterval, trigger.RandomDelay = 1, "PT4H"
+    trigger.StartBoundary = datetime.now().strftime("%Y-%m-%dT00:00:00")
+    trigger.DaysInterval, trigger.RandomDelay = 1, "PT30M"
+    trigger.Repetition.Interval, trigger.Repetition.Duration = "PT4H", "P1D"           # каждые 4 часа весь день
     action = td.Actions.Create(0)
     action.Path = exe
     action.Arguments = subprocess.list2cmdline(["--data-dir", str(data), "update-program"])

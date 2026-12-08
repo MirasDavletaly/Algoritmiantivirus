@@ -582,6 +582,7 @@ def test_update_task_runs_as_system(monkeypatch, admin_place):
         d = progupdate._task().Definition
         assert (d.Principal.LogonType, d.Principal.RunLevel) == (5, 1)       # служебная учётная, наивысшие права
         assert d.Triggers.Item(1).Type == 2 and d.Settings.StartWhenAvailable    # ежедневно, пропущенный — потом
+        assert d.Triggers.Item(1).Repetition.Interval == "PT4H"
         progupdate.run_task()
         for _ in range(150):
             if (admin_place / "args.txt").exists():
