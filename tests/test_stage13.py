@@ -653,6 +653,27 @@ def test_findings_quarantine_all_dangerous(win, tmp_path):
     assert not page.findings and not page.all_button.isVisibleTo(page)
 
 
+def test_findings_badge_follows_the_list(win, tmp_path):
+    """Находки последнего отчёта обезвредил другой процесс (второе окно), пока это окно открыто: «Угрозы» пустые — и
+    число на значке меню тоже 0, а не прежнее."""
+    import json
+    w = win()
+    exe = tmp_path / "drop" / "x.exe"
+    exe.parent.mkdir()
+    exe.write_bytes(b"MZ" + os.urandom(2048))
+    (w.data / "reports").mkdir(exist_ok=True)
+    rep = w.data / "reports" / "scan-20261208-152736-quick.json"
+    finding = {"module": "files", "title": "Тест", "path": str(exe), "severity": "MEDIUM", "confidence": 45,
+               "reasons": ["тест"], "evidence": {}, "action": "review"}
+    rep.write_text(json.dumps({"findings": [finding]}), encoding="utf-8")
+    w.overview.refresh()
+    tile = w.nav.tiles[w.stack.indexOf(w.findings_page)]
+    assert tile.badge == 1
+    rep.write_text(json.dumps({"findings": [{**finding, "resolved": "quarantine"}]}), encoding="utf-8")
+    w.findings_page.load(rep)
+    assert w.findings_page.findings == [] and tile.badge == 0
+
+
 def test_findings_checkboxes(win, tmp_path, monkeypatch):
     """Флажки: отметить несколько находок и обезвредить именно их; «Выбрать все»; подробности — о выделенной строке."""
     import json

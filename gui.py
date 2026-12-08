@@ -1024,6 +1024,9 @@ class FindingsPage(QWidget):
         self.findings = sorted(open_findings(d), key=lambda f: (-rank.get(f["severity"], 0), -f["confidence"],
                                                                  f["path"]))
         hidden = len(d.get("findings", [])) - len(self.findings)
+        last = reports(self.win.data)
+        if last and last[0] == self.path:   # значок меню — о последнем отчёте: его могли разобрать в другом окне
+            self.win.set_badge(self, len(self.findings))
         self.table.blockSignals(True)       # itemChanged при заполнении — когда ячеек строки ещё нет
         fill(self.table, [[SEVERITY_NAME[rank[f["severity"]]], f"{f['confidence']}%", MODULE.get(f["module"], f["module"]),
                            f["title"], f["path"]] for f in self.findings], [f["severity"] for f in self.findings])
