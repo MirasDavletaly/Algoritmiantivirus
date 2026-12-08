@@ -49,8 +49,13 @@ $icon = Join-Path $work "antivirus.ico"
 if ($LASTEXITCODE) { throw "Значок не создан" }
 
 $env:AV_ICON = $icon
-& $Python -m PyInstaller --noconfirm --clean --log-level WARN --distpath $dist --workpath $work `
-    (Join-Path $PSScriptRoot "antivirus.spec")
+# PyInstaller отказывается работать из C:\Windows\System32 (туда открывается PowerShell администратора):
+# запускаем из рабочей папки, пути в antivirus.spec — от SPECPATH, от текущей папки не зависят
+Push-Location $work
+try {
+    & $Python -m PyInstaller --noconfirm --clean --log-level WARN --distpath $dist --workpath $work `
+        (Join-Path $PSScriptRoot "antivirus.spec")
+} finally { Pop-Location }
 if ($LASTEXITCODE) { throw "Сборка PyInstaller не удалась (код $LASTEXITCODE)" }
 
 $app = Join-Path $dist "Antivirus"
