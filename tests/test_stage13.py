@@ -22,6 +22,7 @@ import win32api
 import win32con
 
 os.environ.setdefault("QT_QPA_PLATFORM", "offscreen")
+from PySide6.QtCore import Qt  # noqa: E402
 from PySide6.QtWidgets import QApplication  # noqa: E402
 
 import cli  # noqa: E402
@@ -650,6 +651,42 @@ def test_findings_quarantine_all_dangerous(win, tmp_path):
     w.go(page)
     page.load(page.path)
     assert not page.findings and not page.all_button.isVisibleTo(page)
+
+
+def test_findings_checkboxes(win, tmp_path, monkeypatch):
+    """Флажки: отметить несколько находок и обезвредить именно их; «Выбрать все»; подробности — о выделенной строке."""
+    import json
+    errors = []                       # исключение в слоте Qt только печатается — тест его не заметил бы
+    monkeypatch.setattr(sys, "excepthook", lambda *e: errors.append(e))
+    w = win()
+    paths = []
+    for name in ("a.exe", "b.exe", "c.exe"):
+        paths.append(tmp_path / "drop" / name)
+        paths[-1].parent.mkdir(exist_ok=True)
+        paths[-1].write_bytes(b"MZ" + os.urandom(2048))
+    rep = tmp_path / "checks.json"
+    rep.write_text(json.dumps({"findings": [
+        {"module": "files", "title": f"Тест {p.name}", "path": str(p), "severity": "MEDIUM", "confidence": 45,
+         "reasons": ["тест"], "evidence": {}, "action": "review"} for p in paths]}), encoding="utf-8")
+    page = w.findings_page
+    page.load(rep)
+    assert page.cure_button.text() == "Обезвредить выбранные…" and not page.check_all.isChecked()
+    page.table.item(0, 0).setCheckState(Qt.CheckState.Checked)
+    page.table.item(2, 0).setCheckState(Qt.CheckState.Checked)
+    page.table.selectRow(1)                                   # выделение строки не меняет отмеченные
+    assert "(2)" in page.cure_button.text() and "b.exe" in page.detail.toPlainText()
+    assert [f["path"] for f in page.selected()] == [str(paths[0]), str(paths[2])]
+    page.check_all.click()
+    assert len(page.checked()) == 3 and "(3)" in page.cure_button.text()
+    page.check_all.click()
+    assert page.checked() == [] and [f["path"] for f in page.selected()] == [str(paths[1])]
+    page.table.item(0, 0).setCheckState(Qt.CheckState.Checked)
+    page.table.item(2, 0).setCheckState(Qt.CheckState.Checked)
+    page.cure()
+    wait(w)
+    assert not paths[0].exists() and paths[1].exists() and not paths[2].exists()
+    assert [f["path"] for f in page.findings] == [str(paths[1])] and page.cure_button.text() == "Обезвредить выбранные…"
+    assert not errors
 
 
 def test_forced_quarantine_spares_windows_folder(tmp_path):

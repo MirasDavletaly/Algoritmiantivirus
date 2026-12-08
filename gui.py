@@ -961,6 +961,7 @@ class FindingsPage(QWidget):
         self.table.setColumnHidden(2, True)
         self.table.setItemDelegateForColumn(0, design.ChipDelegate(self.table))
         self.table.itemSelectionChanged.connect(self.show_detail)
+        self.table.itemChanged.connect(self.checks_changed)
         self.detail = QTextBrowser()
         self.detail.setOpenLinks(False)
         self.detail.anchorClicked.connect(self.toggle_tech)
@@ -975,7 +976,9 @@ class FindingsPage(QWidget):
                                       "list and asks for confirmation first; everything can be restored from "
                                       "quarantine."))
         self.cure_button = button(tr("Обезвредить выбранные…", "Neutralize selected…"), self.cure)
-        content = column(split, row(self.all_button, self.cure_button,
+        self.check_all = QCheckBox(tr("Выбрать все", "Select all"))
+        self.check_all.clicked.connect(self.set_all_checked)
+        content = column(split, row(self.check_all, self.all_button, self.cure_button,
                                     button(tr("Разрешить файл", "Allow file"), self.allow),
                                     button(tr("Показать в папке", "Show in folder"), self.reveal)), spacing=12)
         content.layout().setStretch(0, 1)
@@ -1021,8 +1024,15 @@ class FindingsPage(QWidget):
         self.findings = sorted(open_findings(d), key=lambda f: (-rank.get(f["severity"], 0), -f["confidence"],
                                                                  f["path"]))
         hidden = len(d.get("findings", [])) - len(self.findings)
+        self.table.blockSignals(True)       # itemChanged при заполнении — когда ячеек строки ещё нет
         fill(self.table, [[SEVERITY_NAME[rank[f["severity"]]], f"{f['confidence']}%", MODULE.get(f["module"], f["module"]),
                            f["title"], f["path"]] for f in self.findings], [f["severity"] for f in self.findings])
+        for i in range(self.table.rowCount()):              # флажки выбора: отметить несколько и обезвредить их
+            item = self.table.item(i, 0)
+            item.setFlags(item.flags() | Qt.ItemFlag.ItemIsUserCheckable)
+            item.setCheckState(Qt.CheckState.Unchecked)
+        self.table.blockSignals(False)
+        self.checks_changed()
         n = len(dangerous(self.findings))
         self.all_button.setText(tr(f"Все опасные в карантин ({n})…", f"Quarantine all dangerous ({n})…"))
         self.all_button.setVisible(n > 0)
@@ -1054,11 +1064,30 @@ class FindingsPage(QWidget):
                                  f"The scan of {started_at(d)} found nothing dangerous."))))
             self.body.setCurrentWidget(self.empty)
 
+    def checked(self) -> list[int]:
+        return [i for i in range(self.table.rowCount()) if self.table.item(i, 0).checkState() == Qt.CheckState.Checked]
+
     def selected(self) -> list[dict]:
-        return [self.findings[i] for i in selected_rows(self.table)]
+        """Отмеченные флажками, а без флажков — выделенные строки."""
+        return [self.findings[i] for i in self.checked() or selected_rows(self.table)]
+
+    def checks_changed(self, _item=None) -> None:
+        n = len(self.checked())
+        self.cure_button.setText(tr(f"Обезвредить выбранные ({n})…", f"Neutralize selected ({n})…") if n else
+                                 tr("Обезвредить выбранные…", "Neutralize selected…"))
+        self.check_all.setChecked(bool(n) and n == self.table.rowCount())
+
+    def set_all_checked(self, on: bool) -> None:
+        state = Qt.CheckState.Checked if on else Qt.CheckState.Unchecked
+        self.table.blockSignals(True)
+        for i in range(self.table.rowCount()):
+            self.table.item(i, 0).setCheckState(state)
+        self.table.blockSignals(False)
+        self.table.viewport().update()
+        self.checks_changed()
 
     def show_detail(self) -> None:
-        sel = self.selected()
+        sel = [self.findings[i] for i in selected_rows(self.table)]        # подробности — о выделенной строке
         self.detail.setHtml(detail_html(sel[0], self.tech) if sel else
                             hint_html(tr("Выберите угрозу — здесь будет объяснение, почему она подозрительна, и что "
                                          "делать.",

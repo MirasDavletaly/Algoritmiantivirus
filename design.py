@@ -546,7 +546,10 @@ class ChipDelegate(QStyledItemDelegate):
             return
         fg, bg = chip(sev)
         f = font("ui", 12, QFont.Weight.DemiBold)
-        rect = QRectF(option.rect.left() + 10, option.rect.center().y() - 10.5,
+        left = option.rect.left() + 10
+        if o.features & QStyleOptionViewItem.ViewItemFeature.HasCheckIndicator:     # флажок выбора — слева от метки
+            left = style.subElementRect(QStyle.SubElement.SE_ItemViewItemCheckIndicator, o, option.widget).right() + 8
+        rect = QRectF(left, option.rect.center().y() - 10.5,
                       QFontMetrics(f).horizontalAdvance(text) + 20, 22)
         p.save()
         p.setRenderHint(QPainter.RenderHint.Antialiasing)
