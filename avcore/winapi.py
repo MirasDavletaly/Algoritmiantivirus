@@ -400,17 +400,30 @@ def _sid_text(psid) -> str:
         kernel32.LocalFree(out)
 
 
-def only_admins_write(handle: int, mask: int = WRITE_MASK) -> bool:
-    """Владелец — SYSTEM, администраторы или TrustedInstaller, и ни одна разрешающая запись DACL не даёт прав из mask
-    никому другому. Нет DACL (доступ всем) или запись незнакомого вида — False."""
+def _who(sid: str) -> str:
+    """«ДОМЕН\\имя (SID)» — для сообщений; без имени — один SID."""
+    import pywintypes
+    import win32security
+    try:
+        name, domain, _ = win32security.LookupAccountSid(None, win32security.ConvertStringSidToSid(sid))
+        return f"{domain}\\{name} ({sid})" if domain else f"{name} ({sid})"
+    except pywintypes.error:
+        return sid
+
+
+def write_problem(handle: int, mask: int = WRITE_MASK) -> str:
+    """Кто ещё, кроме SYSTEM, администраторов и TrustedInstaller, может менять объект ("" — никто): чужой владелец,
+    нет DACL (доступ всем), чужая разрешающая запись с правами из mask или запись незнакомого вида."""
     owner, dacl, sd = ctypes.c_void_p(), ctypes.c_void_p(), ctypes.c_void_p()
     err = advapi32.GetSecurityInfo(handle, 1, 0x1 | 0x4, ctypes.byref(owner), None, ctypes.byref(dacl), None,
                                    ctypes.byref(sd))           # SE_FILE_OBJECT; OWNER | DACL
     if err:
         raise win_error(err)
     try:
-        if _sid_text(owner) not in TRUSTED_SIDS or not dacl.value:
-            return False
+        if (sid := _sid_text(owner)) not in TRUSTED_SIDS:
+            return tr(f"владелец {_who(sid)}", f"owner {_who(sid)}")
+        if not dacl.value:
+            return tr("нет списка доступа — доступ всем", "no access list — everyone has access")
         for i in range(ctypes.cast(dacl, ctypes.POINTER(ctypes.c_ushort))[2]):    # ACL.AceCount
             ace = ctypes.c_void_p()
             if not advapi32.GetAce(dacl, i, ctypes.byref(ace)):
@@ -419,21 +432,32 @@ def only_admins_write(handle: int, mask: int = WRITE_MASK) -> bool:
             if kind in (1, 6, 10, 12):                         # запрещающие — прав не дают
                 continue
             if kind not in (0, 9):                             # ACCESS_ALLOWED(_CALLBACK): заголовок, маска, SID
-                return False
-            if ctypes.c_uint32.from_address(ace.value + 4).value & mask and _sid_text(ace.value + 8) not in TRUSTED_SIDS:
-                return False
-        return True
+                return tr(f"запись доступа незнакомого вида {kind}", f"access entry of unknown type {kind}")
+            rights = ctypes.c_uint32.from_address(ace.value + 4).value
+            if rights & mask and (sid := _sid_text(ace.value + 8)) not in TRUSTED_SIDS:
+                return tr(f"права 0x{rights:x} у {_who(sid)}", f"rights 0x{rights:x} for {_who(sid)}")
+        return ""
     finally:
         kernel32.LocalFree(sd)
 
 
-def path_only_admins_write(path: str, mask: int = WRITE_MASK) -> bool:
-    """only_admins_write для пути; ссылка (junction, symlink) — False: подменить можно её саму."""
+def only_admins_write(handle: int, mask: int = WRITE_MASK) -> bool:
+    return not write_problem(handle, mask)
+
+
+def path_write_problem(path: str, mask: int = WRITE_MASK) -> str:
+    """write_problem для пути; ссылка (junction, symlink) — тоже проблема: подменить можно её саму."""
     h = open_handle(path, READ_CONTROL | FILE_READ_ATTRIBUTES, FILE_FLAG_BACKUP_SEMANTICS | FILE_FLAG_OPEN_REPARSE_POINT)
     try:
-        return not basic_info(h).FileAttributes & FILE_ATTRIBUTE_REPARSE_POINT and only_admins_write(h, mask)
+        if basic_info(h).FileAttributes & FILE_ATTRIBUTE_REPARSE_POINT:
+            return tr("это ссылка (junction или symlink)", "it is a link (junction or symlink)")
+        return write_problem(h, mask)
     finally:
         kernel32.CloseHandle(h)
+
+
+def path_only_admins_write(path: str, mask: int = WRITE_MASK) -> bool:
+    return not path_write_problem(path, mask)
 
 
 FILE_ADD_FILE = 0x2

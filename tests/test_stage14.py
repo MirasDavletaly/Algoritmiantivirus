@@ -146,6 +146,12 @@ def test_only_admins_write_reads_owner_and_dacl(tmp_path):
     assert not path_only_admins_write(pd) and path_only_admins_write(pd, REPLACE_MASK)
     _winapi.CreateJunction(os.environ.get("ProgramW6432", r"C:\Program Files"), str(tmp_path / "j"))
     assert not path_only_admins_write(str(tmp_path / "j"), REPLACE_MASK)
+    # причина — в сообщение установки: кто именно может писать
+    from avcore.winapi import path_write_problem
+    assert path_write_problem(system_exe("kernel32.dll")) == ""
+    assert "S-1-5-32-545" in path_write_problem(pd)                    # «Пользователи» создают файлы в ProgramData
+    assert "S-1-5-21-" in path_write_problem(str(tmp_path))             # владелец — сам пользователь
+    assert "junction" in path_write_problem(str(tmp_path / "j"), REPLACE_MASK)
 
 
 def test_cli_install_does_not_touch_data_folder_first(monkeypatch, tmp_path):

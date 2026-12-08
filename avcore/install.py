@@ -19,7 +19,7 @@ import psutil
 from . import APP_NAME, PUBLISHER, __version__, config, realtime, versions
 from .db import Database
 from .i18n import tr
-from .winapi import REPLACE_MASK, is_admin, path_only_admins_write, system_dir, system_exe
+from .winapi import REPLACE_MASK, is_admin, path_only_admins_write, path_write_problem, system_dir, system_exe
 
 # имена ярлыка: нынешнее и прежние (до Algoritmi — на языке установки); удаление и переустановка ищут любое
 APP_NAMES = (APP_NAME, "Antivirus", "Антивирус")     # i18n: keep
@@ -174,7 +174,8 @@ def secure_dir(folder: Path, users_read: bool, readable: tuple[str, ...] = ()) -
         if not link and not _ours(folder):
             raise RuntimeError(tr(f"права папки {folder} не меняются: это не папка программы или её данных",
                                   f"the permissions of {folder} are not changed: it is not the program or data folder"))
-        if not link and path_only_admins_write(str(folder)):
+        why = tr("это ссылка или не папка", "it is a link or not a folder") if link else path_write_problem(str(folder))
+        if not why:
             lock(folder, users_read, readable)
             return out
         aside = folder.with_name(f"{folder.name}.untrusted-{datetime.now():%Y%m%d-%H%M%S}")
@@ -182,18 +183,18 @@ def secure_dir(folder: Path, users_read: bool, readable: tuple[str, ...] = ()) -
             os.rename(folder, aside)
         except OSError as e:
             # не «удалите её»: там карантин с ключом — без них файлы из карантина не вернуть
-            raise RuntimeError(tr(f"в {folder} могли писать не только администраторы, и её нужно отодвинуть в сторону, "
-                                  f"а переименовать её не вышло ({e.strerror or e}): файлы в ней открыты — обычно самой "
-                                  f"программой. Закройте программу (значок в трее → «Выход») и повторите. Папку не "
-                                  f"удаляйте: в ней карантин и его ключ",
-                                  f"not only administrators could write to {folder}, so it must be moved aside, but it "
-                                  f"could not be renamed ({e.strerror or e}): files in it are open, usually by the "
-                                  f"program itself. Close the program (tray icon → \"Exit\") and try again. Do not "
+            raise RuntimeError(tr(f"в {folder} могли писать не только администраторы ({why}), и её нужно отодвинуть в "
+                                  f"сторону, а переименовать её не вышло ({e.strerror or e}): файлы в ней открыты — "
+                                  f"обычно самой программой. Закройте программу (значок в трее → «Выход») и повторите. "
+                                  f"Папку не удаляйте: в ней карантин и его ключ",
+                                  f"not only administrators could write to {folder} ({why}), so it must be moved aside, "
+                                  f"but it could not be renamed ({e.strerror or e}): files in it are open, usually by "
+                                  f"the program itself. Close the program (tray icon → \"Exit\") and try again. Do not "
                                   f"delete the folder: it holds the quarantine and its key")) from None
-        out.append(tr(f"В {folder} могли писать не только администраторы — её содержимому нельзя доверять: она "
+        out.append(tr(f"В {folder} могли писать не только администраторы ({why}) — её содержимому нельзя доверять: она "
                       f"переименована в {aside.name}, создана новая",
-                      f"Not only administrators could write to {folder}, so its contents cannot be trusted: it was "
-                      f"renamed to {aside.name} and a new one was created"))
+                      f"Not only administrators could write to {folder} ({why}), so its contents cannot be trusted: it "
+                      f"was renamed to {aside.name} and a new one was created"))
     sa = ws.SECURITY_ATTRIBUTES()
     sa.SECURITY_DESCRIPTOR = _descriptor(users_read)
     try:
