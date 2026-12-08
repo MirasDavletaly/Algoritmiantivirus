@@ -29,7 +29,8 @@ from pathlib import Path
 from PySide6.QtCore import QObject, Qt, QThread, QTimer, QUrl, Signal
 from PySide6.QtGui import QAction, QDesktopServices, QIcon, QPixmap
 from PySide6.QtWidgets import (QAbstractItemView, QApplication, QButtonGroup, QCheckBox, QFileDialog,
-                               QFormLayout, QFrame, QHBoxLayout, QHeaderView, QLabel, QLayout, QLineEdit, QListWidget,
+                               QFormLayout, QFrame, QGridLayout, QHBoxLayout, QHeaderView, QLabel, QLayout, QLineEdit,
+                               QListWidget,
                                QMainWindow, QMenu, QMessageBox, QPlainTextEdit, QProgressBar,
                                QPushButton, QScrollArea, QSizePolicy, QSplitter, QStackedWidget,
                                QSystemTrayIcon, QTableWidget, QTableWidgetItem, QTextBrowser, QVBoxLayout, QWidget)
@@ -482,8 +483,6 @@ def monitor_status(db: Database, own: "realtime.Monitor | None") -> tuple[str, s
                     tr("Загрузка правил YARA и баз — обычно несколько секунд.",
                        "Loading YARA rules and databases usually takes a few seconds."))
         return "none", tr("Защита в реальном времени выключена", "Real-time protection is off"), ""
-    pid = st["pid"]
-    where = "" if pid == os.getpid() else tr(f" (процесс PID {pid}, значок в трее)", f" (process PID {pid}, tray icon)")
     none = tr("нет", "none")
     lines = [tr(f"Режим: {st['mode']}", f"Mode: {st['mode']}"),
              tr("Папки документов (шифрование и новые файлы): ", "Document folders (encryption and new files): ")
@@ -494,7 +493,7 @@ def monitor_status(db: Database, own: "realtime.Monitor | None") -> tuple[str, s
     if lost:
         lines.append(tr(f"Пропущено событий из-за нагрузки: {lost}", f"Events missed due to high load: {lost}"))
     lines += [f"! {p}" for p in st.get("problems", [])]
-    head = tr(f"Защита в реальном времени работает{where}", f"Real-time protection is running{where}")
+    head = tr("Защита в реальном времени работает", "Real-time protection is running")
     return ("clean" if st["etw"] else "warn"), head, "\n".join(lines)
 
 
@@ -1326,30 +1325,39 @@ class MonitorPage(QWidget):
         self.top = -1                     # id самого нового события в таблице: новое — перечитать
         self.status_icon = QLabel()
         self.headline = label("", "statusTitle", wrap=True)
+        self.subline = label("", "muted", wrap=True)
         self.details = label("", "muted", wrap=True)
         self.details.setTextInteractionFlags(Qt.TextInteractionFlag.TextSelectableByMouse)
         self.details_toggle = Disclosure(tr("Подробнее", "Details"), self.details)
         self.on_button = button(tr("Включить защиту", "Turn on protection"), win.start_monitor, primary=True)
         self.off_button = button(tr("Выключить защиту", "Turn off protection"), win.stop_monitor)
-        self.auto = label("", wrap=True)
-        self.auto_on = button(tr("Запускать при входе в Windows", "Start when I sign in to Windows"),
-                              lambda: self.autostart(True))
-        self.auto_off = button(tr("Не запускать при входе", "Don't start at sign-in"), lambda: self.autostart(False))
-        status, sl = card(margins=(22, 18, 22, 18))
-        head = QVBoxLayout()
-        head.setSpacing(2)
-        for w in (self.headline, self.details_toggle, self.details):
-            head.addWidget(w)
-        top = QHBoxLayout()
-        top.setSpacing(16)
-        top.addWidget(self.status_icon, 0, Qt.AlignmentFlag.AlignTop)
-        top.addLayout(head, 1)
-        top.addWidget(self.on_button, 0, Qt.AlignmentFlag.AlignTop)
-        top.addWidget(self.off_button, 0, Qt.AlignmentFlag.AlignTop)
-        sl.addLayout(top)
-        sl.addWidget(design.divider())
-        self.auto.setSizePolicy(QSizePolicy.Policy.Expanding, QSizePolicy.Policy.Preferred)
-        sl.addLayout(row(self.auto, self.auto_on, self.auto_off, stretch=False))
+        self.auto = label("", "muted", wrap=True)
+        self.auto_on = button(tr("Включить", "Turn on"), lambda: self.autostart(True))
+        self.auto_off = button(tr("Отключить", "Turn off"), lambda: self.autostart(False))
+        # сетка: значок | текст (растягивается, переносится) | кнопка своей ширины — текст не сжимается в столбик
+        A = Qt.AlignmentFlag
+        grid = QGridLayout()
+        grid.setContentsMargins(0, 0, 0, 0)
+        grid.setHorizontalSpacing(16)
+        grid.setVerticalSpacing(3)
+        grid.setColumnStretch(1, 1)
+        grid.addWidget(self.status_icon, 0, 0, 4, 1, A.AlignTop | A.AlignHCenter)
+        grid.addWidget(self.headline, 0, 1)
+        grid.addWidget(self.subline, 1, 1)
+        grid.addWidget(self.details_toggle, 2, 1, A.AlignLeft)
+        grid.addWidget(self.details, 3, 1)
+        grid.addLayout(row(self.on_button, self.off_button, stretch=False), 0, 2, 2, 1, A.AlignTop | A.AlignRight)
+        grid.setRowMinimumHeight(4, 14)
+        grid.addWidget(design.divider(), 5, 0, 1, 3)
+        grid.setRowMinimumHeight(6, 14)
+        grid.addWidget(label(design.GLYPH["power"], "cardIcon"), 7, 0, 2, 1, A.AlignVCenter | A.AlignHCenter)
+        grid.addWidget(label(tr("Запуск при входе в Windows", "Start at Windows sign-in"), "strong"), 7, 1)
+        grid.addWidget(self.auto, 8, 1)
+        grid.addLayout(row(self.auto_on, self.auto_off, stretch=False), 7, 2, 2, 1, A.AlignVCenter | A.AlignRight)
+        for b in (self.on_button, self.off_button, self.auto_on, self.auto_off):
+            b.setSizePolicy(QSizePolicy.Policy.Fixed, QSizePolicy.Policy.Fixed)
+        status, sl = card(margins=(22, 20, 22, 20))
+        sl.addLayout(grid)
 
         self.table = table([tr("Время", "Time"), tr("Уровень", "Severity"), tr("Событие", "Event"),
                             tr("Объект", "Object"), tr("Состояние", "State")])
@@ -1386,22 +1394,34 @@ class MonitorPage(QWidget):
 
     def refresh(self, force: bool = False) -> None:
         state, head, details = monitor_status(self.win.db, self.win.monitor)
+        st = realtime.state(self.win.db)
+        if st:
+            sub = (tr("Следит за новыми файлами, шифрованием документов, запуском процессов и автозапуском.",
+                      "Watches new files, document encryption, process starts and autorun.")
+                   if st["pid"] == os.getpid() else
+                   tr(f"Работает в отдельном процессе (PID {st['pid']}) со значком в трее — выключается в меню значка.",
+                      f"Runs in a separate process (PID {st['pid']}) with a tray icon; turn it off from the icon menu."))
+            if state == "warn":
+                sub = tr(f"Режим: {st['mode']}. ", f"Mode: {st['mode']}. ") + sub
+        else:                       # запускается (подробности — что он грузит) или выключен
+            sub, details = details or tr("Новые файлы, шифрование документов, запуск процессов и автозапуск сейчас не "
+                                         "отслеживаются.",
+                                         "New files, document encryption, process starts and autorun are not watched "
+                                         "right now."), ""
         self.headline.setText(head)
         styled(self.headline, state=state)
+        self.subline.setText(sub)
         self.status_icon.setPixmap(design.shield_pixmap(
             T["safe"] if state == "clean" else T["warn"] if state == "warn" else T["faint"],
-            "check" if state == "clean" else "!" if state == "warn" else None, 40, self.devicePixelRatioF(), T["ink"]))
+            "check" if state == "clean" else "!" if state == "warn" else None, 44, self.devicePixelRatioF(), T["ink"]))
         self.details.setText(details)
         self.details_toggle.setVisible(bool(details))
         self.details.setVisible(bool(details) and self.details_toggle.isChecked())
-        running = bool(self.win.monitor or realtime.state(self.win.db))
+        running = bool(self.win.monitor or st)
         self.on_button.setEnabled(not running)
         self.off_button.setEnabled(bool(self.win.monitor))
         self.on_button.setVisible(not running)
-        self.off_button.setVisible(running)
-        self.off_button.setToolTip("" if self.win.monitor or not running else
-                                   tr("Монитор работает в другом процессе: выключите его в меню значка в трее",
-                                      "The monitor runs in another process: turn it off from the tray icon menu"))
+        self.off_button.setVisible(bool(self.win.monitor))     # монитор другого процесса выключается в его меню
         rows = self.win.db.ev_list(300)
         top = rows[0]["id"] if rows else 0
         if not force and top == self.top:
@@ -1421,17 +1441,17 @@ class MonitorPage(QWidget):
     def refresh_autostart(self) -> None:
         info = realtime.autostart_info()
         if info:
-            self.auto.setText(tr("Запуск при входе в Windows: да", "Start at Windows sign-in: yes")
-                              + (tr(", с наивысшими правами", ", with the highest rights") if info["highest"] else "")
-                              + ("" if info["enabled"] else tr(" — задача ОТКЛЮЧЕНА в планировщике",
-                                                               " — the task is DISABLED in Task Scheduler")))
+            self.auto.setText(tr("Включён: монитор запускается сам", "On: the monitor starts by itself")
+                              + (tr(", с наивысшими правами и без окна UAC", " with the highest rights and no UAC prompt")
+                                 if info["highest"] else "")
+                              if info["enabled"] else
+                              tr("Задача отключена в планировщике — монитор сам не запустится",
+                                 "The task is disabled in Task Scheduler, so the monitor will not start by itself"))
             self.auto.setToolTip(tr(f"Задача планировщика «{realtime.TASK_NAME}»: {info['command']}",
                                     f'Scheduled task "{realtime.TASK_NAME}": {info["command"]}'))
         else:
-            self.auto.setText(tr("Запуск при входе в Windows: нет. Защита работает, пока вы её не выключите или не "
-                                 "выйдете из Windows.",
-                                 "Start at Windows sign-in: no. Protection runs until you turn it off or sign out of "
-                                 "Windows."))
+            self.auto.setText(tr("Выключен: защита работает, пока вы её не выключите или не выйдете из Windows",
+                                 "Off: protection runs until you turn it off or sign out of Windows"))
             self.auto.setToolTip(tr("Запуск при входе — с наивысшими правами (полный режим, события ETW) и без окна "
                                     "UAC.",
                                     "Starting at sign-in uses the highest rights (full mode, ETW events) and shows no "

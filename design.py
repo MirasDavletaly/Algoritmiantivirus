@@ -49,6 +49,7 @@ T = dict(LIGHT, scheme="light")     # текущая тема: apply() меня�
 GLYPH = {"home": "", "scan": "", "threats": "", "quarantine": "", "shield": "",
          "settings": "", "check": "", "info": "", "folder": "", "history": "",
          "warn": "", "bases": "", "sun": "", "moon": ""}
+GLYPH.update(power="\ue7e8")    # автозапуск
 FAMILIES = {"ui": ("Segoe UI Variable Text", "Segoe UI"), "display": ("Segoe UI Variable Display", "Segoe UI"),
             "mono": ("Cascadia Mono", "Consolas", "Courier New"), "icons": ("Segoe Fluent Icons", "Segoe MDL2 Assets")}
 
@@ -224,6 +225,7 @@ QScrollBar::handle:hover { background: $faint; }
 QScrollBar::add-line, QScrollBar::sub-line { width: 0; height: 0; }
 QScrollBar::add-page, QScrollBar::sub-page { background: transparent; }
 QCheckBox { spacing: 10px; }
+QLabel#strong { font-weight: 600; }
 QStatusBar { background: $bg; color: $muted; }
 QStatusBar::item { border: none; }
 QToolTip { background: $surface; color: $text; border: 1px solid $border; padding: 5px 8px; }
