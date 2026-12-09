@@ -1,5 +1,6 @@
 """Обновление баз: хеши MalwareBazaar (abuse.ch), правила YARA Forge, список драйверов LOLDrivers, сетевые блок-листы."""
 import csv
+import functools
 import io
 import json
 import logging
@@ -54,14 +55,18 @@ class _HttpsOnly(urllib.request.HTTPRedirectHandler):
         return super().redirect_request(req, fp, code, msg, headers, newurl)
 
 
-_opener = urllib.request.build_opener(_HttpsOnly)
+@functools.cache
+def opener() -> urllib.request.OpenerDirector:
+    """Создаётся при первой загрузке: с ним строится контекст TLS (≈80 мс на чтение хранилища сертификатов
+    Windows), а окну и консоли при запуске сеть не нужна."""
+    return urllib.request.build_opener(_HttpsOnly)
 
 
 def download(url: str, dest: Path, label: str) -> Path:
     tmp = dest.with_name(dest.name + ".part")
     req = urllib.request.Request(url, headers={"User-Agent": USER_AGENT})
     try:
-        with _opener.open(req, timeout=60) as resp, open(tmp, "wb") as out:
+        with opener().open(req, timeout=60) as resp, open(tmp, "wb") as out:
             got = 0
             while chunk := resp.read(1 << 20):
                 got += len(chunk)

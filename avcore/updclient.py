@@ -16,7 +16,7 @@ from pathlib import Path
 
 from . import versions
 from .i18n import tr
-from .updater import USER_AGENT, UpdateError, _opener
+from .updater import USER_AGENT, UpdateError, opener
 
 ROOT_FILE = Path(__file__).with_name("update_root.json")
 MIRRORS_FILE = Path(__file__).with_name("update_mirrors.json")
@@ -63,7 +63,7 @@ def _fetcher():
         def _fetch(self, url: str):
             req = urllib.request.Request(url, headers={"User-Agent": USER_AGENT})
             try:
-                resp = _opener.open(req, timeout=30)
+                resp = opener().open(req, timeout=30)
             except urllib.error.HTTPError as e:
                 raise tuf_errors.DownloadHTTPError(f"HTTP {e.code}", e.code) from None
             except TimeoutError as e:
@@ -180,7 +180,7 @@ def _get(url: str, out: Path, size: int, sha: str) -> None:
     part = out.with_name(out.name + ".part")
     h, n = hashlib.sha256(), 0
     try:
-        with _opener.open(urllib.request.Request(url, headers={"User-Agent": USER_AGENT}), timeout=60) as resp, \
+        with opener().open(urllib.request.Request(url, headers={"User-Agent": USER_AGENT}), timeout=60) as resp, \
                 open(part, "wb") as f:
             while b := resp.read(1 << 20):
                 n += len(b)

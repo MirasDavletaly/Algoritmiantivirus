@@ -189,7 +189,7 @@ def test_download_limits_and_https_only(tmp_path, monkeypatch):
         def __enter__(self):
             return self
     monkeypatch.setattr(updater, "MAX_DOWNLOAD", 3 << 20)
-    monkeypatch.setattr(updater._opener, "open", lambda req, timeout: Resp(b"x" * (4 << 20)))
+    monkeypatch.setattr(updater.opener(), "open", lambda req, timeout: Resp(b"x" * (4 << 20)))
     with pytest.raises(updater.UpdateError, match="больше 3 МБ"):
         updater.download("https://example.org/big", tmp_path / "big.bin", "Тест")
     assert list(tmp_path.iterdir()) == []
