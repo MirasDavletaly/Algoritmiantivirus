@@ -9,6 +9,7 @@ import os
 import subprocess
 import sys
 import threading
+import tracemalloc
 from pathlib import Path
 
 import pefile
@@ -182,6 +183,29 @@ def test_image_diff_applies_relocations(path):
     text = next(s for s in pe.sections if s.Characteristics & PR.SCN_EXECUTE)
     img[text.VirtualAddress + 100] ^= 0xFF
     assert PR.image_diff(read, base, io.BytesIO(disk))[0] == 1
+
+
+def test_image_diff_parses_only_needed_relocations():
+    """Поправки адресов разбираются только для сравниваемого диапазона. У больших EXE (Electron) их миллионы:
+    полный список кортежей на каждый процесс занимал сотни МБ при проверке памяти."""
+    path = os.path.join(SYS32, "mshtml.dll")          # ≈270 тыс. поправок
+    if not os.path.exists(path):
+        pytest.skip("нет файла")
+    disk = open(path, "rb").read()
+    pe = pefile.PE(data=disk, fast_load=True)
+    text = next(s for s in pe.sections if s.Characteristics & PR.SCN_EXECUTE)
+    lo, hi = text.VirtualAddress + 0x3000, text.VirtualAddress + 0x5000
+    full = sorted(PR.relocations(io.BytesIO(disk), pe))
+    assert len(full) > 100_000
+    assert sorted(PR.relocations(io.BytesIO(disk), pe, lo, hi)) == [r for r in full if lo <= r[0] < hi]
+    del full
+    tracemalloc.start()
+    try:
+        PR.image_diff(lambda a, n: bytes(n), pe.OPTIONAL_HEADER.ImageBase + 0x1230000, io.BytesIO(disk), (lo, hi))
+        peak = tracemalloc.get_traced_memory()[1]
+    finally:
+        tracemalloc.stop()
+    assert peak < 4 * 2**20, peak                      # таблица поправок с диска (≈0,6 МБ), а не список из всех
 
 
 def test_pid_reuse_detected():

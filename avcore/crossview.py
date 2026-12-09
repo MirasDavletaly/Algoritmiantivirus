@@ -277,7 +277,7 @@ def load_image(path: str) -> Image | None:
             data = f.read()
         pe = pefile.PE(data=data, fast_load=True)
         pe.parse_data_directories(directories=[pefile.DIRECTORY_ENTRY["IMAGE_DIRECTORY_ENTRY_EXPORT"]])
-        relocs = processes.relocations(io.BytesIO(data), pe)
+        relocs = sorted(processes.relocations(io.BytesIO(data), pe))
     except (OSError, pefile.PEFormatError, struct.error) as e:
         log.warning("Образ %s не прочитан: %s", path, e)
         return None

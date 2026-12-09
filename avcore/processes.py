@@ -11,11 +11,11 @@
 Все признаки памяти и настройки — forced (см. verdict): они не снижаются подписью процесса — внедрённый код
 в подписанном Microsoft svchost.exe от этого не становится безопасным. Модуль только читает память и файлы.
 """
-import bisect
 import logging
 import os
 import struct
 import time
+from collections.abc import Iterator
 from concurrent.futures import ThreadPoolExecutor
 from dataclasses import dataclass
 from datetime import datetime
@@ -165,22 +165,29 @@ def jit_process(name: str, modules: list[str]) -> bool:
     return False
 
 
-def relocations(f, pe: pefile.PE) -> list[tuple[int, int]]:
-    """Поправки адресов (base relocations) из файла: [(RVA, тип)], только HIGHLOW (3) и DIR64 (10)."""
+def relocations(f, pe: pefile.PE, lo: int = 0, hi: int = 1 << 32) -> Iterator[tuple[int, int]]:
+    """Поправки адресов (base relocations) из файла с RVA в [lo, hi): (RVA, тип), только HIGHLOW (3) и DIR64 (10),
+    в порядке файла. Таблица читается сразу, разбираются только блоки страниц из диапазона: у больших EXE поправок
+    миллионы, а сравнивается не больше IMAGE_COMPARE_MAX кода."""
     d = pe.OPTIONAL_HEADER.DATA_DIRECTORY[5]
-    if not d.VirtualAddress or not d.Size:
-        return []
-    f.seek(pe.get_offset_from_rva(d.VirtualAddress))
-    raw = f.read(d.Size)
-    out, off = [], 0
+    raw = b""
+    if d.VirtualAddress and d.Size:
+        f.seek(pe.get_offset_from_rva(d.VirtualAddress))
+        raw = f.read(d.Size)
+    return _relocations(raw, lo, hi)
+
+
+def _relocations(raw: bytes, lo: int, hi: int) -> Iterator[tuple[int, int]]:
+    off = 0
     while off + 8 <= len(raw):
         page, size = struct.unpack_from("<II", raw, off)
         if size < 8 or off + size > len(raw):
             break
-        out += [(page + (e & 0xFFF), e >> 12) for e in struct.unpack_from(f"<{(size - 8) // 2}H", raw, off + 8)
-                if e >> 12 in (3, 10)]
+        if lo < page + 0x1000 and page < hi:
+            for e in struct.unpack_from(f"<{(size - 8) // 2}H", raw, off + 8):
+                if e >> 12 in (3, 10) and lo <= page + (e & 0xFFF) < hi:
+                    yield page + (e & 0xFFF), e >> 12
         off += size
-    return sorted(out)
 
 
 def image_diff(read, base: int, f, window: tuple[int, int] | None = None) -> tuple[int, int, int]:
@@ -192,7 +199,6 @@ def image_diff(read, base: int, f, window: tuple[int, int] | None = None) -> tup
     pe = pefile.PE(data=f.read(0x10000), fast_load=True)     # заголовки и таблица секций
     delta = base - pe.OPTIONAL_HEADER.ImageBase
     iat = pe.OPTIONAL_HEADER.DATA_DIRECTORY[12]
-    relocs = None
     changed = compared = places = 0
     for s in pe.sections:
         if not s.Characteristics & SCN_EXECUTE or s.Characteristics & SCN_WRITE \
@@ -215,14 +221,11 @@ def image_diff(read, base: int, f, window: tuple[int, int] | None = None) -> tup
         hi = lo + len(want)
         exp = bytearray(want)
         if delta:
-            if relocs is None:
-                relocs = relocations(f, pe)
-            for rva, kind in relocs[bisect.bisect_left(relocs, (lo, 0)):]:
+            for rva, kind in relocations(f, pe, lo, hi):
                 fmt = "<Q" if kind == 10 else "<I"
-                if rva + struct.calcsize(fmt) > hi:
-                    break
-                v = struct.unpack_from(fmt, exp, rva - lo)[0] + delta
-                struct.pack_into(fmt, exp, rva - lo, v & (0xFFFFFFFFFFFFFFFF if kind == 10 else 0xFFFFFFFF))
+                if rva + struct.calcsize(fmt) <= hi:      # поправка на границе сравниваемого — не применяется
+                    v = struct.unpack_from(fmt, exp, rva - lo)[0] + delta
+                    struct.pack_into(fmt, exp, rva - lo, v & (0xFFFFFFFFFFFFFFFF if kind == 10 else 0xFFFFFFFF))
         a, b = max(iat.VirtualAddress, lo) - lo, min(iat.VirtualAddress + iat.Size, hi) - lo
         if iat.Size and a < b:
             exp[a:b] = got[a:b]
