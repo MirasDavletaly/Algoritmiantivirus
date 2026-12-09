@@ -498,6 +498,7 @@ def win(app, tmp_path, monkeypatch):
 
     yield make
     for w in made:
+        w.quitting = True       # окно со значком в трее при закрытии только прячется — база осталась бы открытой
         w.close()
 
 
