@@ -8,7 +8,8 @@
   правила). Python на целевом компьютере не нужен. Папку можно переносить целиком; установка в Program Files с закрытием прав — avscan.exe install из консоли администратора (см. README).
   Если есть Inno Setup 6.5.2+ (бесплатный, https://jrsoftware.org/isdl.php), собирается и установщик
   <Out>\Algoritmi-Antivirus-Setup.exe (packaging\setup.iss): двойной щелчок → UAC → avscan.exe install.
-  Права администратора для сборки не нужны. По умолчанию сборка идёт вне OneDrive: синхронизация тысяч мелких
+  Нужен Rust (rustup, инструменты GNU): из native\ собирается модуль avnative (энтропия и другие тяжёлые
+  вычисления). Права администратора для сборки не нужны. По умолчанию сборка идёт вне OneDrive: синхронизация тысяч мелких
   файлов замедляет её и может держать файлы занятыми.
   Стандартный ключ abuse.ch (если пользователь не задал свой) берётся из <Out>\abusech.key и кладётся рядом с .exe.
   В репозитории его нет: он попал бы в историю git и в OneDrive. Нет файла — программа без стандартного ключа.
@@ -44,6 +45,29 @@ if ($LASTEXITCODE) {
 $work = Join-Path $Out "work"
 $dist = Join-Path $Out "dist"
 New-Item -ItemType Directory -Force $work -ErrorAction Stop | Out-Null
+
+# Модуль на Rust (native\ → avnative) собирается и ставится в окружение до PyInstaller — тот берёт его оттуда.
+# Rust — с инструментами GNU, Visual Studio не нужна (README, «Установка»). Компоновщик GNU не открывает пути с
+# нелатинскими буквами, поэтому папка сборки Rust — в $Out, вне папки проекта.
+$cargoBin = Join-Path $env:USERPROFILE ".cargo\bin"
+if (-not (Get-Command cargo -ErrorAction SilentlyContinue)) {
+    if (-not (Test-Path (Join-Path $cargoBin "cargo.exe"))) { throw "Нет Rust (cargo) — установите его по README, раздел «Установка»" }
+    $env:PATH = "$cargoBin;$env:PATH"
+}
+& $Python -c "import importlib.util, sys; sys.exit(importlib.util.find_spec('maturin') is None)"
+if ($LASTEXITCODE) {
+    Write-Host "Ставлю maturin…"
+    & $Python -m pip install --disable-pip-version-check "maturin>=1.9.4,<2"
+    if ($LASTEXITCODE) { throw "maturin не установлен" }
+}
+$env:PATH = "$(Split-Path $Python);$env:PATH"          # maturin при сборке запускает сам себя по имени
+$env:CARGO_TARGET_DIR = Join-Path $Out "native-target"
+if ($env:CARGO_TARGET_DIR -match '[^\x00-\x7F]') {
+    throw "Папка сборки $Out — только латиницей: компоновщик Rust (GNU) не открывает пути с другими буквами"
+}
+& $Python -m pip install --disable-pip-version-check --no-build-isolation --force-reinstall --no-deps `
+    (Join-Path $PSScriptRoot "..\native")
+if ($LASTEXITCODE) { throw "Модуль на Rust (native) не собран (код $LASTEXITCODE)" }
 $icon = Join-Path $work "antivirus.ico"
 & $Python (Join-Path $PSScriptRoot "make_icon.py") $icon
 if ($LASTEXITCODE) { throw "Значок не создан" }

@@ -33,6 +33,7 @@ from pathlib import Path
 
 import psutil
 import pywintypes
+from avnative import entropy
 import win32api
 import win32con
 import win32event
@@ -198,12 +199,6 @@ def finding_dict(f: Finding) -> dict:
 
 
 # ---------- признаки шифрования
-
-def entropy(data: bytes) -> float:
-    """Энтропия Шеннона, бит на байт: текст 4–5, сжатое и зашифрованное — почти 8."""
-    n = len(data)
-    return -sum(c / n * math.log2(c / n) for c in Counter(data).values()) if n else 0.0
-
 
 def looks_encrypted(path: str, old_path: str = "", data: bytes | None = None) -> tuple[str, float] | None:
     """Файл стал похож на зашифрованный → (почему, вес) или None. Тип определяется по расширению и сверяется с

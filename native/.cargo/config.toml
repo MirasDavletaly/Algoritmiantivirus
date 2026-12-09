@@ -1,0 +1,4 @@
+# Rust с инструментами GNU (без Visual Studio): связывание PyO3 через raw-dylib требует dlltool.exe, которого в нём
+# нет, — модуль связывается с библиотекой импорта Python (libs\python3XX.lib), её компоновщик GNU читает сам.
+[env]
+PYO3_USE_RAW_DYLIB = "0"

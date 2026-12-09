@@ -1,0 +1,9 @@
+[build-system]
+requires = ["maturin>=1.9.4,<2"]
+build-backend = "maturin"
+
+[project]
+name = "avnative"
+version = "0.1.0"
+description = "Тяжёлые вычисления антивируса на Rust (энтропия)"
+requires-python = ">=3.12"

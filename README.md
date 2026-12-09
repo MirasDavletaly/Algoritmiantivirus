@@ -190,6 +190,20 @@ cd "C:\Users\davle\OneDrive\Desktop\Антивирус"
 pip install -e .[dev]
 ```
 
+Модуль на Rust `avnative` (папка `native`: энтропия и другие тяжёлые вычисления, которые в Python держали GIL)
+собирается один раз и после каждого изменения в `native`. Rust ставится в профиль пользователя без прав
+администратора, с инструментами GNU — Visual Studio не нужна (установщик — https://rustup.rs):
+
+```powershell
+.\rustup-init.exe -y --default-host x86_64-pc-windows-gnu --profile minimal
+pip install "maturin>=1.9.4,<2"
+# компоновщик GNU не открывает пути с нелатинскими буквами — папка сборки Rust вне проекта
+$env:CARGO_TARGET_DIR = "$env:USERPROFILE\AntivirusBuild\native-target"
+pip install --no-build-isolation --force-reinstall --no-deps .\native
+```
+
+Без него программа не запускается (`import avnative`); `packaging\build.ps1` собирает его сам.
+
 Окно: `avgui` (или `pythonw gui.py`), консоль: `avscan` (или `python cli.py`).
 
 Данные программы (база, правила, отчёты, логи) — в `%ProgramData%\Antivirus`
@@ -1755,6 +1769,11 @@ PyInstaller положил в сборку, и самого Python; LGPL-3.0/GPL
 документации Qt. Загрузчик PyInstaller — GPL-2.0 с исключением, разрешающим
 распространять собранные программы под любой лицензией.
 `tuf` (обновление программы) — Apache-2.0 или MIT, `securesystemslib` — MIT.
+Модуль на Rust `avnative` — часть программы; в него вкомпилированы стандартная библиотека Rust и крейты из
+`native\Cargo.lock` (PyO3 и его зависимости — MIT или Apache-2.0) и части среды MinGW-w64 (libgcc,
+winpthreads — GPL-3.0 с исключением GCC Runtime Library Exception, которое разрешает распространять собранные
+программы под любой лицензией). Их тексты `notices.py` берёт из реестра cargo и из набора Rust в
+`licenses\rust`.
 Базы в подписанном канале (этап 16): хеши MalwareBazaar и блок-лист сертификатов abuse.ch — CC0; YARA Forge —
 архив без изменений, у каждого правила своя лицензия в его метаданных; LOLDrivers — Apache-2.0
 (https://github.com/magicsword-io/LOLDrivers), в канале — выборка полей (хеш, имя, категория, Id, подтверждена);

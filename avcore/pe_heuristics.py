@@ -6,12 +6,11 @@
   trust_rules(trust)       — по состоянию подписи.
 Пороги и снижение баллов для подписанных файлов — в verdict.py.
 """
-import math
 import os
 import re
-from collections import Counter
 
 import pefile
+from avnative import entropy  # noqa: F401 — энтропия на Rust (папка native), до бита та же, что прежняя на Python
 
 from . import cmdline
 from .i18n import Texts, tr
@@ -86,13 +85,6 @@ PADDED_EXT = re.compile(r"[\s_]{5,}\.\w{2,4}$")
 # но многие программы всё ещё спотыкаются, поэтому балл меньше, чем за точку в конце.
 RESERVED_NAME = re.compile(r"(con|prn|aux|nul|com[0-9¹²³]|lpt[0-9¹²³]|conin\$|conout\$)(\..*)?", re.I)
 ADS_PE_POINTS = 60
-
-
-def entropy(data: bytes) -> float:
-    if not data:
-        return 0.0
-    n = len(data)
-    return -sum(c / n * math.log2(c / n) for c in Counter(data).values())
 
 
 def extract(pe: pefile.PE, data, size: int) -> dict:

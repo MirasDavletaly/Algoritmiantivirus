@@ -37,3 +37,16 @@ def test_every_bundled_component_has_its_license(tmp_path):
     assert "The YARA Authors" in (next(lic.glob("yara-python-*")) / "YARA-COPYING.txt").read_text(encoding="utf-8")
     assert len(list(next(lic.glob("pywin32-*")).rglob("*.txt"))) > 2     # одноимённые License.txt не затёрли друг друга
     assert not any(n in text for n in ("pytest", "pyinstaller", "pefile"))   # только то, что в сборке
+
+
+def test_rust_module_licenses(tmp_path):
+    """avnative — сама программа, но в него вкомпилированы стандартная библиотека Rust, крейты и среда MinGW-w64."""
+    notices.write(tmp_path, notices.toplevel([], [("avnative\\avnative.cp312-win_amd64.pyd", "", "EXTENSION")]))
+    text = (tmp_path / "THIRD-PARTY-NOTICES.txt").read_text(encoding="utf-8")
+    rust = tmp_path / "licenses" / "rust"
+    assert "Rust standard library" in text and "GCC Runtime Library Exception" in text
+    assert "pyo3 0.30" in text and "MIT OR Apache-2.0" in text
+    assert "avnative 0.1.0 -" not in text                                    # своя программа — не сторонний пакет
+    assert (next(rust.glob("pyo3-*")) / "LICENSE-MIT").stat().st_size > 500
+    assert "RUNTIME LIBRARY EXCEPTION" in (rust / "mingw-w64" / "COPYING.RUNTIME").read_text(encoding="utf-8").upper()
+    assert (rust / "rust-std" / "Apache-2.0.txt").is_file()

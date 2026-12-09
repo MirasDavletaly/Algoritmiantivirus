@@ -22,7 +22,7 @@ dependencies = [
 
 [project.optional-dependencies]
 dev = ["pytest>=8"]
-build = ["pyinstaller>=6.10"]   # packaging\build.ps1 → avgui.exe + avscan.exe
+build = ["pyinstaller>=6.10", "maturin>=1.9.4,<2"]   # packaging\build.ps1; maturin — модуль на Rust (native)
 
 [project.scripts]
 avscan = "cli:main"

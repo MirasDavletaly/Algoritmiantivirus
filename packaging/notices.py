@@ -63,6 +63,51 @@ def _license_files(d: md.Distribution):
         yield d.locate_file(f), Path(*(rel[1:] if rel[0] == "licenses" and len(rel) > 1 else rel))
 
 
+def _rust(lic: Path) -> list[str]:
+    """avnative.pyd — часть программы на Rust (native\\). В него вкомпилированы стандартная библиотека Rust, крейты
+    из native\\Cargo.lock и части среды MinGW-w64 (libgcc, winpthreads). Тексты — из реестра cargo и из набора Rust,
+    которым шла сборка; чего-то нет — сборка останавливается, а не выходит без лицензий."""
+    import subprocess
+    import tomllib
+    rustc = shutil.which("rustc") or str(Path.home() / ".cargo" / "bin" / "rustc.exe")
+    sysroot = Path(subprocess.run([rustc, "--print", "sysroot"], capture_output=True, text=True,
+                                  check=True).stdout.strip())
+    docs = sysroot / "share" / "doc"
+    out = lic / "rust"
+    std = out / "rust-std"
+    std.mkdir(parents=True)
+    for f in (docs / "rust" / "COPYRIGHT-library.html", docs / "rust" / "licenses" / "MIT.txt",
+              docs / "rust" / "licenses" / "Apache-2.0.txt"):
+        shutil.copy2(f, std / f.name)
+    mingw = out / "mingw-w64"
+    mingw.mkdir()
+    for f in (docs / "COPYING.RUNTIME", docs / "COPYING3", docs / "README.txt"):
+        shutil.copy2(f, mingw / f.name)
+    lines = ["", "avnative (part of this program, written in Rust) contains:",
+             "Rust standard library - MIT OR Apache-2.0 - https://github.com/rust-lang/rust",
+             "MinGW-w64 runtime and libgcc - GPL-3.0 with the GCC Runtime Library Exception 3.1 - "
+             "https://www.mingw-w64.org/"]
+    registry = Path.home() / ".cargo" / "registry" / "src"
+    lock = tomllib.loads((HERE.parent / "native" / "Cargo.lock").read_text(encoding="utf-8"))
+    for pkg in lock["package"]:
+        if "source" not in pkg:                      # сам avnative
+            continue
+        name, version = pkg["name"], pkg["version"]
+        src = next(registry.glob(f"*/{name}-{version}"))
+        meta = tomllib.loads((src / "Cargo.toml").read_text(encoding="utf-8"))["package"]
+        folder = out / f"{name}-{version}"
+        folder.mkdir()
+        files = [f for f in src.iterdir()
+                 if f.is_file() and any(k in f.name.upper() for k in ("LICEN", "COPYING", "NOTICE"))]
+        if not files:
+            raise FileNotFoundError(f"no license file in crate {name} {version}")
+        for f in files:
+            shutil.copy2(f, folder / f.name)
+        lines.append(f"{name} {version} (Rust crate) - {meta.get('license', '')} - "
+                     f"{meta.get('repository') or f'https://crates.io/crates/{name}'}")
+    return lines
+
+
 def write(dest: Path, modules: set[str]) -> None:
     lic = dest / "licenses"
     shutil.rmtree(lic, ignore_errors=True)
@@ -71,7 +116,7 @@ def write(dest: Path, modules: set[str]) -> None:
     shutil.copy2(Path(sys.base_prefix) / "LICENSE.txt", lic / f"Python-{py}" / "LICENSE.txt")
     lines = [HEADER, f"Python {py} - PSF License (with the licenses of OpenSSL, libffi, zlib, SQLite and other "
                      f"components of the Windows build) - https://www.python.org/downloads/source/"]
-    for d in components(modules):
+    for d in components(modules - {"avnative"}):     # avnative — сама программа; что в него вкомпилировано — ниже
         m = d.metadata
         folder = lic / f"{m['Name']}-{m['Version']}"
         for src, rel in _license_files(d):
@@ -84,4 +129,6 @@ def write(dest: Path, modules: set[str]) -> None:
         if len(license_) > 60 or not license_:      # в поле License бывает весь текст — тогда берётся классификатор
             license_ = ", ".join(c.split(" :: ")[-1] for c in m.get_all("Classifier") or [] if c.startswith("License"))
         lines.append(f"{m['Name']} {m['Version']} - {license_} - {_source(m)}")
+    if "avnative" in modules:
+        lines += _rust(lic)
     (dest / "THIRD-PARTY-NOTICES.txt").write_text("\n".join(lines) + "\n", encoding="utf-8")

@@ -1,0 +1,18 @@
+# avnative — тяжёлые вычисления проверки на Rust (модуль Python, PyO3). Сборка — packaging\build.ps1 или
+# python -m pip install --no-build-isolation .\native (нужны Rust и maturin, см. README).
+[package]
+name = "avnative"
+version = "0.1.0"
+edition = "2024"
+publish = false
+
+[lib]
+name = "avnative"
+crate-type = ["cdylib"]
+
+[dependencies]
+pyo3 = "0.30"
+
+[profile.release]
+lto = true
+codegen-units = 1
