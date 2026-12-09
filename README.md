@@ -258,7 +258,7 @@ cd "C:\Users\davle\OneDrive\Desktop\Антивирус"
 Скрипт ставит PyInstaller, если его нет (`pip install -e .[build]` — то же вручную), рисует значок
 (`packaging\make_icon.py`), собирает по `packaging\antivirus.spec` и проверяет результат (`avscan.exe info`
 видит встроенные правила). Около 1–2 минут. Результат — папка `%USERPROFILE%\AntivirusBuild\dist\Antivirus`
-(≈115 МБ):
+(≈87 МБ: из Qt берутся только части, которые окно загружает, — список исключённого в `antivirus.spec`):
 
 ```
 Antivirus\
