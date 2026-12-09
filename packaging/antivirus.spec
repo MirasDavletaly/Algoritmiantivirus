@@ -1,5 +1,5 @@
-# PyInstaller: одна папка Antivirus с тремя программами и общими библиотеками в _internal.
-#   avscan.exe — консоль (CLI), avgui.exe — окно и монитор в трее (без консоли), avpe.exe — разборщик EXE/DLL.
+# PyInstaller: одна папка Antivirus с двумя программами и общими библиотеками в _internal.
+#   avscan.exe — консоль (CLI), avgui.exe — окно и монитор в трее (без консоли).
 # Сборка — packaging\build.ps1 (он же делает значок). Одна папка, а не один .exe: так Qt (LGPL) остаётся
 # заменяемым, программа не распаковывается во временную папку при каждом запуске и меньше похожа на упаковщик ВПО.
 # Права администратора не запрашиваются манифестом (asInvoker): окно само просит их, когда нужно (UAC).
@@ -45,12 +45,9 @@ def program(a, name, console):
                upx=False, uac_admin=False)
 
 
-cli, gui, pe = analysis("cli.py"), analysis("gui.py"), analysis("pework.py")
-# avpe.exe — разборщик EXE/DLL для проверки файлов (avcore.pepool): консольный (stdin/stdout — канал к программе),
-# программа запускает его без окна
+cli, gui = analysis("cli.py"), analysis("gui.py")
 COLLECT(program(cli, "avscan", True), cli.binaries, cli.datas,
         program(gui, "avgui", False), gui.binaries, gui.datas,
-        program(pe, "avpe", True), pe.binaries, pe.datas,
         name="Antivirus", upx=False)
 
 # Для раздачи: THIRD-PARTY-NOTICES.txt и licenses\ рядом с .exe — лицензии всего, что попало в сборку (LGPL Qt, AGPL dissect…)
@@ -58,4 +55,4 @@ import sys
 sys.path.insert(0, SPECPATH)
 import notices
 notices.write(Path(DISTPATH) / "Antivirus",
-              notices.toplevel(*(toc for a in (cli, gui, pe) for toc in (a.pure, a.binaries, a.datas))))
+              notices.toplevel(*(toc for a in (cli, gui) for toc in (a.pure, a.binaries, a.datas))))

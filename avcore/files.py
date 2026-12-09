@@ -21,7 +21,7 @@ from pathlib import Path
 
 import yara
 
-from . import cmdline, pe_heuristics, pepool, trust, vss, winapi
+from . import cmdline, pe_heuristics, trust, vss, winapi
 from .db import CacheEntry, Database
 from .i18n import lang, tr
 from .models import Finding, ScanResult, Severity, Skipped
@@ -249,10 +249,8 @@ class FileScanner:
     """Проверка одного файла или папки. Потокобезопасна; никогда не бросает исключений наружу."""
 
     def __init__(self, db: Database, yara_engine: YaraEngine, *, quick_filter: bool,
-                 max_size: int, use_cache: bool, locked: LockedReader | None = None, dedup_links: bool = True,
-                 pe_pool: pepool.Pool | None = None):
+                 max_size: int, use_cache: bool, locked: LockedReader | None = None, dedup_links: bool = True):
         self.db, self.yara = db, yara_engine
-        self.pe_pool = pe_pool           # разбор PE в процессах-разборщиках (files.scan); None — в этом процессе
         self.dedup_links = dedup_links   # False — жёсткие ссылки не пропускаются (автозапуск проверяет файлы поштучно)
         self.quick_filter, self.max_size, self.use_cache = quick_filter, max_size, use_cache
         self.locked = locked
@@ -499,11 +497,7 @@ class FileScanner:
                                    f"YARA error: {e}; hash, signature and heuristics were checked")
         pe = None
         if buf[:2] == b"MZ":
-            # разборщику — дескриптор того же файла (у данных из MFT его нет — тогда здесь)
-            if self.pe_pool and handle is not None:
-                pe = self.pe_pool.analyze(handle, len(buf))
-            if pe is None:
-                pe = pe_heuristics.analyze(buf)
+            pe = pe_heuristics.analyze(buf)
             pe["trust"] = trust.verify(path, handle) if handle is not None else dict(trust.UNCHECKED)
         return sha256, md5, {"yara": hits, "pe": pe}, partial
 
@@ -588,18 +582,15 @@ ProgressFn = Callable[[Counter, str], None]
 def scan(targets: list[Target], *, db: Database, yara_engine: YaraEngine, profile: str,
          quick_filter: bool, max_size: int, workers: int, use_cache: bool = True,
          exclude: list[str] = (), progress: ProgressFn | None = None,
-         locked: LockedReader | None = None, pe_workers: int | None = None) -> ScanResult:
+         locked: LockedReader | None = None) -> ScanResult:
     """Сканирует цели пулом потоков. Ctrl+C — корректная остановка с частичным результатом.
 
-    Потоки реально работают параллельно: чтение файла, hashlib и YARA отпускают GIL; разбор PE (держит GIL) —
-    в процессах-разборщиках (pepool), их pe_workers (None — по числу потоков, 0 — разбор в этом процессе).
+    Потоки реально работают параллельно: чтение файла, hashlib, YARA и разбор PE (avnative) отпускают GIL.
     """
     result = ScanResult(profile=profile, started=datetime.now())
     stats: Counter = Counter()
-    n_pe = pepool.workers_for(workers) if pe_workers is None else pe_workers
-    pe_pool = pepool.Pool(n_pe) if n_pe else None
     scanner = FileScanner(db, yara_engine, quick_filter=quick_filter, max_size=max_size,
-                          use_cache=use_cache, locked=locked, pe_pool=pe_pool)
+                          use_cache=use_cache, locked=locked)
     cache_batch: list[CacheEntry] = []
     pending: set = set()
     last_tick = 0.0
@@ -655,8 +646,6 @@ def scan(targets: list[Target], *, db: Database, yara_engine: YaraEngine, profil
         collect([f for f in pending if f.done() and not f.cancelled()])
     finally:
         pool.shutdown(wait=True)
-        if pe_pool:
-            pe_pool.close()
         db.cache_put_many(cache_batch)
 
     result.finished = datetime.now()
