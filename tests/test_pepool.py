@@ -34,7 +34,7 @@ def both(pool: pepool.Pool, path: Path) -> tuple[dict | None, dict]:
         size = os.fstat(f.fileno()).st_size
         worker = pool.analyze(msvcrt.get_osfhandle(f.fileno()), size)
         with mmap.mmap(f.fileno(), 0, access=mmap.ACCESS_READ) as mm:
-            here = pe_heuristics.analyze(mm, size)
+            here = pe_heuristics.analyze(mm)
     return worker, here
 
 

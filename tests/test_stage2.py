@@ -58,12 +58,12 @@ def test_unsigned_launcher():
 def test_pe_analyze_real_file():
     with open_shared(str(CATALOG_SIGNED)) as f:
         data = f.read()
-    r = peh.analyze(data, len(data))
+    r = peh.analyze(data)
     assert r["valid"] and r["features"]["imports"] and r["features"]["x64"]
 
 
 def test_analyze_never_raises_on_garbage():
-    r = peh.analyze(b"MZ" + b"\0" * 10, 12)
+    r = peh.analyze(b"MZ" + b"\0" * 10)
     assert r["valid"] is False and r["rules"][0][0] == 10
 
 

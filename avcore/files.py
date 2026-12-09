@@ -503,7 +503,7 @@ class FileScanner:
             if self.pe_pool and handle is not None:
                 pe = self.pe_pool.analyze(handle, len(buf))
             if pe is None:
-                pe = pe_heuristics.analyze(buf, len(buf))
+                pe = pe_heuristics.analyze(buf)
             pe["trust"] = trust.verify(path, handle) if handle is not None else dict(trust.UNCHECKED)
         return sha256, md5, {"yara": hits, "pe": pe}, partial
 

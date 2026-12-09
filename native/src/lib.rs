@@ -7,7 +7,12 @@
 //!   поправка прибавляется в конце, если она не ноль и конечна;
 //! - log2 — тот же, что у Python (math.log2 → log2 из UCRT): берётся из ucrtbase.dll при первом вызове, а не из
 //!   своей библиотеки компилятора, у которой последний бит может отличаться.
+//!
+//! pe_features(data, sample) — признаки EXE/DLL для pe_heuristics, те же, что давал pefile (см. pe.rs).
 //! Пока считается, GIL отпущен: потоки проверки работают параллельно.
+
+mod ordlookup;
+mod pe;
 
 use std::sync::OnceLock;
 
@@ -93,11 +98,59 @@ pub fn entropy_of(data: &[u8]) -> f64 {
 
 #[pyo3::pymodule]
 mod avnative {
+    use pyo3::buffer::PyBuffer;
+    use pyo3::exceptions::{PyAttributeError, PyTypeError, PyValueError};
     use pyo3::prelude::*;
+    use pyo3::types::{PyDict, PyList};
 
     /// Энтропия Шеннона, бит на байт: текст 4–5, сжатое и зашифрованное — почти 8. Пустые данные — 0.0.
     #[pyfunction]
     fn entropy(py: Python<'_>, data: &[u8]) -> f64 {
         py.detach(|| super::entropy_of(data))
+    }
+
+    fn latin1(b: &[u8]) -> String {
+        b.iter().map(|&c| c as char).collect()
+    }
+
+    /// Признаки PE (bytes или mmap файла, начинающегося с MZ) для pe_heuristics: словарь с ключами extract,
+    /// энтропия не округлена; sample — сколько байт секции брать для энтропии. Файл, который pefile не разобрал бы, —
+    /// ValueError с текстом его PEFormatError или AttributeError, как у pefile.
+    #[pyfunction]
+    fn pe_features<'py>(py: Python<'py>, data: PyBuffer<u8>, sample: usize) -> PyResult<Bound<'py, PyDict>> {
+        if !data.is_c_contiguous() {
+            return Err(PyTypeError::new_err("pe_features: a contiguous buffer is required"));
+        }
+        let n = data.len_bytes();
+        // SAFETY: bytes или mmap только для чтения; память буфера живёт, пока жив `data`, — до конца функции
+        let bytes: &[u8] = if n == 0 { &[] } else { unsafe { std::slice::from_raw_parts(data.buf_ptr().cast::<u8>(), n) } };
+        let f = py.detach(|| super::pe::parse(bytes, sample)).map_err(|e| match e {
+            super::pe::Error::Format(msg) => PyValueError::new_err(msg),
+            super::pe::Error::Attribute => PyAttributeError::new_err("pefile fails on a W+X PAGE section with imports"),
+        })?;
+        let sections = PyList::empty(py);
+        for s in &f.sections {
+            let d = PyDict::new(py);
+            d.set_item("name", latin1(&s.name))?;
+            d.set_item("entropy", s.entropy)?;
+            d.set_item("exec", s.exec)?;
+            d.set_item("write", s.write)?;
+            d.set_item("va", s.va)?;
+            d.set_item("vsize", s.vsize)?;
+            d.set_item("raw", s.raw)?;
+            sections.append(d)?;
+        }
+        let d = PyDict::new(py);
+        d.set_item("sections", sections)?;
+        d.set_item("ep", f.ep)?;
+        d.set_item("ep_section", f.ep_section)?;
+        d.set_item("imports", f.imports.iter().map(|n| latin1(n)).collect::<Vec<_>>())?;
+        d.set_item("dll", f.dll)?;
+        d.set_item("driver", f.driver)?;
+        d.set_item("dotnet", f.dotnet)?;
+        d.set_item("x64", f.x64)?;
+        d.set_item("overlay_size", f.overlay_size)?;
+        d.set_item("overlay_entropy", f.overlay_entropy)?;
+        Ok(d)
     }
 }

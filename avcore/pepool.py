@@ -193,7 +193,7 @@ def serve(argv: list[str]) -> int:
         if fd is not None:
             try:
                 with mmap.mmap(fd, size, access=mmap.ACCESS_READ) as mm:
-                    res = pe_heuristics.analyze(mm, size)
+                    res = pe_heuristics.analyze(mm)
             except (OSError, ValueError) as e:      # файл стал короче, чем у родителя, и т. п.
                 res = {"error": str(e)}
             finally:

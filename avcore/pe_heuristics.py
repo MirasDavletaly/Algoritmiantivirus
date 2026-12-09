@@ -9,8 +9,7 @@
 import os
 import re
 
-import pefile
-from avnative import entropy  # noqa: F401 — энтропия на Rust (папка native), до бита та же, что прежняя на Python
+from avnative import pe_features  # разбор PE на Rust (папка native): те же признаки, что давал pefile
 
 from . import cmdline
 from .i18n import Texts, tr
@@ -87,53 +86,15 @@ RESERVED_NAME = re.compile(r"(con|prn|aux|nul|com[0-9¹²³]|lpt[0-9¹²³]|coni
 ADS_PE_POINTS = 60
 
 
-def extract(pe: pefile.PE, data, size: int) -> dict:
-    """Признаки PE в сериализуемом виде (их же видно в отчёте)."""
-    sections = []
-    for s in pe.sections:
-        start = s.PointerToRawData
-        raw = min(s.SizeOfRawData, max(0, size - start))
-        sections.append({
-            "name": s.Name.rstrip(b"\0").decode("latin-1"),
-            "entropy": round(entropy(data[start:start + min(raw, ENTROPY_SAMPLE)]), 2) if raw else 0.0,
-            "exec": bool(s.Characteristics & 0x20000000),          # IMAGE_SCN_MEM_EXECUTE
-            "write": bool(s.Characteristics & 0x80000000),         # IMAGE_SCN_MEM_WRITE
-            "va": s.VirtualAddress, "vsize": s.Misc_VirtualSize, "raw": s.SizeOfRawData,
-        })
-    ep = pe.OPTIONAL_HEADER.AddressOfEntryPoint
-    ep_index = next((i for i, s in enumerate(sections) if s["va"] <= ep < s["va"] + max(s["vsize"], s["raw"])), None)
-
-    imports = set()
-    for attr in ("DIRECTORY_ENTRY_IMPORT", "DIRECTORY_ENTRY_DELAY_IMPORT"):
-        for entry in getattr(pe, attr, []):
-            for imp in entry.imports:
-                if imp.name:
-                    imports.add(imp.name.decode("latin-1").lower())
-
-    dirs = pe.OPTIONAL_HEADER.DATA_DIRECTORY
-    security = dirs[4] if len(dirs) > 4 else None         # IMAGE_DIRECTORY_ENTRY_SECURITY (смещение в файле)
-    overlay_start = pe.get_overlay_data_start_offset()
-    overlay_size, overlay_entropy = 0, 0.0
-    if overlay_start:
-        end = size
-        if security and security.VirtualAddress >= overlay_start:   # подпись лежит в overlay — её не считаем
-            end = min(end, security.VirtualAddress)
-        overlay_size = max(0, end - overlay_start)
-        if overlay_size:
-            overlay_entropy = round(entropy(data[overlay_start:overlay_start + min(overlay_size, ENTROPY_SAMPLE)]), 2)
-
-    return {
-        "sections": sections,
-        "ep": ep,
-        "ep_section": ep_index,
-        "imports": sorted(imports),
-        "dll": pe.is_dll(),
-        "driver": pe.OPTIONAL_HEADER.Subsystem == 1,             # IMAGE_SUBSYSTEM_NATIVE
-        "dotnet": len(dirs) > 14 and dirs[14].VirtualAddress != 0,
-        "x64": pe.FILE_HEADER.Machine == 0x8664,
-        "overlay_size": overlay_size,
-        "overlay_entropy": overlay_entropy,
-    }
+def extract(data) -> dict:
+    """Признаки PE в сериализуемом виде (их же видно в отчёте). Разбирает avnative.pe_features — до бита то же, что
+    прежде давал pefile: секции по возрастанию адреса, импорт и отложенный импорт в нижнем регистре, overlay без
+    подписи. Файл, который pefile не разобрал бы, — ValueError с текстом его PEFormatError или AttributeError."""
+    f = pe_features(data, ENTROPY_SAMPLE)
+    for s in f["sections"]:
+        s["entropy"] = round(s["entropy"], 2)
+    f["overlay_entropy"] = round(f["overlay_entropy"], 2)
+    return f
 
 
 def content_rules(f: dict) -> list[tuple[int, str]]:
@@ -190,18 +151,15 @@ def content_rules(f: dict) -> list[tuple[int, str]]:
     return rules
 
 
-def analyze(data, size: int) -> dict:
+def analyze(data) -> dict:
     """data — bytes/mmap файла, начинающегося с MZ. Никогда не бросает исключений."""
     try:
-        pe = pefile.PE(data=data, fast_load=True)
-        pe.parse_data_directories(directories=[pefile.DIRECTORY_ENTRY["IMAGE_DIRECTORY_ENTRY_IMPORT"],
-                                               pefile.DIRECTORY_ENTRY["IMAGE_DIRECTORY_ENTRY_DELAY_IMPORT"]])
-        features = extract(pe, data, size)
-    except pefile.PEFormatError as e:
-        return {"valid": False, "rules": [[10, tr(f"заголовок MZ есть, но структура PE некорректна ({e})",
-                                                  f"the file has an MZ header, but its PE structure is invalid ({e})")]],
+        features = extract(data)
+    except ValueError as e:     # здесь pefile отказывался с PEFormatError, у которого str() — repr() текста
+        return {"valid": False, "rules": [[10, tr(f"заголовок MZ есть, но структура PE некорректна ({str(e)!r})",
+                                                  f"the file has an MZ header, but its PE structure is invalid ({str(e)!r})")]],
                 "features": {}}
-    except Exception as e:  # pefile на «битых» файлах иногда падает не PEFormatError
+    except Exception as e:      # а здесь pefile падал с другим исключением (AttributeError)
         return {"valid": False, "rules": [[10, tr(f"структуру PE не удалось разобрать ({type(e).__name__})",
                                                   f"the PE structure could not be parsed ({type(e).__name__})")]],
                 "features": {}}
