@@ -9,6 +9,8 @@
 //!   своей библиотеки компилятора, у которой последний бит может отличаться.
 //!
 //! pe_features(data, sample) — признаки EXE/DLL для pe_heuristics, те же, что давал pefile (см. pe.rs).
+//!
+//! marvin32(data, seed) — хеш Marvin32, которым Windows подписывает записи журналов кустов реестра (hive.replay).
 //! Пока считается, GIL отпущен: потоки проверки работают параллельно.
 
 mod ordlookup;
@@ -96,6 +98,26 @@ pub fn entropy_of(data: &[u8]) -> f64 {
     -f
 }
 
+pub fn marvin32_of(data: &[u8], seed: u64) -> u64 {
+    let (mut lo, mut hi) = (seed as u32, (seed >> 32) as u32);
+    let mut block = |w: u32| {
+        lo = lo.wrapping_add(w);
+        hi ^= lo;
+        lo = lo.rotate_left(20).wrapping_add(hi);
+        hi = hi.rotate_left(9) ^ lo;
+        lo = lo.rotate_left(27).wrapping_add(hi);
+        hi = hi.rotate_left(19);
+    };
+    let mut words = data.chunks_exact(4);
+    for w in &mut words {
+        block(u32::from_le_bytes([w[0], w[1], w[2], w[3]]));
+    }
+    // хвост из 0–3 байт и за ним байт 0x80, затем пустой блок
+    block(words.remainder().iter().rev().fold(0x80, |f, &b| (f << 8) | b as u32));
+    block(0);
+    ((hi as u64) << 32) | lo as u64
+}
+
 #[pyo3::pymodule]
 mod avnative {
     use pyo3::buffer::PyBuffer;
@@ -107,6 +129,13 @@ mod avnative {
     #[pyfunction]
     fn entropy(py: Python<'_>, data: &[u8]) -> f64 {
         py.detach(|| super::entropy_of(data))
+    }
+
+    /// Хеш Marvin32 (64 бита); seed по умолчанию — тот, что у журналов кустов реестра (HvLE).
+    #[pyfunction]
+    #[pyo3(signature = (data, seed = 0x82EF4D887A4E55C5))]
+    fn marvin32(py: Python<'_>, data: &[u8], seed: u64) -> u64 {
+        py.detach(|| super::marvin32_of(data, seed))
     }
 
     fn latin1(b: &[u8]) -> String {

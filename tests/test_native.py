@@ -284,3 +284,37 @@ def test_pe_features_reads_mmap(tmp_path):
     p.write_bytes(build_pe([K32], extra=[TEXT]))
     with open(p, "rb") as f, mmap.mmap(f.fileno(), 0, access=mmap.ACCESS_READ) as mm:
         assert pe_heuristics.analyze(mm) == pe_heuristics.analyze(p.read_bytes())
+
+
+def py_marvin32(data: bytes, seed: int = 0x82EF4D887A4E55C5) -> int:
+    """Прежняя реализация (hive.marvin32 до модуля на Rust) — эталон."""
+    m = 0xFFFFFFFF
+    lo, hi = seed & m, seed >> 32
+    n = len(data) & ~3
+    final = 0x80
+    for b in reversed(data[n:]):
+        final = (final << 8) | b
+    for w in [w for (w,) in struct.iter_unpack("<I", data[:n])] + [final, 0]:
+        lo = (lo + w) & m
+        hi ^= lo
+        lo = ((lo << 20) | (lo >> 12)) & m
+        lo = (lo + hi) & m
+        hi = ((hi << 9) | (hi >> 23)) & m
+        hi ^= lo
+        lo = ((lo << 27) | (lo >> 5)) & m
+        lo = (lo + hi) & m
+        hi = ((hi << 19) | (hi >> 13)) & m
+    return (hi << 32) | lo
+
+
+def test_marvin32_same_as_python():
+    """Marvin32 сверяет записи журналов кустов (поиск руткитов): на Python он считал 2,5 МБ/с — 11 из 12 секунд
+    проверки реестра. Результат тот же до бита: на всех остатках длины, на больших данных, с любым seed."""
+    rnd = random.Random(11)
+    for size in [*range(0, 41), 4095, 4096, 4097, 16_383, 65_536 + 3]:
+        data = rnd.randbytes(size)
+        assert avnative.marvin32(data) == py_marvin32(data), size
+    for seed in (0, 1, 0xFFFFFFFF, 1 << 32, 0xFFFFFFFFFFFFFFFF, rnd.getrandbits(64)):
+        data = rnd.randbytes(rnd.randint(0, 3000))
+        assert avnative.marvin32(data, seed) == py_marvin32(data, seed), seed
+    assert avnative.marvin32(b"\xff" * 7, seed=0x1234) == py_marvin32(b"\xff" * 7, 0x1234)

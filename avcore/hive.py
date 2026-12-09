@@ -8,6 +8,8 @@
 """
 import struct
 
+from avnative import marvin32  # хеш Marvin32 записей журнала HvLE — на Rust (папка native)
+
 from .i18n import tr
 
 BASE = 4096          # базовый блок; смещения ячеек отсчитываются от его конца
@@ -19,27 +21,6 @@ SEGMENT = 16344      # «большие данные» (запись db) хра�
 
 class HiveError(ValueError):
     pass
-
-
-def marvin32(data: bytes, seed: int = 0x82EF4D887A4E55C5) -> int:
-    """Хеш Marvin32 (64 бита) — им Windows подписывает записи журнала HvLE."""
-    lo, hi = seed & M32, seed >> 32
-    n = len(data) & ~3
-    words = [w for (w,) in struct.iter_unpack("<I", data[:n])]
-    final = 0x80
-    for b in reversed(data[n:]):
-        final = (final << 8) | b
-    for w in words + [final, 0]:
-        lo = (lo + w) & M32
-        hi ^= lo
-        lo = ((lo << 20) | (lo >> 12)) & M32
-        lo = (lo + hi) & M32
-        hi = ((hi << 9) | (hi >> 23)) & M32
-        hi ^= lo
-        lo = ((lo << 27) | (lo >> 5)) & M32
-        lo = (lo + hi) & M32
-        hi = ((hi << 19) | (hi >> 13)) & M32
-    return (hi << 32) | lo
 
 
 def replay(primary: bytes, logs: list[bytes]) -> tuple[bytes | bytearray, int]:

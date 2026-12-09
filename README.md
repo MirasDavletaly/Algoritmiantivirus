@@ -190,7 +190,8 @@ cd "C:\Users\davle\OneDrive\Desktop\Антивирус"
 pip install -e .[dev]
 ```
 
-Модуль на Rust `avnative` (папка `native`: энтропия и разбор EXE/DLL — то, что в Python держало GIL)
+Модуль на Rust `avnative` (папка `native`: энтропия, разбор EXE/DLL и хеш Marvin32 журналов кустов реестра —
+то, что в Python держало GIL или шло медленно)
 собирается один раз и после каждого изменения в `native`. Rust ставится в профиль пользователя без прав
 администратора, с инструментами GNU — Visual Studio не нужна (установщик — https://rustup.rs):
 
