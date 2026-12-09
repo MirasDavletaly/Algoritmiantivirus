@@ -20,6 +20,7 @@ import math
 import msvcrt
 import os
 import queue
+import sqlite3
 import stat
 import sys
 import threading
@@ -59,6 +60,7 @@ ntdll.NtSuspendProcess.argtypes = ntdll.NtResumeProcess.argtypes = [ctypes.c_voi
 SESSION = "AntivirusMonitor"
 TASK_NAME = "Antivirus Monitor"
 HEARTBEAT = 15.0                  # с: отметка «монитор жив» в базе (окно показывает состояние по ней)
+RESTART_DELAY = 5.0               # с: поток монитора упал — запуск снова через 5 с, потом реже (до 5 мин)
 EXEC_QUIET = 2.0                  # исполняемый файл проверяется, когда в него 2 с не пишут (скачивание, распаковка)
 CONTENT_QUIET = 0.7               # содержимое документа — через 0,7 с после последней записи
 # ponytail: пороги шифровальщика подобраны по имитатору testkit/ransomsim.py — калибровка здесь
@@ -518,14 +520,24 @@ class Monitor:
 
     def _thread(self, name: str, fn, *args) -> None:
         def run():
-            try:
-                fn(*args)
-            except Exception:
-                log.exception("Поток монитора «%s» остановлен ошибкой", name)
-                self.problems.append(tr(f"поток «{name}» остановлен ошибкой (см. журнал)",
-                                        f"thread \"{name}\" stopped with an error (see the log)"))
-            finally:
-                self.db.close()                 # соединение этого потока
+            # Ошибка не выключает поток до перезапуска программы: полная проверка, сбрасывая журнал базы, держала её
+            # дольше TIMEOUT — «database is locked» останавливал анализ файлов (и защиту от шифровальщиков) насовсем
+            delay = RESTART_DELAY
+            while True:
+                try:
+                    fn(*args)
+                    return
+                except Exception:
+                    log.exception("Поток монитора «%s» остановлен ошибкой, запуск снова через %.0f с", name, delay)
+                    problem = tr(f"поток «{name}» перезапущен после ошибки (см. журнал)",
+                                 f"thread \"{name}\" restarted after an error (see the log)")
+                    if problem not in self.problems:
+                        self.problems.append(problem)
+                finally:
+                    self.db.close()             # соединение этого потока
+                if self.stop_event.wait(delay):
+                    return
+                delay = min(delay * 2, 300)
         t = threading.Thread(target=run, name=f"monitor: {name}", daemon=True)
         t.start()
         self.threads.append(t)
@@ -565,6 +577,12 @@ class Monitor:
                                  "working: processes are polled once a second, the encryption culprit is found by write "
                                  "counters.")]))
         self._check_rules()
+        try:
+            self._beat()
+        except sqlite3.OperationalError as e:      # база занята — отметка в следующий раз, монитор работает дальше
+            log.warning("Монитор: отметка в базе не записана: %s", e)
+
+    def _beat(self) -> None:
         self.db.set_meta("monitor", json.dumps({
             "pid": os.getpid(), "at": datetime.now().isoformat(timespec="seconds"), "mode": self.mode,
             "etw": bool(self.etw), "lost": self.etw.lost() if self.etw else 0, "dropped": self.stats["dropped"],

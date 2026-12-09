@@ -444,6 +444,35 @@ def test_autostart_task(monkeypatch, tmp_path):
     assert not realtime.remove_autostart() and realtime.autostart_info() is None
 
 
+def test_monitor_thread_restarts_after_error(mon, monkeypatch):
+    """Ошибка в потоке (так полная проверка держала базу: «database is locked») не выключает его до перезапуска
+    программы — поток запускается снова."""
+    monkeypatch.setattr(realtime, "RESTART_DELAY", 0.05)
+    m = mon()
+    calls = []
+
+    def flaky():
+        calls.append(1)
+        if len(calls) == 1:
+            raise realtime.sqlite3.OperationalError("database is locked")
+
+    m._thread("тест", flaky)
+    assert wait_for(lambda: len(calls) == 2, 5)
+    m.threads[-1].join(5)
+    assert not m.threads[-1].is_alive() and len(calls) == 2      # отработал без ошибки — не перезапускается
+    assert any("тест" in p for p in m.problems)
+
+
+def test_heartbeat_survives_locked_database(mon, monkeypatch):
+    m = mon()
+
+    def locked(*a):
+        raise realtime.sqlite3.OperationalError("database is locked")
+
+    monkeypatch.setattr(m.db, "set_meta", locked)
+    m._heartbeat()                                              # отметка «жив» — в следующий раз
+
+
 # ---------- окно
 
 @pytest.fixture(scope="module")
