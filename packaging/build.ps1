@@ -3,9 +3,9 @@
   Сборка антивируса в .exe (PyInstaller) — этап 14.
 
 .DESCRIPTION
-  Результат — папка <Out>\dist\Antivirus: avgui.exe (окно и монитор в трее), avscan.exe (консоль) и _internal
-  (Python, библиотеки, встроенные правила). Python на целевом компьютере не нужен. Папку можно переносить целиком;
-  установка в Program Files с закрытием прав — avscan.exe install из консоли администратора (см. README).
+  Результат — папка <Out>\dist\Antivirus: avgui.exe (окно и монитор в трее), avscan.exe (консоль), avpe.exe
+  (разборщик EXE/DLL для проверки файлов, запускается программой) и _internal (Python, библиотеки, встроенные
+  правила). Python на целевом компьютере не нужен. Папку можно переносить целиком; установка в Program Files с закрытием прав — avscan.exe install из консоли администратора (см. README).
   Если есть Inno Setup 6.5.2+ (бесплатный, https://jrsoftware.org/isdl.php), собирается и установщик
   <Out>\Algoritmi-Antivirus-Setup.exe (packaging\setup.iss): двойной щелчок → UAC → avscan.exe install.
   Права администратора для сборки не нужны. По умолчанию сборка идёт вне OneDrive: синхронизация тысяч мелких
@@ -14,8 +14,8 @@
   В репозитории его нет: он попал бы в историю git и в OneDrive. Нет файла — программа без стандартного ключа.
   Канал баз настроен (этап 16, release.ps1 bases-init) — ключ в сборку не кладётся: базы собирает GitHub Actions.
   Подпись кода: если задан отпечаток сертификата (-SignCert или одна строка в
-  %USERPROFILE%\AntivirusKeys\codesign-thumbprint.txt), avgui.exe и avscan.exe подписываются до проверки сборки и до
-  хэшей выпуска, установщик — самим Inno Setup (packaging\sign.ps1). Без отпечатка — сборка без подписи.
+  %USERPROFILE%\AntivirusKeys\codesign-thumbprint.txt), avgui.exe, avscan.exe и avpe.exe подписываются до проверки
+  сборки и до хэшей выпуска, установщик — самим Inno Setup (packaging\sign.ps1). Без отпечатка — сборка без подписи.
 
 .EXAMPLE
   .\packaging\build.ps1
@@ -68,11 +68,11 @@ elseif (Test-Path $key) { Copy-Item $key (Join-Path $app "abusech.key") -Force -
 else { Write-Host "Нет $key — программа собирается без стандартного ключа abuse.ch" }
 # подпись — до проверки ниже (подписанный exe должен запускаться) и до хэшей выпуска (release.py считает их после)
 if ($SignCert) {
-    foreach ($exe in "avgui.exe", "avscan.exe") {
+    foreach ($exe in "avgui.exe", "avscan.exe", "avpe.exe") {
         & $sign -Thumbprint $SignCert -Path (Join-Path $app $exe)
         if (-not $?) { throw "Не подписан $exe" }
     }
-    Write-Host "avgui.exe и avscan.exe подписаны (сертификат $SignCert)"
+    Write-Host "avgui.exe, avscan.exe и avpe.exe подписаны (сертификат $SignCert)"
 } else { Write-Host "Без подписи кода: нет отпечатка сертификата (-SignCert или $thumbFile)" }
 # Проверка сборки: avscan.exe запускается, видит встроенные правила и базу (отдельная папка данных — не трогать
 # настоящую %ProgramData%\Antivirus)
@@ -82,6 +82,9 @@ if ($LASTEXITCODE) { throw "avscan.exe info завершился с кодом $
 if (-not ($info -match "eicar")) { throw "В собранной программе нет встроенных правил (rules\eicar.yar):`n$($info -join "`n")" }
 # строка info «Ключ abuse.ch: стандартный (abusech.key)»; сверка по латинице — PowerShell 5.1 искажает кириллицу из вывода
 if (-not $channel -and (Test-Path $key) -and -not ($info -match "\(abusech\.key\)")) { throw "Собранная программа не видит abusech.key" }
+# самопроверка, как перед переключением версии: все модули и окно загружаются, разборщик avpe.exe запускается и отвечает
+& (Join-Path $app "avscan.exe") --data-dir $smoke selftest | Out-Null
+if ($LASTEXITCODE) { throw "avscan.exe selftest завершился с кодом $LASTEXITCODE" }
 
 if (-not $Iscc) {
     $Iscc = "HKLM:\SOFTWARE\WOW6432Node\Microsoft\Windows\CurrentVersion\Uninstall\Inno Setup 6_is1",

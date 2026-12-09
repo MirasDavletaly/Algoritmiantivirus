@@ -492,6 +492,11 @@ def cmd_selftest(args, data: Path, settings: config.Settings, db: Database) -> i
         md = Metadata[Root].from_bytes(updclient.ROOT_FILE.read_bytes())
         md.signed.verify_delegate(Root.type, md.signed_bytes, md.signatures)
     db.hash_count()
+    import msvcrt
+    from avcore import pepool
+    with open(sys.executable, "rb") as f, pepool.Pool(1) as pool:   # разборщик PE (avpe.exe) запускается и отвечает
+        if pool.analyze(msvcrt.get_osfhandle(f.fileno()), os.fstat(f.fileno()).st_size) is None:
+            raise RuntimeError("the PE worker (avpe.exe) does not work")
     engine = YaraEngine([config.BUNDLED_RULES, data / "rules"], data / "rules.compiled")
     v, n = avcore.__version__, len(engine.files)
     print(f"{APP_NAME} {v}: " + tr(f"самопроверка пройдена (YARA {engine.version}, правил: {n})",
