@@ -2022,7 +2022,9 @@ class MainWindow(QMainWindow):
         self.findings_page.reload()
         self.quarantine_page.refresh()
         self.monitor_page.refresh(force=True)
-        self.monitor_page.refresh_autostart()
+        # запрос к планировщику (COM, ≈0,2 с) — после показа окна: строка автозапуска на странице «Защита»,
+        # а окно открывается на главной
+        QTimer.singleShot(0, self.monitor_page.refresh_autostart)
         self.nav.setCurrentRow(0)
         self.show_event = None
         self.update_seen = progupdate.load_state(data)
