@@ -679,3 +679,33 @@ def test_gui_refreshes_icons_after_update(win, monkeypatch):
     assert calls == [1] and gui.just_updated(progupdate.load_state(win.data))
     assert not gui.just_updated({"current": install.__version__, "updated": "2020-01-01T00:00:00"})
     assert not gui.just_updated({"current": "0.0.1", "updated": datetime.now().isoformat()})
+
+
+def test_release_repo_keeps_files_byte_for_byte(tmp_path):
+    """Файлы выпусков в git — байт в байт. С core.autocrlf=true git менял CRLF на LF в лицензиях и
+    THIRD-PARTY-NOTICES.txt, Pages отдавал изменённые файлы, и программа отказывалась ставить 0.2.3 («не совпал
+    SHA-256»). stage сохраняет байты как есть и не даёт отправить файл, содержимое которого не совпадает с хешем
+    в имени."""
+    import hashlib
+    import subprocess
+    repo = tmp_path / "updates"
+    blobs = repo / "targets" / "blobs"
+    blobs.mkdir(parents=True)
+
+    def git(*args):
+        subprocess.run(["git", *args], cwd=repo, check=True, capture_output=True)
+    git("init", "-q")
+    git("config", "core.autocrlf", "true")
+    data = b"License\r\nline two\r\n"
+    name = hashlib.sha256(data).hexdigest()
+    (blobs / name).write_bytes(data)
+    (repo / "targets" / "releases").mkdir()
+    rel = b'{"version": "1.0"}\r\n'
+    (repo / "targets" / "releases" / f"{hashlib.sha256(rel).hexdigest()}.1.0.json").write_bytes(rel)
+    git("add", "-A")                                   # как было: git сохранил LF вместо CRLF
+    assert len(release.bad_targets(repo)) == 2
+    release.stage(repo)
+    assert release.bad_targets(repo) == []
+    (blobs / ("0" * 64)).write_bytes(b"not this hash")
+    with pytest.raises(SystemExit, match="0000000000"):
+        release.stage(repo)

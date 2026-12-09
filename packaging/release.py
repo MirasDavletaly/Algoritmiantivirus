@@ -13,11 +13,14 @@ releases/<v>.json, который и есть цель TUF. channels/<канал
 cryptography (их ставит workflow)."""
 import argparse
 import getpass
+import hashlib
 import json
 import os
+import re
 import shutil
 import subprocess
 import sys
+import tempfile
 import time
 from datetime import datetime, timedelta, timezone
 from pathlib import Path
@@ -393,10 +396,50 @@ def write_workflows(repo: Path) -> None:
         (wf / "bases.yml").write_text(BASES_WORKFLOW, encoding="utf-8", newline="\n")
 
 
+# Файлы выпусков — байт в байт: с core.autocrlf=true git менял CRLF на LF в лицензиях, Pages отдавал изменённые
+# файлы, и программы отказывались ставить выпуск (SHA-256 не сходился). metadata/ не трогаем: его пишет и GitHub
+# Actions, а здесь git при получении переводит его в CRLF — в git он верный, на диске нет (TUF это не мешает)
+GITATTRIBUTES = "targets/** -text\n"
+HASH_NAME = re.compile(r"[0-9a-f]{64}")
+
+
+def bad_targets(repo: Path) -> list[str]:
+    """Файлы в индексе git, содержимое которых не совпадает с SHA-256 в начале имени (targets/blobs/<хеш>,
+    targets/releases/<хеш>.<версия>.json): такие Pages отдал бы испорченными."""
+    ls = subprocess.run(["git", "ls-files", "-s", "-z", "--", "targets"], cwd=repo, capture_output=True,
+                        check=True).stdout
+    items = []
+    for rec in filter(None, ls.split(b"\0")):
+        meta, path = rec.split(b"\t", 1)
+        name = path.decode("utf-8").rsplit("/", 1)[-1].split(".", 1)[0]
+        if HASH_NAME.fullmatch(name):
+            items.append((meta.split()[1].decode(), name, path.decode("utf-8")))
+    bad = []
+    with tempfile.TemporaryFile() as ids:
+        ids.write("".join(oid + "\n" for oid, _, _ in items).encode())
+        ids.seek(0)
+        with subprocess.Popen(["git", "cat-file", "--batch"], cwd=repo, stdin=ids, stdout=subprocess.PIPE) as p:
+            for _, name, path in items:
+                data = p.stdout.read(int(p.stdout.readline().split()[2]))
+                p.stdout.read(1)                                    # перевод строки после содержимого
+                if hashlib.sha256(data).hexdigest() != name:
+                    bad.append(path)
+    return bad
+
+
+def stage(repo: Path) -> None:
+    """git add всего репозитория выпусков; файлы выпусков — байт в байт, иначе выход без коммита."""
+    (repo / ".gitattributes").write_text(GITATTRIBUTES, encoding="utf-8", newline="")
+    _run("git", "add", "-A", cwd=repo)
+    _run("git", "add", "--renormalize", "targets", cwd=repo)    # файлы, которые git уже хранил изменёнными
+    if bad := bad_targets(repo):
+        sys.exit(f"файлы выпусков не совпадают со своим SHA-256, не отправлено: {', '.join(bad[:5])}")
+
+
 def _push(message: str) -> None:
     copy_tools(REPO_DIR / "tools")
     write_workflows(REPO_DIR)
-    _run("git", "add", "-A", cwd=REPO_DIR)
+    stage(REPO_DIR)
     _run("git", "commit", "-q", "-m", message, cwd=REPO_DIR)
     _run("git", "pull", "-q", "--rebase", cwd=REPO_DIR)       # подписи GitHub Actions могли прийти за время сборки
     _run("git", "push", "-q", cwd=REPO_DIR)
@@ -474,7 +517,6 @@ def cmd_publish(version: str, notes: str, channel: str, min_version: str | None,
                             str(SRC / "packaging" / "build.ps1")])
         if r.returncode:
             sys.exit("сборка не удалась")
-    import tempfile
     os.environ["AV_UTF8_OUTPUT"] = "1"              # вывод avscan в канал — UTF-8
     with tempfile.TemporaryDirectory() as data:     # собранная программа запускается и знает свою версию
         out = _run(DIST / "avscan.exe", "--data-dir", data, "selftest")
