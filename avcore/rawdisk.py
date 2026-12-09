@@ -4,11 +4,16 @@
 копия недоступна — например, шифровальщик отключил VSS), и видно то, что прячет перехват API (этап 7).
 Нужны права администратора. Читается состояние на диске: данные из кэша, ещё не сброшенные на диск, не видны.
 """
+from __future__ import annotations      # NTFS в аннотациях — имя, класс грузится только при чтении тома
+
 import os
 import threading
+from typing import TYPE_CHECKING
 
-from dissect.ntfs import NTFS
 from dissect.util.stream import AlignedStream
+
+if TYPE_CHECKING:
+    from dissect.ntfs import NTFS
 
 from . import winapi
 from .i18n import tr
@@ -61,6 +66,9 @@ class RawReader:
         guid = winapi.volume_guid(root)
         fs = self._vols.get(guid)
         if fs is None:
+            # разбор NTFS (dissect.ntfs) грузится ≈0,3 с: только когда том правда читается, не при запуске окна.
+            # До try: ошибка импорта — поломка сборки, а не «том не NTFS»
+            from dissect.ntfs import NTFS
             try:
                 stream = VolumeStream(guid.rstrip("\\"))
                 fs = (NTFS(stream), stream)
