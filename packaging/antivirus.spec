@@ -8,7 +8,23 @@ from pathlib import Path
 
 ROOT = Path(SPECPATH).parent
 ICON = os.environ.get("AV_ICON") or None
-EXCLUDES = ["tkinter", "unittest", "pydoc_data", "pytest", "IPython", "matplotlib", "numpy"]
+EXCLUDES = ["tkinter", "unittest", "pydoc_data", "pytest", "IPython", "matplotlib", "numpy",
+            "PySide6.QtNetwork",            # сеть — urllib; Qt-модуль тянул Qt6Network и плагины TLS
+            "win32ui", "pywin"]             # MFC — только для окна прогресса makepy, программа его не вызывает
+# Окну нужны только QtCore/QtGui/QtWidgets с растровой отрисовкой; значки рисуются, логотип — PNG (встроен в QtGui).
+# Не нужны: программный OpenGL (20 МБ), переводы Qt (QTranslator не ставится — 7 МБ), SVG, лишние форматы картинок
+# и платформы. qoffscreen остаётся — окно без экрана (тесты), qico — на случай значка .ico.
+DROP_DIRS = ("PySide6/translations/", "PySide6/plugins/tls/", "PySide6/plugins/networkinformation/",
+             "PySide6/plugins/generic/", "PySide6/plugins/iconengines/")
+DROP_FILES = {"PySide6/opengl32sw.dll", "PySide6/Qt6Network.dll", "PySide6/Qt6Svg.dll",
+              "PySide6/plugins/platforms/qdirect2d.dll", "PySide6/plugins/platforms/qminimal.dll",
+              *(f"PySide6/plugins/imageformats/q{n}.dll" for n in ("gif", "icns", "jpeg", "svg", "tga", "tiff", "wbmp",
+                                                                   "webp"))}
+
+
+def lean(toc):
+    keep = lambda dest: dest not in DROP_FILES and not dest.startswith(DROP_DIRS)
+    return [e for e in toc if keep(e[0].replace("\\", "/"))]
 # Встроенные правила: avcore.config.BUNDLED_RULES = <папка avcore>/../rules → _internal\rules
 DATAS = [(str(ROOT / "rules" / "eicar.yar"), "rules"), (str(ROOT / "avcore" / "logo.png"), "avcore")]
 # Обновление программы: открытые ключи и зеркала (их пишет packaging\release.py init). Без них сборка обновляется
@@ -18,8 +34,10 @@ DATAS += [(str(ROOT / "avcore" / n), "avcore") for n in ("update_root.json", "up
 
 
 def analysis(script):
-    return Analysis([str(ROOT / script)], pathex=[str(ROOT)], datas=DATAS, excludes=EXCLUDES,
-                    hiddenimports=["win32timezone"])     # pywin32 (COM-даты планировщика) подгружает его неявно
+    a = Analysis([str(ROOT / script)], pathex=[str(ROOT)], datas=DATAS, excludes=EXCLUDES,
+                 hiddenimports=["win32timezone"])        # pywin32 (COM-даты планировщика) подгружает его неявно
+    a.binaries, a.datas = lean(a.binaries), lean(a.datas)
+    return a
 
 
 def program(a, name, console):
