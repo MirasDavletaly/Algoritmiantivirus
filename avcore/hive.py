@@ -42,7 +42,7 @@ def marvin32(data: bytes, seed: int = 0x82EF4D887A4E55C5) -> int:
     return (hi << 32) | lo
 
 
-def replay(primary: bytes, logs: list[bytes]) -> tuple[bytes, int]:
+def replay(primary: bytes, logs: list[bytes]) -> tuple[bytes | bytearray, int]:
     """Применить к файлу куста записи журналов, которых в нём ещё нет. → (куст, применено записей).
 
     Вторичный номер последовательности в заголовке куста — номер первой записи, ещё не перенесённой в файл;
@@ -78,7 +78,7 @@ def replay(primary: bytes, logs: list[bytes]) -> tuple[bytes, int]:
             hive[BASE + page:BASE + page + length] = log[pos:pos + length]
             pos += length
         seq, applied = seq + 1, applied + 1
-    return bytes(hive), applied
+    return hive, applied        # без копии в bytes: SOFTWARE — больше 100 МБ
 
 
 class Hive:
@@ -159,7 +159,7 @@ class Hive:
             n, lst = self._u("<HI", pos + 2)
             parts = self._u(f"<{n}I", self._cell(lst))
             return b"".join(self.data[self._cell(s):self._cell(s) + SEGMENT] for s in parts)[:size]
-        return self.data[pos:pos + size]
+        return bytes(self.data[pos:pos + size])     # data бывает bytearray (после журнала) — наружу всегда bytes
 
     def items(self, path: str) -> list[tuple[str, object]] | None:
         """[(имя, данные)] как у winreg.EnumValue: строки — str (REG_EXPAND_SZ не раскрывается), REG_MULTI_SZ —

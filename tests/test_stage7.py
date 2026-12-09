@@ -11,6 +11,7 @@ import random
 import struct
 import subprocess
 import sys
+import tracemalloc
 import winreg
 from ctypes import wintypes
 from pathlib import Path
@@ -105,6 +106,33 @@ def test_marvin32_and_log_replay(tmp_path):
     assert hive.replay(old, [bytes(b) for b in torn])[1] == 0
     with pytest.raises(hive.HiveError):
         hive.Hive(b"\0" * 8192)
+
+
+def test_log_replay_keeps_one_copy_of_the_hive(tmp_path):
+    """Журнал применяется к одной копии куста: SOFTWARE весит больше 100 МБ, и лишняя копия при возврате поднимала
+    пик памяти поиска руткитов до 500 МБ. Двоичные параметры по-прежнему отдаются как bytes."""
+    path = tmp_path / "big.hiv"
+    h = app_hive(path)
+    with winreg.CreateKey(h, "Data") as k:
+        for i in range(64):
+            winreg.SetValueEx(k, f"blob{i}", 0, winreg.REG_BINARY, bytes([i]) * 2**17)
+    winreg.CloseKey(h)
+    old = path.read_bytes()
+    h = app_hive(path)
+    with winreg.CreateKey(h, "Data") as k:
+        winreg.SetValueEx(k, "new", 0, winreg.REG_SZ, "x")
+    winreg.CloseKey(h)
+    logs = [b for f in sorted(glob.glob(str(path) + ".LOG*")) if (b := Path(f).read_bytes())]
+    tracemalloc.start()
+    try:
+        replayed, applied = hive.replay(old, logs)
+        peak = tracemalloc.get_traced_memory()[1]
+    finally:
+        tracemalloc.stop()
+    assert applied >= 1 and len(old) > 8 * 2**20
+    assert peak < 1.5 * len(old), (peak, len(old))
+    items = dict(hive.Hive(replayed).items("Data"))
+    assert items["new"] == "x" and type(items["blob3"]) is bytes and items["blob3"] == b"\3" * 2**17
 
 
 def test_corrupted_hive_raises_only_hive_error(tmp_path):
